@@ -157,6 +157,7 @@ Known paths include:
 |---|---|
 | Blockstream Jade via HWI | **Verified signing** on the classic Jade with HWI 3.2.0 and cbor2 5.9.0; always run the finalizer to verify the returned signature |
 | Specter DIY | QR PSBT exchange; does not depend on HWI support |
+| SeedSigner | QR PSBT exchange; signs only bonds registered from its own BIP46 export (`m/84'/<coin>'/0'/2/<index>`, with the index matching the locktime). Support is pending upstream in [SeedSigner PR #1001](https://github.com/SeedSigner/seedsigner/pull/1001); test with the [SeedSigner vector](#seedsigner-bip46-vector) |
 | Ledger legacy Bitcoin app | Historically supported; current apps have been reported to reject bond PSBTs with `0x6a80` ([issue #552](https://github.com/joinmarket-ng/joinmarket-ng/issues/552)) |
 | Digital BitBox / BitBox01 | **Expected, untested**: [HWI supports arbitrary witness scripts](https://hwi.readthedocs.io/en/latest/devices/index.html#support-matrix) and computes BIP143 `SIGHASH_ALL` host-side; the [EOL device](https://blog.bitbox.swiss/en/the-end-of-the-road-for-the-bitbox01/) signs raw digests but cannot display transaction details |
 | Trezor, Coldcard, BitBox02, KeepKey | Known to reject or not support this custom script path; plan for mnemonic signing |
@@ -513,6 +514,8 @@ cHNidP8BAFICAAAAASRpf0Z0XPelNHEsL7ggf4NaYDa3X6GM8KjD5lTBheXbAAAAAAD+////ATCGAQAA
 ```
 
 Sign and verify it with the HWI or QR flow above. For HWI use `--chain main`.
+SeedSigner rejects this vector because its key is not on the BIP46 branch; use
+the [SeedSigner vector](#seedsigner-bip46-vector) instead.
 The classic Jade completed the earlier witness-only form of this HWI signing
 flow with HWI 3.2.0 and `cbor2` 5.9.0. With 5.8.0 the device completed its
 confirmation screens, but HWI lost the returned signed PSBT while decoding the
@@ -524,7 +527,8 @@ You can regenerate the current vector with:
 jm-wallet create-bond-address 0330d54fd0dd420a6e5f8d3624f5f3482cae350f79d5f0753bf5beef9c2d91af3c \
   --locktime-date "2026-02" \
   --network mainnet \
-  --wallet-fingerprint 73c5da0a
+  --wallet-fingerprint 73c5da0a \
+  --allow-expired
 jm-wallet spend-bond bc1qrd0yehles4ppg66tl823yylw654ksfftsy9y79d2uqk59jtlqjhqd7zpam \
   bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu \
   --fee-rate 1.0 \
@@ -539,4 +543,43 @@ For comparison, the historical witness-only vector tested on Jade was:
 
 ```text
 cHNidP8BAFICAAAAARERERERERERERERERERERERERERERERERERERERERERAAAAAAD+////ATCGAQAAAAAAFgAUwM681sPTyox13F7GLr5VMw75EOKAl35pAAEBK6CGAQAAAAAAIgAgG15M3/mFQhRrS/nVEhPu1StoJSuBCk8VquAtQsl/BK4BAwQBAAAAAQUqBICXfmmxdSEDMNVP0N1CCm5fjTYk9fNILK41D3nV8HU79b7vnC2RrzysIgYDMNVP0N1CCm5fjTYk9fNILK41D3nV8HU79b7vnC2RrzwYc8XaClQAAIAAAACAAAAAgAAAAAAAAAAAAAA=
+```
+
+### SeedSigner BIP46 vector
+
+SeedSigner only signs a bond whose key is on its BIP46 branch at the index for the
+bond's locktime. This vector uses the same mnemonic, locktime, and destination as
+above, with the key at the BIP46 path for February 2026 (index 73):
+
+```text
+Signing key path:    m/84'/0'/0'/2/73
+Public key:          03a30ac2cbcd6cafae59a6077893fe1aad0605efa7b98cd9c68cff754a13fe4d48
+Bond locktime:       2026-02-01 00:00 UTC (1769904000)
+Bond address:        bc1qam86pvzjv4znx4x4nvwleel4p7myqy73tndmj0yvv97dar3f6j6s3akzy8
+Destination:         bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu
+```
+
+Save this unsigned PSBT as `unsigned-bond-test.psbt`, scan it with SeedSigner
+after loading the test mnemonic, and run the finalizer on the returned PSBT:
+
+```text
+cHNidP8BAFICAAAAAalVo83ccMpgRk73kOzeUKSVbn0OrJyw3KxYNGv9kEGbAAAAAAD+////ATCGAQAAAAAAFgAUwM681sPTyox13F7GLr5VMw75EOKAl35pAAEAXgIAAAABEREREREREREREREREREREREREREREREREREREREREREAAAAAAP////8BoIYBAAAAAAAiACDuz6CwUmVFM1TVmx385/UPtkAT0VzbuTyMYXzejinUtQAAAAABASughgEAAAAAACIAIO7PoLBSZUUzVNWbHfzn9Q+2QBPRXNu5PIxhfN6OKdS1AQMEAQAAAAEFKgSAl35psXUhA6MKwsvNbK+uWaYHeJP+Gq0GBe+nuYzZxoz/dUoT/k1IrCIGA6MKwsvNbK+uWaYHeJP+Gq0GBe+nuYzZxoz/dUoT/k1IGHPF2gpUAACAAAAAgAAAAIACAAAASQAAAAAA
+```
+
+Regenerate it with:
+
+```bash
+jm-wallet create-bond-address 03a30ac2cbcd6cafae59a6077893fe1aad0605efa7b98cd9c68cff754a13fe4d48 \
+  --locktime-date "2026-02" \
+  --network mainnet \
+  --wallet-fingerprint 73c5da0a \
+  --allow-expired
+jm-wallet spend-bond bc1qam86pvzjv4znx4x4nvwleel4p7myqy73tndmj0yvv97dar3f6j6s3akzy8 \
+  bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu \
+  --fee-rate 1.0 \
+  --test-unfunded \
+  --master-fingerprint 73c5da0a \
+  --derivation-path "m/84'/0'/0'/2/73" \
+  --wallet-fingerprint 73c5da0a \
+  --output unsigned-bond-test.psbt
 ```
