@@ -56,6 +56,22 @@ Keep Bitcoin Core RPC on the local host or otherwise protect it as an
 administrative interface. `rpc_cookie_file` is mutually exclusive with
 `rpc_user` and `rpc_password`.
 
+#### Disable Core Wallet Rebroadcast
+
+Core's watch-only wallet periodically re-announces unconfirmed payments to
+tracked addresses, which lets an observer who pays one of your addresses link it
+to your node's IP. On a Bitcoin Core node dedicated to JoinMarket NG, add this
+to `bitcoin.conf` and restart:
+
+```ini
+walletbroadcast=0
+```
+
+JoinMarket NG broadcasts with `sendrawtransaction`, which is unaffected. The
+setting disables wallet-initiated broadcasts for every wallet on the node, so
+use a separate instance if other wallets rely on Core to send. See the
+[Delving Bitcoin discussion](https://delvingbitcoin.org/t/exploiting-wallet-rebroadcast-to-link-addresses-to-node-ips-and-more/3123).
+
 ### Neutrino (Lightweight Alternative)
 
 Neutrino is an alternative when you do not run Bitcoin Core. Start the
