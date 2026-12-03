@@ -1067,9 +1067,8 @@ services:
   #
   # Key management options (in order of priority):
   #   1. Environment variable: Set TOR_HS_ED25519_SECRET_KEY_BASE64 with base64-encoded key
-  #      This is used by CI with GitHub secrets to ensure unique keys per environment
   #   2. Auto-generation: If no key is provided, Tor generates a random one
-  #      This is the default for local development to avoid conflicts
+  #      This is the default for local development and CI, which uses no secrets
   #
   # To generate your own persistent key for local development:
   #   python scripts/generate_tor_keys.py ./my-tor-keys
