@@ -10,6 +10,7 @@ from loguru import logger
 
 from jmcore.crypto import NickIdentity
 from jmcore.directory_client import (
+    MAX_DIRECTORY_MOTD_CHARS,
     DirectoryClient,
     DirectoryClientError,
     MessageType,
@@ -36,17 +37,18 @@ VALID_MAKER_NICKS = (
 )
 
 
-def _handshake_response(*, nick_auth: bool = False) -> bytes:
+def _handshake_response(*, nick_auth: bool = False, motd: object = None) -> bytes:
     features = {FEATURE_NICK_AUTH: True} if nick_auth else {}
-    line = json.dumps(
-        {
-            "accepted": True,
-            "proto-ver-min": 5,
-            "proto-ver-max": 5,
-            "features": features,
-            "nick": "directory",
-        }
-    )
+    response: dict[str, object] = {
+        "accepted": True,
+        "proto-ver-min": 5,
+        "proto-ver-max": 5,
+        "features": features,
+        "nick": "directory",
+    }
+    if motd is not None:
+        response["motd"] = motd
+    line = json.dumps(response)
     return json.dumps({"type": MessageType.DN_HANDSHAKE.value, "line": line}).encode()
 
 
@@ -217,6 +219,28 @@ async def test_invalid_or_nonpublic_cancel_does_not_remove_offer() -> None:
     await client.listen_continuously(request_orderbook=False)
 
     assert set(client.offers) == {(maker_nick, 0)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("motd", "expected"),
+    [
+        ("Welcome", "Welcome"),
+        ("x" * (MAX_DIRECTORY_MOTD_CHARS + 50), "x" * MAX_DIRECTORY_MOTD_CHARS),
+        (["not", "text"], None),
+        ({"html": "<b>"}, None),
+        (42, None),
+    ],
+)
+async def test_directory_motd_is_kept_only_as_bounded_text(motd: object, expected: object) -> None:
+    connection = AsyncMock()
+    connection.receive.return_value = _handshake_response(motd=motd)
+    client = DirectoryClient("directory-a", 5222, "regtest")
+    client.connection = connection
+
+    await client._handshake()
+
+    assert client.directory_motd == expected
 
 
 @pytest.mark.asyncio

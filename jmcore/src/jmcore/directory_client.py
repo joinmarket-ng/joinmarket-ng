@@ -132,6 +132,8 @@ MAX_INFLIGHT_PEERLIST_CHUNKS = 1_024
 MAX_INFLIGHT_PEERLIST_BYTES = 8 * 1024 * 1024
 MAX_RETAINED_OFFERS = 10_000
 MAX_RETAINED_PEERS = 20_000
+# The MOTD is free text from the directory, kept only for display.
+MAX_DIRECTORY_MOTD_CHARS = 1_024
 MAX_NICK_UTF8_BYTES = MAX_PEERLIST_NICK_UTF8_BYTES
 MAX_LOCATION_UTF8_BYTES = MAX_PEERLIST_LOCATION_UTF8_BYTES
 
@@ -678,7 +680,9 @@ class DirectoryClient:
         self.directory_peerlist_features = dir_features.get(FEATURE_PEERLIST_FEATURES, False)
 
         # Store directory metadata
-        self.directory_motd = handshake_response.get("motd")
+        # Display-only text from an untrusted peer: drop non-strings and bound it.
+        motd = handshake_response.get("motd")
+        self.directory_motd = motd[:MAX_DIRECTORY_MOTD_CHARS] if isinstance(motd, str) else None
         self.directory_nick = handshake_response.get("nick")
         self.directory_proto_ver_min = dir_ver_min
         self.directory_proto_ver_max = dir_ver_max
