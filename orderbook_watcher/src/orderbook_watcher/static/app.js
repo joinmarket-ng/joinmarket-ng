@@ -203,7 +203,9 @@ function updateDirectoryBreakdown() {
         }
 
         // Add directory metadata display (version, features, MOTD)
-        if (data.proto_ver_min !== undefined || data.features || data.motd) {
+        // The MOTD is directory-supplied; render it only when it is text.
+        const motdText = typeof data.motd === 'string' ? data.motd : '';
+        if (data.proto_ver_min !== undefined || data.features || motdText) {
             const metadataContainer = document.createElement('div');
             metadataContainer.className = 'directory-metadata';
 
@@ -233,12 +235,12 @@ function updateDirectoryBreakdown() {
             }
 
             // MOTD (shortened, with full text in tooltip)
-            if (data.motd) {
+            if (motdText) {
                 const motd = document.createElement('span');
                 motd.className = 'directory-motd';
-                const shortMotd = data.motd.length > 30 ? data.motd.substring(0, 30) + '...' : data.motd;
+                const shortMotd = motdText.length > 30 ? motdText.substring(0, 30) + '...' : motdText;
                 motd.textContent = shortMotd;
-                motd.title = data.motd;
+                motd.title = motdText;
                 metadataContainer.appendChild(motd);
             }
 

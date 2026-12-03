@@ -1020,3 +1020,36 @@ test.describe("fidelity bond certificate expiry", () => {
     }
   });
 });
+
+test.describe("directory metadata", () => {
+  test("a non-string MOTD is ignored without breaking the page", async ({ page }) => {
+    const directory = (motd: unknown) => ({
+      offer_count: 1,
+      connected: true,
+      proto_ver_min: 5,
+      proto_ver_max: 5,
+      motd,
+    });
+    const server = await openChart(
+      page,
+      payload(DEFAULT_OFFERS, {
+        directory_stats: {
+          "texta.onion:5222": directory("Welcome to the directory"),
+          "arraya.onion:5222": directory(["not", "text"]),
+          "objecta.onion:5222": directory({ html: "<b>x</b>" }),
+        },
+      }),
+    );
+
+    try {
+      await expect(page.locator(".directory-item")).toHaveCount(3);
+      await expect(page.locator(".directory-motd")).toHaveCount(1);
+      await expect(page.locator(".directory-motd")).toHaveAttribute(
+        "title",
+        "Welcome to the directory",
+      );
+    } finally {
+      server.close();
+    }
+  });
+});
