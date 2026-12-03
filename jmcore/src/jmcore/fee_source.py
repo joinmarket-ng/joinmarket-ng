@@ -31,7 +31,9 @@ the configured maximum.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import json
 import math
 import time
 from typing import Any, NamedTuple
@@ -72,6 +74,13 @@ DEFAULT_FEE_SOURCE_URLS: dict[str, tuple[str, ...]] = {
 # observed mainnet fee rate). The real spending limit is the per-wallet
 # ``max_fee_rate_sat_vb`` cap enforced by every consumer on the final rate.
 ABSURD_FEE_RATE_SAT_VB = 5_000.0
+
+# Real fee responses are well under 1 KiB. Bounding the body and the whole
+# request keeps a hostile or broken provider from exhausting memory or holding
+# the send open with a slow drip; either failure falls through to the next
+# source.
+MAX_FEE_RESPONSE_BYTES = 64 * 1024
+FETCH_DEADLINE_SECONDS = 60.0
 
 # Process-wide circuit breaker. Tumbler phases create fresh backends, so health
 # memory must live here to avoid paying the same dead-onion timeout per phase.
@@ -270,10 +279,15 @@ async def fetch_fee_estimates(
             ) from exc
 
     try:
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-            data = response.json()
+        async with asyncio.timeout(FETCH_DEADLINE_SECONDS):
+            body = await _read_bounded(httpx.AsyncClient(**client_kwargs), url)
+        data = json.loads(body)
+    except FeeSourceError:
+        raise
+    except TimeoutError as exc:
+        raise FeeSourceError(
+            f"Fee source did not respond within {FETCH_DEADLINE_SECONDS:.0f}s"
+        ) from exc
     except httpx.HTTPError as exc:
         raise FeeSourceError(f"Fee source request failed: {exc}") from exc
     except ValueError as exc:
@@ -288,6 +302,21 @@ async def fetch_fee_estimates(
     estimates = parse_fee_estimates(data)
     logger.debug("Fetched fee estimates from {}: {}", url, estimates)
     return estimates
+
+
+async def _read_bounded(client: Any, url: str) -> bytes:
+    """GET *url* and return its body, refusing more than the response cap."""
+    async with client, client.stream("GET", url) as response:
+        response.raise_for_status()
+        declared = response.headers.get("content-length")
+        if declared is not None and declared.isdigit() and int(declared) > MAX_FEE_RESPONSE_BYTES:
+            raise FeeSourceError(f"Fee source response too large ({declared} bytes)")
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            body.extend(chunk)
+            if len(body) > MAX_FEE_RESPONSE_BYTES:
+                raise FeeSourceError(f"Fee source response exceeds {MAX_FEE_RESPONSE_BYTES} bytes")
+        return bytes(body)
 
 
 def _is_loopback_url(url: str) -> bool:

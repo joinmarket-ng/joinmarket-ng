@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
 
 from jmcore.fee_source import (
     ABSURD_FEE_RATE_SAT_VB,
+    MAX_FEE_RESPONSE_BYTES,
     FeeSourceError,
     _is_loopback_url,
     build_fee_source_proxy,
@@ -265,3 +268,73 @@ class TestFetchFeeEstimates:
             "https://example.com/fee-estimates", transport=httpx.MockTransport(handler)
         )
         assert estimates == {1: 20.0, 3: 10.0, 25: 2.0}
+
+
+_GOOD_FEES = {"fastestFee": 3, "halfHourFee": 2, "hourFee": 1, "economyFee": 1}
+
+
+class _Stream(httpx.AsyncByteStream):
+    """Streams chunks without a Content-Length, like a chunked response."""
+
+    def __init__(self, chunk: bytes, count: int, delay: float = 0.0) -> None:
+        self.chunk, self.count, self.delay = chunk, count, delay
+        self.sent = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for _ in range(self.count):
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            self.sent += 1
+            yield self.chunk
+
+
+class TestResponseBounds:
+    @pytest.mark.asyncio
+    async def test_oversized_streamed_body_is_refused_while_reading(self) -> None:
+        stream = _Stream(b" " * 16 * 1024, count=10_000)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=stream)
+
+        with pytest.raises(FeeSourceError, match="exceeds"):
+            await fetch_fee_estimates(
+                "https://example.com/fees", transport=httpx.MockTransport(handler)
+            )
+        assert stream.sent * len(stream.chunk) <= MAX_FEE_RESPONSE_BYTES + len(stream.chunk)
+
+    @pytest.mark.asyncio
+    async def test_oversized_declared_length_is_refused(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b" " * (MAX_FEE_RESPONSE_BYTES + 1))
+
+        with pytest.raises(FeeSourceError, match="too large"):
+            await fetch_fee_estimates(
+                "https://example.com/fees", transport=httpx.MockTransport(handler)
+            )
+
+    @pytest.mark.asyncio
+    async def test_slow_drip_hits_the_total_deadline(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("jmcore.fee_source.FETCH_DEADLINE_SECONDS", 0.2)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=_Stream(b" ", count=1_000, delay=0.05))
+
+        with pytest.raises(FeeSourceError, match="did not respond"):
+            await fetch_fee_estimates(
+                "https://example.com/fees", transport=httpx.MockTransport(handler)
+            )
+
+    @pytest.mark.asyncio
+    async def test_fallback_continues_past_an_oversized_source(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "huge.example":
+                return httpx.Response(200, stream=_Stream(b" " * 32 * 1024, count=100))
+            return httpx.Response(200, json=_GOOD_FEES)
+
+        result = await fetch_fee_estimates_with_fallback(
+            ["https://huge.example/fees", "https://ok.example/fees"],
+            transport=httpx.MockTransport(handler),
+        )
+
+        assert result.source_url == "https://ok.example/fees"
+        assert result.estimates[1] == 3.0
