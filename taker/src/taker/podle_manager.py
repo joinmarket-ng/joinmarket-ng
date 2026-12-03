@@ -6,7 +6,11 @@ from __future__ import annotations
 
 import binascii
 import json
+import os
+import stat
+import sys
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -95,8 +99,46 @@ def _validate_history(data: object) -> dict[str, Any]:
     return data
 
 
+@contextmanager
+def _exclusive_file_lock(lock_path: Path) -> Iterator[None]:
+    """Hold an advisory lock on an owner-only sidecar file."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"Commitment-history lock is not a regular file: {lock_path}")
+        if sys.platform == "win32":  # pragma: no cover - Windows
+            import msvcrt
+
+            # Unlike flock, msvcrt locks a byte range, so the file needs one byte.
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+    finally:
+        os.close(fd)
+
+
 class PoDLEManager:
-    """Manages tracking of used PoDLE commitments."""
+    """Manages tracking of used PoDLE commitments.
+
+    Several takers (CLI, tumbler, wallet daemon) can share one data directory.
+    Every read-modify-write of the history holds a sidecar lock and first merges
+    what other processes saved, so a commitment recorded elsewhere is neither
+    reused nor dropped by a later save. Plain reads need no lock because saves
+    replace the file atomically.
+    """
 
     def __init__(self, data_dir: Path | None = None, *, mnemonic: str | None = None) -> None:
         try:
@@ -108,13 +150,13 @@ class PoDLEManager:
         self.used_commitments: set[str] = set()
         self.external_commitments: dict[str, Any] = {}
         self._history_data: dict[str, Any] = {}
+        self._lock_depth = 0
         self._load(mnemonic=mnemonic)
 
-    def _load(self, *, mnemonic: str | None = None) -> None:
-        """Load used commitments from file."""
+    def _read_history(self) -> dict[str, Any]:
         try:
             with open(self.filepath, encoding="utf-8") as history:
-                data = _validate_history(json.load(history, object_pairs_hook=_unique_json_object))
+                return _validate_history(json.load(history, object_pairs_hook=_unique_json_object))
         except FileNotFoundError as exc:
             raise CommitmentHistoryError(
                 f"Commitment history is missing at {self.filepath}. Restore trusted history "
@@ -126,6 +168,10 @@ class PoDLEManager:
                 f"Could not load commitment history at {self.filepath}; bytes were left untouched. "
                 "Restore trusted history or resolve the read failure before retrying."
             ) from exc
+
+    def _load(self, *, mnemonic: str | None = None) -> None:
+        """Load used commitments from file."""
+        data = self._read_history()
         if history_requires_generation_authorization(self.filepath.parent.parent, data) and (
             mnemonic is None
             or not generated_wallet_is_authorized(self.filepath.parent.parent, mnemonic)
@@ -139,21 +185,54 @@ class PoDLEManager:
         self.external_commitments = data["external"]
         logger.debug(f"Loaded {len(self.used_commitments)} used PoDLE commitments")
 
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Hold the history lock with in-memory state merged from disk.
+
+        Re-entrant within this manager, so a save inside a locked selection
+        does not wait on its own lock.
+        """
+        if self._lock_depth:
+            yield
+            return
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(
+                    _exclusive_file_lock(self.filepath.with_name(f"{self.filepath.name}.lock"))
+                )
+            except OSError as exc:
+                raise CommitmentHistoryError(
+                    f"Could not lock commitment history at {self.filepath}. No fresh commitment "
+                    "was released; resolve the storage failure before retrying."
+                ) from exc
+            # Entries are only ever added, so a union cannot resurrect anything.
+            # A history that vanished or became invalid fails closed here.
+            saved = self._read_history()
+            self._history_data = saved
+            self.used_commitments |= {value.lower() for value in saved["used"]}
+            self.external_commitments = {**self.external_commitments, **saved["external"]}
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+
     def _save(self) -> None:
         """Save used commitments to file."""
-        try:
-            data = {
-                **self._history_data,
-                "used": sorted(self.used_commitments),
-                "external": self.external_commitments,
-            }
-            _validate_history(data)
-            atomic_write_sensitive_file(self.filepath, json.dumps(data, indent=2).encode())
-        except (OSError, ValueError, TypeError) as exc:
-            raise CommitmentHistoryError(
-                f"Could not persist commitment history at {self.filepath}. No fresh commitment "
-                "was released; resolve the storage failure before retrying."
-            ) from exc
+        with self._locked():
+            try:
+                data = {
+                    **self._history_data,
+                    "used": sorted(self.used_commitments),
+                    "external": self.external_commitments,
+                }
+                _validate_history(data)
+                atomic_write_sensitive_file(self.filepath, json.dumps(data, indent=2).encode())
+            except (OSError, ValueError, TypeError) as exc:
+                raise CommitmentHistoryError(
+                    f"Could not persist commitment history at {self.filepath}. No fresh "
+                    "commitment was released; resolve the storage failure before retrying."
+                ) from exc
 
     def get_utxo_retry_count(self, utxo_str: str, private_key: bytes, max_retries: int) -> int:
         """
@@ -207,33 +286,36 @@ class PoDLEManager:
         Returns:
             ExtendedPoDLECommitment or None if no fresh commitment available
         """
-        candidates = self._iter_fresh_commitments(
-            wallet_utxos,
-            cj_amount,
-            private_key_getter,
-            min_confirmations,
-            min_percent,
-            max_retries,
-        )
-        for utxo, podle in candidates:
-            commitment_hex = podle.commitment.hex()
-            self.used_commitments.add(commitment_hex)
-            self._save()
-
-            logger.info("Generated fresh PoDLE commitment")
-            logger.bind(sensitive=True).info(
-                "Generated fresh PoDLE for {} using index {} (utxo value={}, confs={})",
-                podle.utxo,
-                podle.index,
-                utxo.value,
-                utxo.confirmations,
+        # Selection and recording happen under one lock, so two takers on the
+        # same history cannot both pick the same unused index.
+        with self._locked():
+            candidates = self._iter_fresh_commitments(
+                wallet_utxos,
+                cj_amount,
+                private_key_getter,
+                min_confirmations,
+                min_percent,
+                max_retries,
             )
+            for utxo, podle in candidates:
+                commitment_hex = podle.commitment.hex()
+                self.used_commitments.add(commitment_hex)
+                self._save()
 
-            return ExtendedPoDLECommitment(
-                commitment=podle,
-                scriptpubkey=utxo.scriptpubkey,
-                blockheight=utxo.height,
-            )
+                logger.info("Generated fresh PoDLE commitment")
+                logger.bind(sensitive=True).info(
+                    "Generated fresh PoDLE for {} using index {} (utxo value={}, confs={})",
+                    podle.utxo,
+                    podle.index,
+                    utxo.value,
+                    utxo.confirmations,
+                )
+
+                return ExtendedPoDLECommitment(
+                    commitment=podle,
+                    scriptpubkey=utxo.scriptpubkey,
+                    blockheight=utxo.height,
+                )
 
         logger.error("Failed to generate any fresh PoDLE commitment from available UTXOs")
         return None
@@ -250,18 +332,19 @@ class PoDLEManager:
         """Return PoDLE-capable UTXOs without consuming a commitment index."""
         fresh: list[UTXOInfo] = []
         seen: set[tuple[str, int]] = set()
-        for utxo, _ in self._iter_fresh_commitments(
-            wallet_utxos,
-            cj_amount,
-            private_key_getter,
-            min_confirmations,
-            min_percent,
-            max_retries,
-        ):
-            outpoint = (utxo.txid, utxo.vout)
-            if outpoint not in seen:
-                fresh.append(utxo)
-                seen.add(outpoint)
+        with self._locked():
+            for utxo, _ in self._iter_fresh_commitments(
+                wallet_utxos,
+                cj_amount,
+                private_key_getter,
+                min_confirmations,
+                min_percent,
+                max_retries,
+            ):
+                outpoint = (utxo.txid, utxo.vout)
+                if outpoint not in seen:
+                    fresh.append(utxo)
+                    seen.add(outpoint)
         return fresh
 
     def _iter_fresh_commitments(

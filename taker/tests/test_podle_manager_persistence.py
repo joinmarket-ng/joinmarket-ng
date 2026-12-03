@@ -284,3 +284,72 @@ def test_imported_uppercase_commitment_is_not_reused(tmp_path: Path) -> None:
     fresh = manager.generate_fresh_commitment([utxo], 10_000_000, lambda _address: b"\x01" * 32)
     assert fresh is not None
     assert fresh.index == 1
+
+
+def _fresh(
+    manager: PoDLEManager, utxo: object, key: bytes = b"\x01" * 32
+) -> ExtendedPoDLECommitment | None:
+    return manager.generate_fresh_commitment([utxo], 10_000_000, lambda _address: key)
+
+
+def test_concurrent_managers_keep_each_others_records(tmp_path: Path) -> None:
+    initialize_commitment_history(tmp_path)
+    first = PoDLEManager(tmp_path)
+    second = PoDLEManager(tmp_path)
+
+    # Commitments depend on the key and index, so use distinct keys.
+    a = _fresh(first, make_utxo(txid_char="a"), b"\x01" * 32)
+    b = _fresh(second, make_utxo(txid_char="b"), b"\x02" * 32)
+
+    assert a is not None and b is not None
+    saved = set(json.loads(first.filepath.read_text())["used"])
+    assert {a.commitment.commitment.hex(), b.commitment.commitment.hex()} <= saved
+
+
+def test_manager_skips_an_index_another_manager_recorded(tmp_path: Path) -> None:
+    initialize_commitment_history(tmp_path)
+    first = PoDLEManager(tmp_path)
+    second = PoDLEManager(tmp_path)
+    utxo = make_utxo()
+
+    used_by_first = _fresh(first, utxo)
+    used_by_second = _fresh(second, utxo)
+
+    assert used_by_first is not None and used_by_second is not None
+    assert (used_by_first.index, used_by_second.index) == (0, 1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock conflicts between descriptors")
+def test_selection_waits_for_another_holder_of_the_history_lock(tmp_path: Path) -> None:
+    import fcntl
+    import threading
+
+    initialize_commitment_history(tmp_path)
+    manager = PoDLEManager(tmp_path)
+    lock_path = manager.filepath.with_name(f"{manager.filepath.name}.lock")
+    results: list[ExtendedPoDLECommitment | None] = []
+
+    with open(lock_path, "a+b") as other_process:
+        fcntl.flock(other_process.fileno(), fcntl.LOCK_EX)
+        worker = threading.Thread(target=lambda: results.append(_fresh(manager, make_utxo())))
+        worker.start()
+        worker.join(timeout=0.3)
+        assert worker.is_alive()
+        assert json.loads(manager.filepath.read_text())["used"] == []
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert results[0] is not None
+    assert oct(lock_path.stat().st_mode & 0o777) == oct(0o600)
+
+
+def test_history_corrupted_after_load_releases_nothing(tmp_path: Path) -> None:
+    initialize_commitment_history(tmp_path)
+    manager = PoDLEManager(tmp_path)
+    corrupt = '{"used": ['
+    manager.filepath.write_text(corrupt)
+
+    with pytest.raises(CommitmentHistoryError):
+        _fresh(manager, make_utxo())
+
+    assert manager.filepath.read_text() == corrupt
