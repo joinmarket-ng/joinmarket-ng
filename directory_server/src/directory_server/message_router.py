@@ -6,6 +6,7 @@ Implements Single Responsibility Principle: only handles message routing.
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 
@@ -30,6 +31,21 @@ _PUBLIC_OUTGOING_BYTES_PER_SEC = 16 * 1024 * 1024
 _PUBLIC_OUTGOING_BURST_BYTES = 64 * 1024 * 1024
 _MAX_OFFERS_PER_OWNER = 256
 _MAX_OFFER_ID_LENGTH = 64
+# Every handshaked peer may request the full peerlist. Concurrent requests
+# share one built list, so memory does not grow with requesters times peers.
+# A list is rebuilt when the registry changes, but at most once per window, so
+# connection churn cannot force a fresh copy per request.
+_PEERLIST_SNAPSHOT_REUSE_SEC = 2.0
+# Bounds how long a slow reader can keep an old snapshot alive. Honest clients
+# receive even a full directory well within this.
+_PEERLIST_SEND_DEADLINE_SEC = 300.0
+
+
+@dataclass(frozen=True, slots=True)
+class _PeerlistSnapshot:
+    generation: int
+    built_at: float
+    entries: tuple[str, ...]
 
 
 @dataclass(slots=True)
@@ -72,6 +88,31 @@ class MessageRouter:
         # DEBUG per message and summarized at INFO so a flood cannot grow the
         # log in proportion to its message rate.
         self._privmsg_counts = PrivateMessageCounts()
+        self._peerlist_snapshots: dict[tuple[NetworkType, bool], _PeerlistSnapshot] = {}
+
+    def _peerlist_entries(self, network: NetworkType, include_features: bool) -> tuple[str, ...]:
+        key = (network, include_features)
+        now = time.monotonic()
+        generation = self.peer_registry.generation
+        snapshot = self._peerlist_snapshots.get(key)
+        if snapshot is not None and (
+            snapshot.generation == generation
+            or now - snapshot.built_at < _PEERLIST_SNAPSHOT_REUSE_SEC
+        ):
+            return snapshot.entries
+
+        if include_features:
+            entries = tuple(
+                create_peerlist_entry(nick, loc, features=features)
+                for nick, loc, features in self.peer_registry.get_peerlist_with_features(network)
+            )
+        else:
+            entries = tuple(
+                create_peerlist_entry(nick, loc)
+                for nick, loc in self.peer_registry.get_peerlist_for_network(network)
+            )
+        self._peerlist_snapshots[key] = _PeerlistSnapshot(generation, now, entries)
+        return entries
 
     def take_privmsg_counts(self) -> PrivateMessageCounts:
         """Return the private message counters since the last call and reset them."""
@@ -506,17 +547,7 @@ class MessageRouter:
             to_key
         )
 
-        # Build list of entries
-        entries: list[str] = []
-        if include_features:
-            peers_with_features = self.peer_registry.get_peerlist_with_features(network)
-            entries = [
-                create_peerlist_entry(nick, loc, features=features)
-                for nick, loc, features in peers_with_features
-            ]
-        else:
-            peers = self.peer_registry.get_peerlist_for_network(network)
-            entries = [create_peerlist_entry(nick, loc) for nick, loc in peers]
+        entries = self._peerlist_entries(network, include_features)
 
         # Always send at least one response (even if empty) - clients wait for PEERLIST
         if not entries:
@@ -530,22 +561,32 @@ class MessageRouter:
 
         # Send entries in chunks
         chunks_sent = 0
-        for i in range(0, len(entries), chunk_size):
-            chunk = entries[i : i + chunk_size]
-            peerlist_msg = ",".join(chunk)
-            envelope = MessageEnvelope(message_type=MessageType.PEERLIST, payload=peerlist_msg)
+        try:
+            async with asyncio.timeout(_PEERLIST_SEND_DEADLINE_SEC):
+                for i in range(0, len(entries), chunk_size):
+                    chunk = entries[i : i + chunk_size]
+                    peerlist_msg = ",".join(chunk)
+                    envelope = MessageEnvelope(
+                        message_type=MessageType.PEERLIST, payload=peerlist_msg
+                    )
 
-            try:
-                await self._call_send(to_key, envelope.to_bytes(), expected_connection_id)
-                chunks_sent += 1
-                # Small delay between chunks to avoid overwhelming the connection
-                if i + chunk_size < len(entries):
-                    await asyncio.sleep(0.05)
-            except Exception as e:
-                logger.bind(sensitive=True).warning(
-                    f"Failed to send peerlist chunk {chunks_sent + 1} to {to_key}: {e}"
-                )
-                return
+                    try:
+                        await self._call_send(to_key, envelope.to_bytes(), expected_connection_id)
+                        chunks_sent += 1
+                        # Small delay between chunks to avoid overwhelming the connection
+                        if i + chunk_size < len(entries):
+                            await asyncio.sleep(0.05)
+                    except Exception as e:
+                        logger.bind(sensitive=True).warning(
+                            f"Failed to send peerlist chunk {chunks_sent + 1} to {to_key}: {e}"
+                        )
+                        return
+        except TimeoutError:
+            logger.bind(sensitive=True).warning(
+                f"Abandoned peerlist to {to_key} after {chunks_sent} chunks: "
+                f"not delivered within {_PEERLIST_SEND_DEADLINE_SEC:.0f}s"
+            )
+            return
 
         logger.bind(sensitive=True).debug(
             f"Sent peerlist to {to_key} ({len(entries)} peers in {chunks_sent} chunks, "

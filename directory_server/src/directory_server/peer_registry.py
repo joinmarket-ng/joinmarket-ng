@@ -51,6 +51,13 @@ class PeerRegistry:
         self.max_peers = max_peers
         self._peers: dict[str, PeerInfo] = {}
         self._owners: dict[str, PeerOwner] = {}
+        # Bumped on every change that can alter a peerlist, so callers can tell
+        # whether a list they built earlier is still current.
+        self._generation = 0
+
+    @property
+    def generation(self) -> int:
+        return self._generation
 
     def register(
         self,
@@ -92,6 +99,7 @@ class PeerRegistry:
             self._remove(old.peer_key)
 
         self._peers[key] = peer
+        self._generation += 1
         self._owners[key] = PeerOwner(
             connection_id=connection_id,
             verified_pubkey=verified_pubkey,
@@ -121,6 +129,7 @@ class PeerRegistry:
         peer = self._peers.pop(key, None)
         if peer is None:
             return None
+        self._generation += 1
         self._owners.pop(key, None)
         return peer
 
@@ -157,7 +166,9 @@ class PeerRegistry:
             return False
         peer = self.get_by_key(key)
         if peer:
-            peer.status = status
+            if peer.status is not status:
+                peer.status = status
+                self._generation += 1
             if status in (PeerStatus.CONNECTED, PeerStatus.HANDSHAKED):
                 peer.last_seen = datetime.now(UTC)
             return True
@@ -244,6 +255,7 @@ class PeerRegistry:
     def clear(self) -> None:
         self._peers.clear()
         self._owners.clear()
+        self._generation += 1
 
     def get_passive_peers(self, network: NetworkType | None = None) -> list[PeerInfo]:
         """

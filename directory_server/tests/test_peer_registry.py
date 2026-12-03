@@ -665,3 +665,26 @@ class TestIsMaker:
 
     def test_unknown_key(self, registry):
         assert registry.is_maker("nonexistent") is False
+
+
+def test_generation_tracks_peerlist_changes_only() -> None:
+    registry = PeerRegistry(max_peers=10)
+    peer = PeerInfo(
+        nick="gen",
+        onion_address="g" * 56 + ".onion",
+        port=5222,
+        network=NetworkType.MAINNET,
+        status=PeerStatus.HANDSHAKED,
+    )
+    start = registry.generation
+
+    registry.register(peer)
+    after_register = registry.generation
+    registry.update_last_seen("gen")
+    registry.update_status("gen", PeerStatus.HANDSHAKED)
+    unchanged = registry.generation
+    registry.update_status("gen", PeerStatus.DISCONNECTED)
+    after_status = registry.generation
+    registry.unregister("gen")
+
+    assert start < after_register == unchanged < after_status < registry.generation

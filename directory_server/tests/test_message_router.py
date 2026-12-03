@@ -1155,6 +1155,118 @@ class TestChunkedPeerlist:
         assert envelope.payload == ""
 
 
+def _peerlist_nicks(sent: list[bytes]) -> set[str]:
+    nicks: set[str] = set()
+    for data in sent:
+        payload = MessageEnvelope.from_bytes(data).payload
+        nicks.update(entry.split(";")[0] for entry in payload.split(",") if entry)
+    return nicks
+
+
+def _register_peer(registry: PeerRegistry, index: int) -> PeerInfo:
+    peer = PeerInfo(
+        nick=f"snap{index:02d}",
+        onion_address=f"{'abcdefghijklmnopqrstuvwxyz234567'[index % 32] * 56}.onion",
+        port=5222,
+        network=NetworkType.MAINNET,
+        status=PeerStatus.HANDSHAKED,
+    )
+    registry.register(peer)
+    return peer
+
+
+class TestPeerlistSnapshot:
+    """Concurrent GETPEERLIST requests share one built list."""
+
+    @pytest.mark.anyio
+    async def test_concurrent_requests_build_the_list_once(
+        self, registry: PeerRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for index in range(30):
+            _register_peer(registry, index)
+        builds = 0
+        original = registry.get_peerlist_for_network
+
+        def counting(network: NetworkType) -> list[tuple[str, str]]:
+            nonlocal builds
+            builds += 1
+            return original(network)
+
+        monkeypatch.setattr(registry, "get_peerlist_for_network", counting)
+        sent: dict[int, list[bytes]] = {}
+
+        async def mock_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+            sent.setdefault(int(peer_key), []).append(data)
+            await asyncio.sleep(0)
+
+        router = MessageRouter(peer_registry=registry, send_callback=mock_send)
+
+        await asyncio.gather(
+            *(router.send_peerlist(str(i), NetworkType.MAINNET) for i in range(50))
+        )
+
+        assert builds == 1
+        expected = {f"snap{index:02d}" for index in range(30)}
+        assert all(_peerlist_nicks(messages) == expected for messages in sent.values())
+        assert len(sent) == 50
+
+    @pytest.mark.anyio
+    async def test_registry_changes_are_served_after_the_reuse_window(
+        self, registry: PeerRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = [1000.0]
+        monkeypatch.setattr("directory_server.message_router.time.monotonic", lambda: clock[0])
+        sent: list[bytes] = []
+
+        async def mock_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+            sent.append(data)
+
+        router = MessageRouter(peer_registry=registry, send_callback=mock_send)
+        first = _register_peer(registry, 0)
+        await router.send_peerlist("requester", NetworkType.MAINNET)
+
+        # An unchanged registry keeps serving the same list indefinitely.
+        clock[0] += 3600
+        sent.clear()
+        await router.send_peerlist("requester", NetworkType.MAINNET)
+        assert _peerlist_nicks(sent) == {first.nick}
+
+        joined = _register_peer(registry, 1)
+        clock[0] += 3
+        sent.clear()
+        await router.send_peerlist("requester", NetworkType.MAINNET)
+        assert _peerlist_nicks(sent) == {first.nick, joined.nick}
+
+        registry.unregister(first.nick)
+        clock[0] += 3
+        sent.clear()
+        await router.send_peerlist("requester", NetworkType.MAINNET)
+        assert _peerlist_nicks(sent) == {joined.nick}
+
+    @pytest.mark.anyio
+    async def test_slow_reader_is_abandoned_at_the_send_deadline(
+        self, registry: PeerRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("directory_server.message_router._PEERLIST_SEND_DEADLINE_SEC", 0.2)
+        for index in range(30):
+            _register_peer(registry, index)
+        sends = 0
+
+        async def stalled_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+            nonlocal sends
+            sends += 1
+            if sends > 1:
+                await asyncio.sleep(3600)
+
+        router = MessageRouter(peer_registry=registry, send_callback=stalled_send)
+
+        await asyncio.wait_for(
+            router.send_peerlist("slow", NetworkType.MAINNET, chunk_size=10), timeout=5
+        )
+
+        assert sends == 2
+
+
 class TestPingPongRouting:
     """Tests for PING/PONG message routing."""
 
