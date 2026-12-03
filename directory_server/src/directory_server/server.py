@@ -140,12 +140,23 @@ class DirectoryServer:
             host=settings.health_check_host, port=settings.health_check_port
         )
 
+    @property
+    def stream_read_limit(self) -> int:
+        """Bytes a peer may buffer before its line must end.
+
+        Lines longer than ``max_line_length`` are rejected after reading, so a
+        larger buffer only lets each connection park unparsed bytes; at the
+        peer cap that sum exceeds the deployment memory limit. The extra two
+        bytes keep a maximum-length line terminated by CRLF readable.
+        """
+        return min(self.settings.max_message_size, self.settings.max_line_length + 2)
+
     async def start(self) -> None:
         self.server = await asyncio.start_server(
             self._client_connected,
             self.settings.host,
             self.settings.port,
-            limit=self.settings.max_message_size,
+            limit=self.stream_read_limit,
         )
 
         addr = self.server.sockets[0].getsockname()

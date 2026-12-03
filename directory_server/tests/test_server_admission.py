@@ -98,3 +98,53 @@ async def test_pending_handshake_admission_is_bounded_and_reclaimed() -> None:
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
         await server.stop()
+
+
+def test_read_buffer_is_bounded_by_line_length_not_message_size() -> None:
+    settings = DirectoryServerSettings(host="127.0.0.1", port=0, health_check_port=0)
+    server = DirectoryServer(settings, NetworkType.MAINNET, "J5TestNickOOOOOO")
+
+    assert settings.max_message_size > settings.max_line_length
+    assert server.stream_read_limit == settings.max_line_length + 2
+
+
+@pytest.mark.anyio
+async def test_maximum_length_line_with_crlf_still_fits_the_read_buffer() -> None:
+    settings = DirectoryServerSettings(host="127.0.0.1", port=0, health_check_port=0)
+    server = DirectoryServer(settings, NetworkType.MAINNET, "J5TestNickOOOOOO")
+    reader = asyncio.StreamReader(limit=server.stream_read_limit)
+    reader.feed_data(b"x" * settings.max_line_length + b"\r\n")
+
+    line = await reader.readuntil(b"\n")
+
+    assert len(line) == settings.max_line_length + 2
+
+
+@pytest.mark.anyio
+async def test_unterminated_input_past_the_line_limit_disconnects_promptly() -> None:
+    settings = DirectoryServerSettings(host="127.0.0.1", port=0, health_check_port=0)
+    server = DirectoryServer(settings, NetworkType.MAINNET, "J5TestNickOOOOOO")
+    server.server = await asyncio.start_server(
+        server._client_connected,
+        settings.host,
+        settings.port,
+        limit=server.stream_read_limit,
+    )
+    port = server.server.sockets[0].getsockname()[1]
+    reader, writer = await _connect_without_handshake(port)
+    try:
+        writer.write(b"x" * (settings.max_line_length * 2))
+        await writer.drain()
+
+        # Without the bound this waits for the 30 second handshake timeout. The
+        # server closes with our bytes unread, so the close may arrive as a reset.
+        try:
+            remaining = await asyncio.wait_for(reader.read(), timeout=5.0)
+        except ConnectionResetError:
+            remaining = b""
+        assert remaining == b""
+    finally:
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+        await server.stop()
