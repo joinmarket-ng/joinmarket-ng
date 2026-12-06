@@ -35,8 +35,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from jmwallet.wallet.models import UTXOInfo
+from jmwallet.wallet.rows import _STATE_TOKENS as _STATE_TOKENS
 from jmwallet.wallet.rows import (
-    _STATE_TOKENS,
     STATE_HELP,
     TAG_HELP,
     StateToken,

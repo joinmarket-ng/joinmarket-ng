@@ -176,12 +176,12 @@ def test_eighty_columns_long_wallet_name_renders_with_one_line_status(
     assert "abcd1234" in status_line
 
 
-def _line_with(frame: object, text: str) -> str:
+def _line_with(frame: Frame, text: str) -> str:
     """Return the rendered frame line containing ``text`` (anchor by content)."""
-    for line in frame.lines:  # type: ignore[attr-defined]
+    for line in frame.lines:
         if text in line:
             return line
-    raise AssertionError(f"no line containing {text!r}\n{frame.text}")  # type: ignore[attr-defined]
+    raise AssertionError(f"no line containing {text!r}\n{frame.text}")
 
 
 def test_state_column_and_marks_cover_all_utxo_kinds(

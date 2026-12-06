@@ -6,6 +6,7 @@ import curses
 import os
 import sys
 import time
+from typing import cast
 
 import pytest
 from _jmwallet_test_helpers import Frame, KeyEvent, StrictScreen
@@ -79,7 +80,7 @@ def _run(
     # plus labelled branch-group separators.
     display_items = utxo_selector._prepare_display_items(utxos)
     result = utxo_selector._run_selector(
-        screen,
+        cast(curses.window, screen),
         display_items,
         target_amount,
         allowed_mixdepth,
@@ -983,7 +984,7 @@ def test_eighty_columns_long_wallet_name_renders_with_one_line_status(
     screen = StrictScreen(22, 80, [_event(22, 80, ord("q"))])
 
     result = utxo_selector._run_selector(
-        screen,
+        cast(curses.window, screen),
         utxo_selector._prepare_display_items([coin]),
         0,
         None,
@@ -1009,7 +1010,13 @@ def test_width_below_minimum_prompt_names_width(patched_selector_curses: None) -
     screen = StrictScreen(24, 40, [_event(24, 40, ord("q"))])
 
     result = utxo_selector._run_selector(
-        screen, utxo_selector._prepare_display_items([coin]), 0, None, 0, set(), True
+        cast(curses.window, screen),
+        utxo_selector._prepare_display_items([coin]),
+        0,
+        None,
+        0,
+        set(),
+        True,
     )
 
     assert result == []
@@ -1023,7 +1030,13 @@ def test_short_terminal_prompt_names_height(patched_selector_curses: None) -> No
     screen = StrictScreen(3, 120, [_event(3, 120, ord("q"))])
 
     result = utxo_selector._run_selector(
-        screen, utxo_selector._prepare_display_items([coin]), 0, None, 0, set(), True
+        cast(curses.window, screen),
+        utxo_selector._prepare_display_items([coin]),
+        0,
+        None,
+        0,
+        set(),
+        True,
     )
 
     assert result == []

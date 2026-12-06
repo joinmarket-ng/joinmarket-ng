@@ -176,7 +176,7 @@ async def test_interactive_selection_suspends_logging_during_the_tui(
     behaviorally: a log call made while the TUI runs is dropped; logging
     works before and after the TUI again.
     """
-    records: list = []
+    records: list[object] = []
     handler_id = logger.add(lambda message: records.append(message), level="DEBUG")
     try:
         wallet = AsyncMock()
@@ -187,7 +187,9 @@ async def test_interactive_selection_suspends_logging_during_the_tui(
 
         import jmwallet.utxo_selector
 
-        def fake_select(utxos, *_args, **_kwargs):  # noqa: ANN001, ANN202
+        def fake_select(
+            utxos: list[UTXOInfo], *_args: object, **_kwargs: object
+        ) -> list[UTXOInfo]:
             logger.error("suppressed-while-tui-runs")
             return []
 

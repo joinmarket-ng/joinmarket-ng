@@ -31,7 +31,6 @@ from jmwallet.utxo_tui import (
     _minimum_table_width,
     _table_columns,
     _table_sep_width,
-    _utxo_state_col,
     _wrap_footer_fields,
     adjust_scroll,
     align_control_columns,
@@ -49,6 +48,7 @@ from jmwallet.utxo_tui import (
     utxo_status_text,
     wrap_status_text,
 )
+from jmwallet.utxo_tui import _utxo_state_col as _utxo_state_col
 from jmwallet.wallet.rows import SELECTOR_STATE_TOKENS
 
 if TYPE_CHECKING:

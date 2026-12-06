@@ -1708,7 +1708,7 @@ def test_freeze_viewport_keeps_selected_utxo_above_footer(
 
     from jmwallet.cli.freeze import _render_freeze_screen
 
-    utxos = [
+    utxos: list[UTXOInfo | None] = [
         UTXOInfo(
             txid=f"{index + 1:064x}",
             vout=0,
@@ -1722,9 +1722,11 @@ def test_freeze_viewport_keeps_selected_utxo_above_footer(
         for index in range(21)
     ]
     if has_bonds:
-        utxos[-1].locktime = 1
-        utxos[-1].scriptpubkey = "0020" + "22" * 32
-        utxos[-1].path = "m/84'/1'/0'/2/0"
+        bond = utxos[-1]
+        assert bond is not None
+        bond.locktime = 1
+        bond.scriptpubkey = "0020" + "22" * 32
+        bond.path = "m/84'/1'/0'/2/0"
 
     screen = MagicMock()
     screen.getmaxyx.return_value = (height, 160)

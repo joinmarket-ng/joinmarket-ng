@@ -416,7 +416,7 @@ class TestFrameTopEdge:
 
         from jmwallet.cli.freeze import _render_freeze_screen
 
-        utxos = [
+        utxos: list[UTXOInfo | None] = [
             UTXOInfo(
                 txid=f"{i + 1:064x}",
                 vout=0,
