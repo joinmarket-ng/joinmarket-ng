@@ -88,6 +88,12 @@ Full orchestrated suite (unit + Docker-backed suites, in parallel):
 
 When selecting Docker-marked tests manually, use `--fail-on-skip`.
 
+The `release-compat` suite runs CoinJoins that mix this tree with the last
+published release (maker and taker images). It blocks CI like the other suites.
+If a change intentionally breaks compatibility with the previous release, mark
+the affected test `xfail` with the issue reference and explain the break in the
+commit, instead of deleting the test. See `tests/e2e/README.md` for details.
+
 ### Rootless Docker Port Forwarding
 
 With rootless Docker using pasta and `--port-driver=implicit`, recent pasta

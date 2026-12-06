@@ -70,6 +70,7 @@ def pytest_configure(config: pytest.Config) -> None:
     - e2e: Tests requiring 'docker compose --profile e2e' (our implementation)
     - reference: Tests requiring 'docker compose --profile reference' (JAM web UI for reference JoinMarket)
     - reference_migration: Tests requiring the JAM mnemonic migration stack
+    - release_compat: Tests requiring 'docker compose --profile release-compat'
     - neutrino: Tests requiring 'docker compose --profile neutrino' (light client)
     - reference_maker: Tests requiring 'docker compose --profile reference-maker'
 
@@ -133,6 +134,7 @@ def pytest_collection_modifyitems(
             "e2e",
             "reference",
             "reference_migration",
+            "release_compat",
             "neutrino",
             "reference_maker",
             "neutrino_reference",

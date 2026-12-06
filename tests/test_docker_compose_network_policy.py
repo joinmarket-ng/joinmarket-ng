@@ -14,6 +14,8 @@ LOCAL_DIRECTORY_CLIENTS = {
     "migration-maker",
     "taker",
     "taker-reference",
+    "maker-prev",
+    "taker-prev",
     "maker1",
     "maker2",
     "maker3",
@@ -41,7 +43,7 @@ def test_orderbook_watcher_covers_every_maker_startup_directory() -> None:
     watcher_nodes = set(watcher["DIRECTORY_NODES"].split(","))
     watcher_ids = json.loads(watcher["NETWORK_CONFIG__NICK_AUTH_DIRECTORY_IDS"])
 
-    for name in ("maker1", "maker2", "maker3", "maker4", "maker5"):
+    for name in ("maker1", "maker2", "maker3", "maker4", "maker5", "maker-prev"):
         maker = dict(item.split("=", 1) for item in services[name]["environment"])
         maker_nodes = set(maker["DIRECTORY_SERVERS"].split(","))
         maker_ids = json.loads(maker["NETWORK_CONFIG__NICK_AUTH_DIRECTORY_IDS"])

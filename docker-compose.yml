@@ -206,6 +206,7 @@ services:
       - e2e
       - reference
       - reference-maker
+      - release-compat
       - neutrino
       - all
 
@@ -605,6 +606,121 @@ services:
       - all
 
   # ============================================================================
+  # Previous NG release (profile: release-compat)
+  # Mixed-version rounds between this tree and the last published release:
+  # maker1 (this tree) + maker-prev (release) serve an in-process taker from this
+  # tree and the release taker-prev. These services must never build locally,
+  # or the suite would silently test the tree against itself.
+  # JM_COMPAT_RELEASE selects the release tag (default: latest published).
+  # maker-prev and taker-prev reuse the maker2 and maker5 test wallets, so this
+  # profile must not run alongside e2e/reference/neutrino/all in one project.
+  # Only use settings and CLI flags that exist in the previous release.
+  # ============================================================================
+
+  maker-prev:
+    image: ghcr.io/joinmarket-ng/joinmarket-ng/maker:${JM_COMPAT_RELEASE:-latest}
+    container_name: jm-maker-prev
+    command: ["jm-maker", "start"]
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+        compress: "true"
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 512M
+    environment:
+      - MNEMONIC=minute faint grape plate stock mercy tent world space opera apple rocket
+      - NETWORK_CONFIG__NETWORK=testnet
+      - NETWORK_CONFIG__BITCOIN_NETWORK=regtest
+      - NETWORK_CONFIG__ALLOW_CLEARNET_CONNECTIONS=true
+      - BITCOIN__BACKEND_TYPE=descriptor_wallet
+      - BITCOIN__RPC_URL=http://jm-bitcoin:18443
+      - BITCOIN__RPC_USER=test
+      - BITCOIN__RPC_PASSWORD=test
+      - DIRECTORY_SERVERS=jm-directory:5222,jm-directory2:5223
+      - 'NETWORK_CONFIG__NICK_AUTH_DIRECTORY_IDS={"jm-directory:5222":"test:jm-directory-5222","jm-directory2:5223":"test:jm-directory2-5223"}'
+      - LOGGING__LEVEL=DEBUG
+      - MAKER__MIN_SIZE=10000
+      - MAKER__TX_FEE_CONTRIBUTION=500
+      - MAKER__CJ_FEE_RELATIVE=0.0005
+      - TOR__SOCKS_HOST=jm-tor
+      - TOR__SOCKS_PORT=9050
+      - TOR__CONTROL_HOST=jm-tor
+      - TOR__CONTROL_PORT=9051
+      - TOR__COOKIE_PATH=/var/lib/tor/control_auth_cookie
+      - MAKER__ONION_SERVING_HOST=0.0.0.0
+      - MAKER__ONION_SERVING_PORT=5000
+    volumes:
+      - maker-prev-data:/home/jm/.joinmarket-ng
+      - tor-data:/var/lib/tor:ro
+    networks:
+      - jm-network
+    depends_on:
+      bitcoin:
+        condition: service_healthy
+      directory:
+        condition: service_healthy
+      directory2:
+        condition: service_healthy
+      tor:
+        condition: service_healthy
+      wallet-funder:
+        condition: service_completed_successfully
+    profiles:
+      - release-compat
+
+  # Driven with `docker compose run --rm taker-prev jm-taker coinjoin ...`.
+  taker-prev:
+    image: ghcr.io/joinmarket-ng/joinmarket-ng/taker:${JM_COMPAT_RELEASE:-latest}
+    container_name: jm-taker-prev
+    restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+        compress: "true"
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 512M
+    environment:
+      - MNEMONIC=lemon orchard violet bargain travel orange brown dolphin hour ribbon canyon coral
+      - NETWORK_CONFIG__NETWORK=testnet
+      - NETWORK_CONFIG__BITCOIN_NETWORK=regtest
+      - NETWORK_CONFIG__ALLOW_CLEARNET_CONNECTIONS=true
+      - BITCOIN__BACKEND_TYPE=descriptor_wallet
+      - BITCOIN__RPC_URL=http://jm-bitcoin:18443
+      - BITCOIN__RPC_USER=test
+      - BITCOIN__RPC_PASSWORD=test
+      - DIRECTORY_SERVERS=jm-directory:5222,jm-directory2:5223
+      - 'NETWORK_CONFIG__NICK_AUTH_DIRECTORY_IDS={"jm-directory:5222":"test:jm-directory-5222","jm-directory2:5223":"test:jm-directory2-5223"}'
+      - LOGGING__LEVEL=DEBUG
+      - TOR__SOCKS_HOST=jm-tor
+      - TOR__SOCKS_PORT=9050
+    volumes:
+      - taker-prev-data:/home/jm/.joinmarket-ng
+    networks:
+      - jm-network
+    depends_on:
+      bitcoin:
+        condition: service_healthy
+      directory:
+        condition: service_healthy
+      directory2:
+        condition: service_healthy
+      tor:
+        condition: service_healthy
+    profiles:
+      - release-compat
+
+  # ============================================================================
   # E2E Test Setup (profile: e2e)
   # Two makers + infrastructure for automated testing
   # ============================================================================
@@ -639,6 +755,7 @@ services:
       - reference
       - neutrino
       - reference-migration
+      - release-compat
       - all
 
   # Maker 1 for e2e tests
@@ -709,6 +826,7 @@ services:
       - e2e
       - reference
       - neutrino
+      - release-compat
       - all
 
   # Maker 2 for e2e tests
@@ -1102,6 +1220,7 @@ services:
       - reference-maker
       - neutrino
       - reference-migration
+      - release-compat
       - all
 
   tor:
@@ -1141,6 +1260,7 @@ services:
       - reference-maker
       - neutrino
       - reference-migration
+      - release-compat
       - all
 
   # Init container for JAM config files
@@ -1523,6 +1643,8 @@ volumes:
   maker-neutrino-data:
   taker-data:
   taker-reference-data:
+  maker-prev-data:
+  taker-prev-data:
   maker-data:
   migration-maker-data:
   taker-neutrino-data:

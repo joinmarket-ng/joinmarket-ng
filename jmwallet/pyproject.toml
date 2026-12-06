@@ -51,6 +51,7 @@ markers = [
     "e2e: marks tests requiring Docker e2e profile",
     "reference: marks tests requiring Docker reference profile",
     "reference_migration: marks the mnemonic-only JAM maker migration suite",
+    "release_compat: marks mixed-version CoinJoins against the previous NG release",
     "neutrino: marks tests requiring Docker neutrino profile",
     "reference_maker: marks tests requiring Docker reference-maker profile",
     "flaky: marks tests that may fail due to external dependencies",

@@ -55,6 +55,24 @@ pytest -m reference_maker --fail-on-skip
 docker compose --profile reference-maker down -v
 ```
 
+### Release-compat profile (this tree vs the previous NG release)
+
+Runs `maker1` from this tree next to `maker-prev`, the published maker image of the
+last release, then completes one CoinJoin with an in-process taker from this tree and
+one with `taker-prev`, the release taker. Every round therefore mixes versions.
+The release images are pulled, never built. Set `JM_COMPAT_RELEASE=<tag>` to pin a
+release instead of `latest`.
+
+```bash
+./scripts/run_parallel_tests.sh --suite release-compat
+JM_COMPAT_RELEASE=0.44.1 ./scripts/run_parallel_tests.sh --suite release-compat
+```
+
+`maker-prev` and `taker-prev` reuse e2e test wallets, so do not run this profile in the
+same Compose project as `e2e`. Their commands and environment may only use settings
+that exist in the previous release. When a setting is renamed, update them after the
+next release ships.
+
 ## Marker Reference
 
 Main markers in `pytest.ini`:
@@ -64,6 +82,7 @@ Main markers in `pytest.ini`:
 - `reference`: JAM reference compatibility
 - `neutrino`: BIP157/BIP158 backend tests
 - `reference_maker`: JAM makers with our taker
+- `release_compat`: mixed-version rounds with the previous NG release
 - `slow`: long-running tests
 
 Examples:

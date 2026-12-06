@@ -147,6 +147,7 @@ declare -A SUITE_SLOT=(
     [reference-maker]=8
     [tumbler]=9
     [reference-migration]=10
+    [release-compat]=11
 )
 
 # Service slot index within a suite's port window.
@@ -448,6 +449,20 @@ services:
       jm-network:
         aliases:
           - jm-taker-neutrino
+
+  maker-prev:
+    container_name: ${prefix}-maker-prev
+    networks:
+      jm-network:
+        aliases:
+          - jm-maker-prev
+
+  taker-prev:
+    container_name: ${prefix}-taker-prev
+    networks:
+      jm-network:
+        aliases:
+          - jm-taker-prev
 YAML
 
     echo "$override_file"
@@ -770,7 +785,7 @@ restart_makers() {
 cleanup_suite() {
     local suite=$1
     log_info "Cleaning up suite: $suite"
-    compose_cmd "$suite" --profile e2e --profile reference --profile neutrino --profile reference-maker --profile reference-migration down -v 2>/dev/null || true
+    compose_cmd "$suite" --profile e2e --profile reference --profile neutrino --profile reference-maker --profile reference-migration --profile release-compat down -v 2>/dev/null || true
     compose_cmd "$suite" down --remove-orphans -v 2>/dev/null || true
     rm -rf "${PARALLEL_DIR}/shared/${suite}" 2>/dev/null || true
 }
@@ -1339,6 +1354,66 @@ run_suite_reference_migration() {
     return $rc
 }
 
+# Mixed-version CoinJoins against the last published release (maker-prev and
+# taker-prev images). Those images are always pulled, never built, so a stale
+# local tag cannot hide a newer release.
+run_suite_release_compat() {
+    local suite="release-compat"
+    local log="${PARALLEL_DIR}/${suite}.log"
+    local btc_rpc=$(host_port "$suite" btc_rpc)
+    local dir_port=$(host_port "$suite" dir)
+    local obwatch_port=$(host_port "$suite" obwatch)
+    local prefix="${CONTAINER_PREFIX}-${suite}"
+
+    log_suite "Starting: Previous Release Compatibility Tests ($suite)"
+    local rc=0
+    set +e
+    (
+        set -e
+        generate_override "$suite"
+        cleanup_suite "$suite"
+
+        compose_cmd "$suite" --profile release-compat pull maker-prev taker-prev
+        compose_cmd "$suite" --profile release-compat up -d \
+            bitcoin miner directory directory2 orderbook-watcher tor-init tor \
+            wallet-funder maker1 maker-prev
+        log_info "[$suite] Previous release: $(docker image inspect --format \
+            '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .RepoDigests 0}}' \
+            "$(docker inspect --format '{{.Image}}' "${prefix}-maker-prev")")"
+
+        if ! wait_for_bitcoin_rpc "$suite" "$btc_rpc"; then
+            log_error "Bitcoin RPC not ready on host port $btc_rpc for suite $suite"
+            return 1
+        fi
+        wait_for_port "$dir_port" "Directory ($suite)"
+        wait_for_wallet_funder "$suite"
+        wait_for_tor "$suite"
+        wait_for_maker_offers "$suite" "$obwatch_port" 2
+
+        BITCOIN_RPC_URL="http://127.0.0.1:${btc_rpc}" \
+        BITCOIN_RPC_USER=test \
+        BITCOIN_RPC_PASSWORD=test \
+        DIRECTORY_PORT="${dir_port}" \
+        OBWATCH_URL="http://127.0.0.1:${obwatch_port}" \
+        JM_CONTAINER_PREFIX="${prefix}" \
+        COMPOSE_PROJECT_NAME="${PROJECT_PREFIX}-${suite}" \
+        COVERAGE_FILE=".coverage.${suite}" \
+        pytest -c pytest.ini -m release_compat --fail-on-skip \
+            -lv --timeout=900 --reruns=1 --reruns-delay=10 \
+            --cov --cov-report=term-missing \
+            tests/e2e/test_release_compat.py
+    ) > "$log" 2>&1
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
+        dump_suite_logs "$suite" "$rc" "$log" \
+            bitcoin directory directory2 tor orderbook-watcher wallet-funder \
+            maker1 maker-prev
+    fi
+    cleanup_suite "$suite"
+    return $rc
+}
+
 run_suite_neutrino_functional() {
     local suite="neutrino-functional"
     local log="${PARALLEL_DIR}/${suite}.log"
@@ -1720,6 +1795,7 @@ main() {
     launch_suite "reference-interop" run_suite_reference_interop
     launch_suite "reference-legacy" run_suite_reference_legacy
     launch_suite "reference-migration" run_suite_reference_migration
+    launch_suite "release-compat" run_suite_release_compat
     launch_suite "neutrino-functional" run_suite_neutrino_functional
     launch_suite "neutrino-coinjoin" run_suite_neutrino_coinjoin
     launch_suite "neutrino-reference" run_suite_neutrino_reference
@@ -1840,6 +1916,7 @@ case "${1:-}" in
             reference-interop)     run_suite_reference_interop ;;
             reference-legacy)      run_suite_reference_legacy ;;
             reference-migration)   run_suite_reference_migration ;;
+            release-compat)        run_suite_release_compat ;;
             neutrino-functional)   run_suite_neutrino_functional ;;
             neutrino-coinjoin)     run_suite_neutrino_coinjoin ;;
             neutrino-reference)    run_suite_neutrino_reference ;;
@@ -1893,6 +1970,8 @@ Available suites:
   reference-interop     Reference interop tests (our maker + JAM taker)
   reference-legacy      Reference legacy tests (JAM coinjoin + bond import)
   reference-migration   Mnemonic-only JAM wallet migration into an NG maker
+  release-compat        Mixed-version CoinJoins with the previous NG release
+                        (JM_COMPAT_RELEASE=<tag>, default latest)
   neutrino-functional   Neutrino functional tests
   neutrino-coinjoin     Neutrino CoinJoin tests
   neutrino-reference    Neutrino + reference combined tests
