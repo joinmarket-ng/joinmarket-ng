@@ -3270,6 +3270,27 @@ class TestNeutrinoIncompatibleMakerReplacement:
         taker.directory_client.send_privmsg.assert_not_awaited()
         taker.directory_client.wait_for_responses.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_phase_auth_short_pool_does_not_blame_neutrino_compat(self):
+        """A pool that is short for other reasons must not report a compat problem."""
+        taker = self._make_neutrino_taker(minimum_makers=2)
+        compatible = MakerSession(
+            nick="J5good", offer=_simple_offer("J5good"), supports_neutrino_compat=True
+        )
+        compatible.crypto, _ = make_crypto_pair()
+        taker._session.maker_sessions = {"J5good": compatible}
+        records: list[str] = []
+        sink = logger.add(lambda message: records.append(str(message)), level="ERROR")
+        try:
+            result = await taker._session._phase_auth()
+        finally:
+            logger.remove(sink)
+
+        assert result.success is False
+        assert result.failed_makers == []
+        assert any("Not enough makers left to authenticate: 1 < 2" in r for r in records)
+        assert not any("neutrino_compat" in r for r in records)
+
     def test_process_pubkey_response_parses_features(self):
         """The shared !pubkey processing must record neutrino_compat support."""
         from taker.coinjoin_session import CoinJoinSession

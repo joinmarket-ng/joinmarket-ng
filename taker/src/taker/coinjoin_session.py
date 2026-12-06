@@ -779,11 +779,17 @@ class CoinJoinSession:
             # Report incompatible makers as failed so the replacement loop can
             # ignore them and pick substitutes before any PoDLE proof is revealed.
             if len(self.maker_sessions) < self.config.minimum_makers:
-                logger.error(
-                    f"Not enough compatible makers: {len(self.maker_sessions)} "
-                    f"< {self.config.minimum_makers}. Neutrino takers require makers that "
-                    f"provide extended UTXO metadata (neutrino_compat)."
-                )
+                if incompatible_makers:
+                    logger.error(
+                        f"Not enough compatible makers: {len(self.maker_sessions)} "
+                        f"< {self.config.minimum_makers}. Neutrino takers require makers that "
+                        f"provide extended UTXO metadata (neutrino_compat)."
+                    )
+                else:
+                    logger.error(
+                        f"Not enough makers left to authenticate: {len(self.maker_sessions)} "
+                        f"< {self.config.minimum_makers}"
+                    )
                 return PhaseResult(success=False, failed_makers=incompatible_makers)
 
         # A key-only !pubkey may be another message the maker signed, re-labelled
