@@ -365,7 +365,7 @@ _jm_wallet() {
           _arguments \
             '--fee-rate=[Fee rate in sat/vB]: :' \
             '--master-fingerprint=[Master key fingerprint (4 bytes hex, e.g. '\''aabbccdd'\''). Found in Sparrow\: Settings -> Keystore -> Master fingerprint. Enables Sparrow and HWI to identify the signing key.]: :' \
-            '--derivation-path=[BIP32 derivation path of the key used for the bond (e.g. "m/84'\''/0'\''/0'\''/0/0"). This is the path of the address whose pubkey was used in '\''create-bond-address'\''. Check Sparrow\: Addresses tab -> right-click the address -> Copy -> Derivation Path.]: :' \
+            '--derivation-path=[BIP32 derivation path of the key used for the bond (e.g. "m/84'\''/0'\''/0'\''/0/0"). This is the path of the address whose pubkey was used in '\''create-bond-address'\''. In Sparrow, double-click the address in the Addresses tab; the Receive tab shows its derivation.]: :' \
             '--output=[Save PSBT to file (default\: stdout only)]:file:_files' \
             '--test-unfunded[Allow generating a test PSBT even when the bond is unfunded, using a synthetic UTXO for signer compatibility testing.]' \
             '--test-utxo-value=[Synthetic UTXO value in sats when using --test-unfunded (default\: 100000).]: :' \

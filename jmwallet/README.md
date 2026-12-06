@@ -1577,10 +1577,10 @@ For full documentation, see [jmwallet Documentation](https://joinmarket-ng.githu
 │                                        for the bond (e.g.                    │
 │                                        "m/84'/0'/0'/0/0"). This is the path  │
 │                                        of the address whose pubkey was used  │
-│                                        in 'create-bond-address'. Check       │
-│                                        Sparrow: Addresses tab -> right-click │
-│                                        the address -> Copy -> Derivation     │
-│                                        Path.                                 │
+│                                        in 'create-bond-address'. In Sparrow, │
+│                                        double-click the address in the       │
+│                                        Addresses tab; the Receive tab shows  │
+│                                        its derivation.                       │
 │ --fee-rate            -f      <float>  Fee rate in sat/vB [default: 1.0]     │
 │ --fetch-funding-tx            <bool>   Retrieve the funding transaction from │
 │                                        the configured backend                │

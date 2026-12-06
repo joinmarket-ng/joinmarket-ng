@@ -266,11 +266,12 @@ def create_bond_address(
     print("  2. Go to Addresses tab")
     print("  3. Choose any address from the Deposit (m/84'/0'/0'/0/x) or")
     print("     Change (m/84'/0'/0'/1/x) account - use index 0 for simplicity")
-    print("  4. Right-click the address and select 'Copy Public Key'")
-    print("     If Sparrow copies it as 'wpkh(03abcd...)', that's fine -")
-    print("     this command strips the wpkh() wrapper automatically")
-    print("  5. Note the DERIVATION PATH: double-click the address (or click the")
-    print("     receive arrow) to see it (e.g., m/84'/0'/0'/0/0)")
+    print("  4. Right-click the address and select 'Copy Output Descriptor'")
+    print("     This gives 'wpkh(03abcd...)'; the hex inside is the public key.")
+    print("     Paste it as is, this command strips the wpkh() wrapper.")
+    print("     Do not use 'Copy Output Script Bytes' (0014...), it is not the key.")
+    print("  5. Note the DERIVATION PATH: double-click the address to open it in")
+    print("     the Receive tab, which shows it (e.g., m/84'/0'/0'/0/0)")
     print("  6. Note the MASTER FINGERPRINT: go to Settings (bottom-left) ->")
     print("     Keystores section (e.g., aabbccdd)")
     print("  -> You will need both when running 'spend-bond' later")
@@ -1239,8 +1240,8 @@ def spend_bond(
                 "BIP32 derivation path of the key used for the bond "
                 "(e.g. \"m/84'/0'/0'/0/0\"). "
                 "This is the path of the address whose pubkey was used in "
-                "'create-bond-address'. Check Sparrow: Addresses tab -> "
-                "right-click the address -> Copy -> Derivation Path."
+                "'create-bond-address'. In Sparrow, double-click the address "
+                "in the Addresses tab; the Receive tab shows its derivation."
             ),
         ),
     ] = None,
@@ -1501,7 +1502,8 @@ def spend_bond(
             logger.error(
                 "--master-fingerprint and --derivation-path must both be provided. "
                 "In Sparrow: Settings -> Keystore for the fingerprint, "
-                "Addresses tab -> right-click -> Copy -> Derivation Path for the path."
+                "double-click the address in the Addresses tab and read the "
+                "derivation in the Receive tab for the path."
             )
             raise typer.Exit(1)
 

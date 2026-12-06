@@ -210,9 +210,23 @@ signed PSBT returned by HWI or a QR signer.
 
 ### Create And Certify
 
-1. Obtain a compressed public key from the external wallet. In Sparrow, use the
-   Addresses tab, record the derivation path, and find the master fingerprint
-   under Settings and Keystores.
+1. Obtain a compressed public key from the external wallet, plus its derivation
+   path and the wallet's master fingerprint. In Sparrow:
+
+   - Public key: in the Addresses tab, right-click a Receive or Change address
+     and choose Copy Output Descriptor. This gives `wpkh(02...)` or
+     `wpkh(03...)`; the 66 hex characters inside the parentheses are the
+     compressed public key. You can pass the whole `wpkh(...)` string to
+     `create-bond-address`. Do not use the output script bytes (`0014...`),
+     which only contain a hash of the key.
+   - Derivation path: double-click the same address to open it in the Receive
+     tab, which shows its derivation (for example `m/84'/0'/0'/0/5`). It is the
+     keystore derivation shown under Settings, followed by `/0/<index>` for a
+     Receive address or `/1/<index>` for a Change address.
+   - Master fingerprint: Settings, Keystores section.
+
+   Record which address you used. Its key signs the certificate in step 5, and
+   its derivation path and master fingerprint are needed to redeem the bond.
 
 2. Create the bond address without funding it. Outside mainnet, pass the network
    explicitly.
