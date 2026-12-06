@@ -154,6 +154,10 @@ async def test_peerlist_deadline_covers_blocked_pong_after_partial_response() ->
 @pytest.mark.asyncio
 async def test_peerlist_processing_time_counts_toward_total_deadline() -> None:
     client, connection = _client()
+    # A generous first-response window keeps slow CI runners from timing out before
+    # the first chunk arrives; only processing time should exhaust the deadline.
+    client._peerlist_timeout = 0.3
+    total_deadline = client._peerlist_timeout + client._peerlist_chunk_timeout
     connection.receive.side_effect = [
         _frame(MessageType.PEERLIST, f"{MAKER};maker.onion:5222"),
         TimeoutError(),
@@ -162,12 +166,13 @@ async def test_peerlist_processing_time_counts_toward_total_deadline() -> None:
 
     def slow_process(line: str) -> tuple[list, bool]:
         result = process(line)
-        # Deliberately block the event loop to model synchronous chunk work.
-        time.sleep(0.12)
+        # Deliberately block the event loop past the whole deadline to model
+        # synchronous chunk work.
+        time.sleep(total_deadline + 0.05)
         return result
 
     client._process_peerlist_response = slow_process  # type: ignore[method-assign]
-    async with asyncio.timeout(0.8):
+    async with asyncio.timeout(2.0):
         result = await client._fetch_peerlist_result()
     assert result.snapshot is None
     assert [nick for nick, _, _ in result.peers] == [MAKER]
