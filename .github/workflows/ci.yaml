@@ -1369,6 +1369,58 @@ jobs:
           path: tmp/parallel-tests/i0/reference-migration.log
         if: always()
 
+  # Mixed-version CoinJoins between this commit and the last published release
+  # (maker-prev/taker-prev pull the release images; JM_COMPAT_RELEASE pins a tag).
+  test-release-compat:
+    needs: build-images
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          # Intentional fork checkout; see the pull_request_target note at the top.
+          allow-unsafe-pr-checkout: true
+      - uses: ./.github/actions/setup-python-deps
+        with:
+          components: jmcore,jmwallet,directory_server,orderbook_watcher,maker,taker
+          install-dev: 'true'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull pre-built images
+        run: |
+          docker pull $DIRECTORY_SERVER_IMAGE
+          docker pull $ORDERBOOK_WATCHER_IMAGE
+          docker pull $MAKER_IMAGE
+
+      - name: Run previous release compatibility suite
+        run: ./scripts/run_parallel_tests.sh --no-build --suite release-compat
+
+      - name: Upload release compatibility test log
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-compat-results
+          path: tmp/parallel-tests/i0/release-compat.log
+        if: always()
+
   test-neutrino-functional:
     needs: build-images
     runs-on: ubuntu-latest
@@ -2215,6 +2267,7 @@ jobs:
       - test-reference-interop
       - test-reference-legacy
       - test-reference-migration
+      - test-release-compat
       - test-neutrino-functional
       - test-neutrino-coinjoin
       - test-neutrino-reference
