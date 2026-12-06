@@ -46,6 +46,7 @@ from jmwallet.wallet.service import WalletService
 from loguru import logger
 
 from maker.background_tasks import BackgroundTasksMixin
+from maker.coinjoin import CoinJoinState
 from maker.config import MakerConfig
 from maker.direct_connection import DirectConnectionMixin, DirectConnectionState
 from maker.directory_pool import MakerDirectoryPool
@@ -1555,6 +1556,40 @@ class MakerBot(BackgroundTasksMixin, ProtocolHandlersMixin, DirectConnectionMixi
         self._active_podle_outpoints[outpoint] = session
         session.podle_outpoint = outpoint
         return True
+
+    async def _admit_podle_outpoint(self, outpoint: tuple[str, int], session: MakerSession) -> bool:
+        """Reserve a PoDLE UTXO, superseding an idle session that already disclosed IOAUTH.
+
+        A taker that restarts after receiving ``!ioauth`` cannot finish the old
+        round, yet its session holds the outpoint until the pre-sign timeout.
+        Only the UTXO owner can produce a valid PoDLE for it, so a newer verified
+        session from the same owner may replace one that is idle and unsigned.
+        Expiry burns the old disclosed commitment and releases its inputs, which
+        keeps the one-session-per-outpoint bound.
+        """
+        owner = self._active_podle_outpoints.get(outpoint)
+        if owner is not None and owner is not session:
+            owner_key = (owner.generation_id, owner.taker_nick)
+            owner_is_active = self.active_sessions.get(owner_key) is owner
+            if (
+                owner.state != CoinJoinState.IOAUTH_SENT
+                or owner.signing_boundary_crossed
+                or owner.cleanup_started
+                or owner.pending_handlers > 0
+                or owner.handler_task is not None
+                or owner.lock.locked()
+                or not owner_is_active
+            ):
+                return False
+            logger.info("Superseding idle session that holds the same PoDLE authorization UTXO")
+            logger.bind(sensitive=True).info(
+                f"Superseding session of {owner.taker_nick} with {session.taker_nick} "
+                f"for PoDLE outpoint {outpoint[0][:16]}...:{outpoint[1]}"
+            )
+            await self._expire_timed_out_session(owner_key, owner)
+            if session.cleanup_started:
+                return False
+        return self._reserve_podle_outpoint(outpoint, session)
 
     def _release_podle_outpoint(self, session: MakerSession) -> None:
         """Release a PoDLE UTXO reservation if this session still owns it."""

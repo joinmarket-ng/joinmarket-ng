@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Any
 
@@ -285,7 +285,7 @@ class CoinJoinSession:
         kphex: str,
         exclude_utxos: set[tuple[str, int]] | None = None,
         active_check: Callable[[], bool] | None = None,
-        podle_admission: Callable[[tuple[str, int]], bool] | None = None,
+        podle_admission: Callable[[tuple[str, int]], Awaitable[bool]] | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         """
         Handle !auth message from taker.
@@ -515,7 +515,7 @@ class CoinJoinSession:
             )
             self.commitment_authenticated = True
 
-            if podle_admission is not None and not podle_admission((utxo_txid, utxo_vout)):
+            if podle_admission is not None and not await podle_admission((utxo_txid, utxo_vout)):
                 logger.warning("Rejecting concurrent PoDLE authorization UTXO")
                 logger.bind(sensitive=True).warning(
                     f"Rejecting concurrent PoDLE outpoint from {self.taker_nick}: "

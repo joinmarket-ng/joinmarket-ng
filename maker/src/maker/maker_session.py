@@ -408,7 +408,7 @@ class MakerSession:
                 revelation,
                 kphex,
                 active_check=lambda: self.is_active(bot),
-                podle_admission=lambda outpoint: bot._reserve_podle_outpoint(outpoint, self),
+                podle_admission=lambda outpoint: bot._admit_podle_outpoint(outpoint, self),
             )
             if not self.is_active(bot):
                 return

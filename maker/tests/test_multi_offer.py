@@ -669,6 +669,64 @@ class TestMakerBotMultiOfferFill:
         assert maker_bot._reserve_podle_outpoint(outpoint, second) is True
 
     @pytest.mark.asyncio
+    async def test_podle_outpoint_supersedes_idle_ioauth_session(self, maker_bot) -> None:
+        """A restarted taker can retry with the same UTXO instead of waiting out !tx."""
+        old_commitment = "31" * 32
+        old = self._session("J5OldTaker", old_commitment, state=CoinJoinState.IOAUTH_SENT)
+        new = self._session("J5NewTaker", "32" * 32, state=CoinJoinState.AUTH_RECEIVED)
+        outpoint = ("ab" * 32, 1)
+        maker_bot.active_sessions[_session_key("J5OldTaker")] = old
+        maker_bot.active_sessions[_session_key("J5NewTaker")] = new
+        maker_bot._reserved_commitments.add(old_commitment)
+        maker_bot._broadcast_commitment = AsyncMock(return_value=True)
+        assert maker_bot._reserve_podle_outpoint(outpoint, old) is True
+
+        assert await maker_bot._admit_podle_outpoint(outpoint, new) is True
+
+        assert maker_bot._active_podle_outpoints[outpoint] is new
+        assert _session_key("J5OldTaker") not in maker_bot.active_sessions
+        assert old.expired is True
+        assert old.podle_outpoint is None
+        old.inner.wallet.release_coinjoin_inputs.assert_called_once()
+        # The old commitment was disclosed with !ioauth, so it is burned as on timeout.
+        maker_bot._broadcast_commitment.assert_awaited_once_with(old_commitment)
+        assert old_commitment not in maker_bot._reserved_commitments
+
+    @pytest.mark.parametrize(
+        "busy",
+        ["pubkey_state", "tx_received_state", "pending_handler", "lock_held", "signed"],
+    )
+    @pytest.mark.asyncio
+    async def test_podle_outpoint_does_not_supersede_busy_session(
+        self, maker_bot, busy: str
+    ) -> None:
+        """Only an idle, unsigned session waiting for !tx may be replaced."""
+        state = {
+            "pubkey_state": CoinJoinState.PUBKEY_SENT,
+            "tx_received_state": CoinJoinState.TX_RECEIVED,
+        }.get(busy, CoinJoinState.IOAUTH_SENT)
+        old = self._session("J5OldTaker", "41" * 32, state=state)
+        new = self._session("J5NewTaker", "42" * 32, state=CoinJoinState.AUTH_RECEIVED)
+        if busy == "pending_handler":
+            old.pending_handlers = 1
+        elif busy == "lock_held":
+            await old.lock.acquire()
+        elif busy == "signed":
+            old.inner.signing_boundary_crossed = True
+        outpoint = ("ab" * 32, 2)
+        maker_bot.active_sessions[_session_key("J5OldTaker")] = old
+        maker_bot.active_sessions[_session_key("J5NewTaker")] = new
+        maker_bot._broadcast_commitment = AsyncMock(return_value=True)
+        assert maker_bot._reserve_podle_outpoint(outpoint, old) is True
+
+        assert await maker_bot._admit_podle_outpoint(outpoint, new) is False
+
+        assert maker_bot._active_podle_outpoints[outpoint] is old
+        assert maker_bot.active_sessions[_session_key("J5OldTaker")] is old
+        assert old.expired is False
+        maker_bot._broadcast_commitment.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_fill_rejects_new_session_at_generous_global_cap(self, maker_bot) -> None:
         """Unauthenticated signed nicks cannot grow retained session state without bound."""
         from maker.protocol_handlers import MAX_ACTIVE_MAKER_SESSIONS

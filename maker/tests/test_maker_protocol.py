@@ -582,7 +582,7 @@ async def test_neutrino_maker_accepts_neutrino_compat_taker_auth():
         ),
         patch("jmcore.crypto.ecdsa_sign", return_value="mock_sig"),
     ):
-        podle_admission = MagicMock(return_value=True)
+        podle_admission = AsyncMock(return_value=True)
         mock_parse.return_value = {
             "P": bytes.fromhex("02" + "cc" * 32),
             "P2": bytes.fromhex("02" + "dd" * 32),
@@ -615,7 +615,7 @@ async def test_neutrino_maker_accepts_neutrino_compat_taker_auth():
         blockheight=100,
     )
     mock_backend.get_utxo.assert_not_called()
-    podle_admission.assert_called_once_with(("bb" * 32, 0))
+    podle_admission.assert_awaited_once_with(("bb" * 32, 0))
 
 
 @pytest.mark.asyncio
@@ -1376,7 +1376,7 @@ async def test_on_auth_sends_only_predefined_peer_errors(response, expected_peer
     bot = MagicMock()
     bot.active_sessions = {_session_key(taker_nick): session}
     bot._generation_clients.return_value = {"directory.test:5222": directory}
-    bot._reserve_podle_outpoint.return_value = True
+    bot._admit_podle_outpoint = AsyncMock(return_value=True)
 
     with (
         patch("maker.maker_session.UTXOMetadata.from_str"),
