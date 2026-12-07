@@ -120,6 +120,23 @@ starts no later than the fidelity-bond timelock epoch (January 2020, block
 610000 on mainnet), even when `scan_lookback_blocks` would start later, and it
 runs again on every recovery attempt.
 
+With jmwalletd on Neutrino, `POST /wallet/recover` only runs the regular
+lookback sync and does not discover fidelity bonds. Bond discovery happens in
+`GET /wallet/{name}/rescanblockchain/{height}`, which JAM calls after an import
+with its "rescan height". That request rescans the wallet's regular addresses,
+registered bonds, and all 960 bond candidates in one background pass from the
+requested height, clamped up to SegWit activation and to the wallet creation
+height when known. There is no time limit, but neutrino-api reports no progress
+fraction, so `getrescaninfo` returns `rescanning` without `progress`. Clients
+that recover a Neutrino wallet through the API should call it as well.
+
+When that pass completes from below the default lookback start, the height is
+stored as a widen-only scan floor in `state/scan_floor_<fingerprint>.json` next
+to the wallet data. Later historical backfills for newly derived addresses start
+no later than that floor, and the floor never delays fidelity-bond recovery
+scans. An interrupted or unconfirmed pass records nothing and reports an error;
+request the rescan again. Wallets without the file keep the previous behavior.
+
 Completed coverage for registered bond addresses is stored as wallet-scoped
 hashes, so later processes re-register those addresses without repeating the
 historical rescan. Bitcoin Core descriptor wallets obtain the equivalent behavior
