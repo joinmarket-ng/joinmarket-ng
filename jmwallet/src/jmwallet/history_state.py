@@ -42,6 +42,69 @@ def _checkpoint_path(data_dir: Path, wallet_fingerprint: str) -> Path:
     return data_dir / "state" / f"history_reconstruction_{safe_fingerprint}.json"
 
 
+class WalletScanFloor(BaseModel):
+    """Lowest block height a completed explicit rescan has covered for a wallet."""
+
+    model_config = ConfigDict(frozen=True)
+
+    version: int = 1
+    wallet_fingerprint: str
+    network: str
+    height: int = Field(ge=0)
+
+
+def _scan_floor_path(data_dir: Path, wallet_fingerprint: str) -> Path:
+    # Reuse the checkpoint path's fingerprint validation.
+    checkpoint = _checkpoint_path(data_dir, wallet_fingerprint)
+    return checkpoint.with_name(
+        checkpoint.name.replace("history_reconstruction_", "scan_floor_", 1)
+    )
+
+
+def load_wallet_scan_floor(data_dir: Path, *, wallet_fingerprint: str, network: str) -> int | None:
+    """Return the persisted scan floor, or None when absent or untrusted.
+
+    Never deletes the file: an unreadable floor only means the default start
+    height applies until the next completed explicit rescan overwrites it.
+    """
+    try:
+        path = _scan_floor_path(data_dir, wallet_fingerprint)
+    except ValueError as exc:
+        logger.warning(f"Ignoring wallet scan floor: {exc}")
+        return None
+    if not path.exists():
+        return None
+    try:
+        floor = WalletScanFloor.model_validate_json(read_private_file(path))
+    except (OSError, ValidationError, ValueError) as exc:
+        logger.warning("Ignoring invalid wallet scan floor")
+        logger.bind(sensitive=True).warning(f"Ignoring invalid wallet scan floor {path}: {exc}")
+        return None
+    if (
+        floor.version != 1
+        or floor.wallet_fingerprint != wallet_fingerprint
+        or floor.network != network
+    ):
+        logger.warning("Ignoring mismatched wallet scan floor")
+        logger.bind(sensitive=True).warning(f"Ignoring mismatched wallet scan floor {path}")
+        return None
+    return floor.height
+
+
+def lower_wallet_scan_floor(
+    data_dir: Path, *, wallet_fingerprint: str, network: str, height: int
+) -> int:
+    """Persist min(existing valid floor, height) and return the stored floor."""
+    path = _scan_floor_path(data_dir, wallet_fingerprint)
+    existing = load_wallet_scan_floor(
+        data_dir, wallet_fingerprint=wallet_fingerprint, network=network
+    )
+    stored = height if existing is None else min(existing, height)
+    floor = WalletScanFloor(wallet_fingerprint=wallet_fingerprint, network=network, height=stored)
+    atomic_write_private(path, floor.model_dump_json(indent=2).encode("utf-8") + b"\n")
+    return stored
+
+
 def _address_hash(address: str) -> str:
     return sha256(address.strip().lower().encode("ascii")).hexdigest()
 
@@ -130,6 +193,29 @@ def has_reconstruction_address_coverage(
         for mixdepth in range(mixdepth_count)
         for change in (0, 1)
     )
+
+
+def load_reconstruction_branch_ends(
+    data_dir: Path,
+    *,
+    wallet_fingerprint: str,
+    network: str,
+    backend: BlockchainBackend,
+) -> dict[str, int]:
+    """Return recorded regular branch coverage ends, or {} when absent or mismatched."""
+    try:
+        path = _checkpoint_path(data_dir, wallet_fingerprint)
+        checkpoint = ReconstructionCheckpoint.model_validate_json(read_private_file(path))
+    except (OSError, ValidationError, ValueError):
+        return {}
+    if (
+        checkpoint.version != 1
+        or checkpoint.wallet_fingerprint != wallet_fingerprint
+        or checkpoint.network != network
+        or checkpoint.backend_id != _backend_id(backend)
+    ):
+        return {}
+    return dict(checkpoint.regular_branch_ends)
 
 
 def has_reconstruction_branch_coverage(

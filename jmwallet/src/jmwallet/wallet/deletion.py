@@ -279,6 +279,7 @@ def local_wallet_artifact_paths(
         metadata_path.with_suffix(".lock"),
         data_dir / f"address_history_{fingerprint}.jsonl",
         data_dir / "state" / f"history_reconstruction_{fingerprint}.json",
+        data_dir / "state" / f"scan_floor_{fingerprint}.json",
         mnemonic_file.with_name(mnemonic_file.name + ".meta"),
         mnemonic_file,
     )

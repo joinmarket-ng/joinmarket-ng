@@ -17,6 +17,7 @@ from jmcore.btc_script import mk_freeze_script
 from loguru import logger
 
 from jmwallet.backends.base import BlockchainBackend
+from jmwallet.history_state import load_wallet_scan_floor
 from jmwallet.wallet.address import script_to_p2wsh_address
 from jmwallet.wallet.bip32 import HDKey, mnemonic_to_seed
 from jmwallet.wallet.coin_selection import CoinSelectionMixin
@@ -128,6 +129,12 @@ class WalletService(
             f"mixdepths={mixdepth_count}, network={network}, "
             f"passphrase={'(set)' if passphrase else '(none)'}"
         )
+        if data_dir is not None and getattr(backend, "supports_watch_address", False) is True:
+            # Always set (even to None) so a shared backend instance drops a
+            # previous wallet's floor.
+            backend.set_wallet_scan_floor(
+                load_wallet_scan_floor(data_dir, wallet_fingerprint=fingerprint, network=network)
+            )
 
         self.address_cache: dict[str, tuple[int, int, int]] = {}
         self._path_cache: dict[tuple[int, int, int], str] = {}

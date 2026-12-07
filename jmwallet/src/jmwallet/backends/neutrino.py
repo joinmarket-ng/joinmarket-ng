@@ -23,6 +23,7 @@ arbitrary queries by:
 from __future__ import annotations
 
 import asyncio
+import math
 import ssl
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -138,6 +139,7 @@ class NeutrinoBackend(BlockchainBackend):
     supports_tx_enumeration: bool = True
     supports_address_usage: bool = True
     _INITIAL_RESCAN_TIMEOUT_SECONDS: float = 1800.0
+    _EXPLICIT_RESCAN_POLL_SECONDS: float = 5.0
     _ONGOING_INITIAL_RESCAN_CHECK_TIMEOUT_SECONDS: float = 30.0
     _TRIVIAL_RESCAN_BLOCKS: int = 1000
     _UTXO_VERIFICATION_ATTEMPTS: int = 3
@@ -180,7 +182,8 @@ class NeutrinoBackend(BlockchainBackend):
                 If None, a smart default is computed at first sync using scan_lookback_blocks.
             scan_lookback_blocks: Number of blocks to look back from the chain tip when
                 scan_start_height is not set. Defaults to 105120 (~2 years of blocks).
-                Only used on networks where _min_valid_blockheight is 0 (signet, regtest).
+                The window start is floored at SegWit activation (_min_valid_blockheight),
+                which also applies on mainnet.
             tls_cert_path: Path to neutrino-api TLS certificate for HTTPS verification.
                 When set, the client connects over HTTPS and pins the server certificate.
             auth_token: API bearer token for neutrino-api authentication.
@@ -284,6 +287,10 @@ class NeutrinoBackend(BlockchainBackend):
 
         # Wallet creation height hint (set later via set_wallet_creation_height).
         self._wallet_creation_height: int | None = None
+
+        # Widen-only scan floor from a completed explicit rescan (set via
+        # set_wallet_scan_floor). Later default scan starts use min(default, floor).
+        self._wallet_scan_floor: int | None = None
 
         # _scan_start_height is resolved lazily in _resolve_scan_start_height()
         # once we know the chain tip.  For now, use the explicit value or a
@@ -481,6 +488,32 @@ class NeutrinoBackend(BlockchainBackend):
             return
         self._wallet_creation_height = height
         logger.info(f"Wallet creation height set to {height} (will use as scan start hint)")
+
+    def set_wallet_scan_floor(self, height: int | None) -> None:
+        """Widen later default scan starts down to ``height``.
+
+        The floor is the lowest height a completed explicit rescan covered. It
+        only ever lowers a default start and never raises one, so it is applied
+        as ``min(default, floor)``. A wallet creation height still takes
+        priority over it.
+
+        Passing ``None`` clears any previously set floor.
+        """
+        if height is None:
+            self._wallet_scan_floor = None
+            logger.debug("Cleared wallet scan floor")
+            return
+
+        if not isinstance(height, int) or isinstance(height, bool):
+            logger.warning(f"Ignoring non-integer scan floor={height!r}")
+            return
+
+        if height < 0:
+            logger.warning(f"Ignoring invalid negative scan floor={height}")
+            return
+
+        self._wallet_scan_floor = max(height, self._min_valid_blockheight)
+        logger.debug(f"Wallet scan floor set to {self._wallet_scan_floor}")
 
     @property
     def server_capabilities(self) -> ServerCapabilities:
@@ -1077,20 +1110,24 @@ class NeutrinoBackend(BlockchainBackend):
         """Compute the effective scan start height for the initial rescan.
 
         Priority order:
-        1. Explicit ``scan_start_height`` from config (always wins).
+        1. Explicit ``scan_start_height`` from config (widened by the scan floor).
         2. ``creation_height`` from wallet file (if wallet was created at a
-           known block height, no need to scan before that).
-        3. Lookback window from the current chain tip (signet/regtest where
-           ``_min_valid_blockheight`` is 0).
-        4. ``_min_valid_blockheight`` (SegWit activation on mainnet/testnet).
+           known block height, no need to scan before that; the floor is ignored).
+        3. Lookback window from the current chain tip, floored at
+           ``_min_valid_blockheight`` and widened by the scan floor.
+        4. ``_min_valid_blockheight`` (SegWit activation).
 
         With ``bond_recovery`` the lookback window never starts after the
-        fidelity bond timelock epoch, since a bond can be older than it.
+        fidelity bond timelock epoch, since a bond can be older than it. The
+        scan floor is applied first, so it can only widen that window.
 
         Returns:
             The block height to start the initial rescan from.
         """
+        floor = self._wallet_scan_floor
         if self._explicit_scan_start_height is not None:
+            if floor is not None:
+                return min(self._explicit_scan_start_height, floor)
             return self._explicit_scan_start_height
 
         if self._wallet_creation_height is not None:
@@ -1105,6 +1142,8 @@ class NeutrinoBackend(BlockchainBackend):
         if self._scan_lookback_blocks > 0 and tip_height > self._scan_lookback_blocks:
             lookback_height = tip_height - self._scan_lookback_blocks
             start = max(lookback_height, self._min_valid_blockheight)
+            if floor is not None:
+                start = min(start, floor)
             if bond_recovery:
                 start = min(start, self._bond_epoch_height)
         else:
@@ -2454,6 +2493,148 @@ class NeutrinoBackend(BlockchainBackend):
             logger.error("Failed to rescan newly watched addresses")
             logger.bind(sensitive=True).error("Address rescan failure detail: {}", e)
             raise
+
+    async def _post_rescan_retrying_busy(self, request: dict[str, Any]) -> None:
+        """POST ``v1/rescan``, waiting out 409 (rescan slot busy) up to 5 times."""
+        max_busy_retries = 5
+        for attempt in range(max_busy_retries + 1):
+            try:
+                await self._api_call(
+                    "POST",
+                    "v1/rescan",
+                    data=request,
+                    expected_status_codes=frozenset({409}),
+                )
+                return
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 409 or attempt == max_busy_retries:
+                    raise
+                logger.info("Neutrino rescan slot is busy; waiting for the active scan to retry")
+                await self._wait_for_rescan(require_started=False, timeout=math.inf)
+
+    async def _poll_rescan_until_idle(self) -> tuple[dict[str, Any], bool]:
+        """Poll ``v1/rescan/status`` with no time cap until the server is idle.
+
+        Returns the idle status and whether any poll failed on the way. A
+        failed poll may hide a server restart, which drops the running scan.
+        """
+        had_error = False
+        while True:
+            try:
+                status = await self._api_call("GET", "v1/rescan/status")
+                if not bool(status.get("in_progress", False)):
+                    return status, had_error
+            except Exception as exc:
+                had_error = True
+                logger.warning(f"Rescan status poll failed ({exc}); still waiting")
+            await asyncio.sleep(self._EXPLICIT_RESCAN_POLL_SECONDS)
+
+    async def _confirm_rescan_by_coverage(self, request_start: int, tip_height: int) -> None:
+        """Require persisted global coverage for a non-forced rescan.
+
+        The server persists coverage only after a scan completes, so coverage
+        reaching ``request_start`` and ``tip_height`` proves completion even if
+        some status polls failed. Servers without a status endpoint cannot be
+        confirmed and keep the existing best-effort behavior.
+        """
+        if self._server_capabilities.detected and not self._server_capabilities.has_rescan_status:
+            await self._wait_for_rescan(require_started=True, timeout=math.inf)
+            return
+        await self._poll_rescan_until_idle()
+        post_start, post_tip = await self._get_rescan_coverage()
+        if post_start > request_start or post_tip < tip_height:
+            raise RuntimeError(
+                "Neutrino watched-history rescan was not confirmed (the server may have "
+                "restarted). Retry the rescan."
+            )
+
+    async def _confirm_forced_rescan(self) -> None:
+        """Fail closed until a forced rescan is provably finished without error.
+
+        Forced scans do not update global coverage, so completion is proven by
+        the server's ``last_finished`` reaching the ``last_started`` observed
+        right after admission. Any status read failure leaves the run
+        unconfirmed, even if a later poll looks idle.
+        """
+        status = await self._api_call("GET", "v1/rescan/status")
+        started = int(status.get("last_started") or 0)
+        if started <= 0:
+            raise RuntimeError(
+                "Neutrino did not report the start of the forced rescan; cannot confirm completion"
+            )
+
+        status, unconfirmed = await self._poll_rescan_until_idle()
+        if unconfirmed:
+            raise RuntimeError(
+                "Neutrino rescan status became unreachable while rescanning, so completion "
+                "could not be confirmed. Retry the rescan."
+            )
+        last_error = str(status.get("last_error") or "")
+        if last_error:
+            raise RuntimeError(f"Neutrino watched-history rescan failed: {last_error}")
+        if int(status.get("last_finished") or 0) < started:
+            raise RuntimeError("Neutrino watched-history rescan did not finish; retry the rescan")
+
+    async def rescan_watched_history(self, start_height: int) -> tuple[int, bool]:
+        """Rescan all watched addresses in one pass from ``start_height``.
+
+        The start is clamped up to SegWit activation and to the wallet creation
+        height when known. There is deliberately no depth guard and no time
+        cap: the user asked for this range explicitly.
+
+        Returns ``(effective_start, widened_default)``. ``widened_default`` is
+        true when the pass starts below the default scan start (and no creation
+        height bounds it), so the caller may persist it as a scan floor. The
+        floor is applied in memory before the pass; persisting it is up to the
+        caller once this method returns.
+        """
+        if not self._watched_addresses:
+            raise RuntimeError("No watched addresses to rescan")
+        await self._detect_server_capabilities()
+
+        tip_height = await self.get_block_height()
+        effective = max(start_height, self._min_valid_blockheight)
+        creation = self._wallet_creation_height
+        if creation is not None and effective < creation:
+            logger.info(
+                f"Rescan height {start_height} predates wallet creation; starting at {creation}"
+            )
+            effective = creation
+        if effective > tip_height:
+            raise ValueError(f"start_height {effective} is in the future (tip: {tip_height})")
+
+        default_start = await self._resolve_scan_start_height(tip_height)
+        widened = creation is None and effective < default_start
+        if widened:
+            self._wallet_scan_floor = effective
+
+        addresses = list(self._watched_addresses)
+        async with self._ensure_scan_lock:
+            persisted_start, persisted_tip = await self._get_rescan_coverage()
+            request: dict[str, Any] = {"start_height": effective, "addresses": addresses}
+            covered = persisted_tip > 0 and effective >= persisted_start
+            use_force = covered and self._server_capabilities.has_force_rescan
+            if use_force:
+                request["force"] = True
+            elif covered:
+                # No force flag: start one block below the persisted floor so the
+                # server does not skip the span as already scanned.
+                request["start_height"] = persisted_start - 1
+
+            logger.info(
+                f"Rescanning {len(addresses)} watched address(es) from height "
+                f"{request['start_height']}"
+            )
+            await self._post_rescan_retrying_busy(request)
+            if use_force:
+                await self._confirm_forced_rescan()
+            else:
+                await self._confirm_rescan_by_coverage(request["start_height"], tip_height)
+
+            self._just_rescanned = True
+            self._address_usage_cache = None
+            self._last_rescan_height = max(self._last_rescan_height, tip_height)
+        return effective, widened
 
     async def rescan_from_height(
         self,

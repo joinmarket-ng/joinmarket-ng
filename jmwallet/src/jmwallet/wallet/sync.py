@@ -911,6 +911,7 @@ class WalletSyncMixin:
         rescan_progress_callback: Any | None = None,
         *,
         require_persistence: bool = False,
+        history_scanned: bool = False,
     ) -> list[UTXOInfo]:
         """
         Discover fidelity bonds by scanning all 960 possible locktimes.
@@ -929,6 +930,9 @@ class WalletSyncMixin:
             progress_callback: Optional callback(current, total) for progress updates
             rescan_progress_callback: Optional callback(progress) with 0.0-1.0 for rescan
             require_persistence: Fail if discovered bonds cannot be persisted
+            history_scanned: The candidate addresses were already rescanned over
+                the wallet's history (light-client backends skip the up-front
+                backfill)
 
         Returns:
             List of discovered fidelity bond UTXOs
@@ -1023,7 +1027,10 @@ class WalletSyncMixin:
             # funded before this call stays invisible whenever the initial
             # rescan already ran (e.g. a warm jmwalletd session). No-op for
             # backends without watch support.
-            await self._ensure_explicit_address_coverage(all_addresses_list, bond_recovery=True)
+            # ``history_scanned`` means the caller already rescanned these
+            # addresses over the wallet's history.
+            if not history_scanned:
+                await self._ensure_explicit_address_coverage(all_addresses_list, bond_recovery=True)
             for batch_start in range(0, total_addrs, batch_size):
                 batch_addrs = all_addresses_list[batch_start : batch_start + batch_size]
                 batch_end = batch_start + len(batch_addrs)
@@ -1352,6 +1359,68 @@ class WalletSyncMixin:
         self._freeze_reused_after_sync(prior_funded_addresses)
         self._apply_frozen_state()
         return result
+
+    async def rescan_light_client_history(self, start_height: int) -> list[UTXOInfo]:
+        """Rescan the wallet's watched addresses from ``start_height`` in one pass.
+
+        Registers the initial regular address range, registered bonds and all
+        canonical fidelity bond candidates, then lets the light-client backend
+        rescan them together. When the pass starts below the backend's default
+        start, the lower height is persisted as a widen-only scan floor, but
+        only after the rescan has been confirmed complete.
+
+        Returns the fidelity bond UTXOs found among the candidates.
+        """
+        if self.backend.supports_watch_address is not True:
+            raise RuntimeError("Explicit history rescans require a light-client backend")
+
+        initial_range_count = max(
+            self.gap_limit, min(self.scan_range, NEUTRINO_HISTORICAL_BACKFILL_BATCH_SIZE)
+        )
+        # Branches already recorded as covered (from a shallower default start)
+        # are rescanned through their recorded end, since coverage markers merge
+        # with max() and would otherwise keep claiming those addresses.
+        recorded_ends: dict[str, int] = {}
+        if self.data_dir is not None:
+            from jmwallet.history_state import load_reconstruction_branch_ends
+
+            recorded_ends = load_reconstruction_branch_ends(
+                self.data_dir,
+                wallet_fingerprint=self.wallet_fingerprint,
+                network=self.network,
+                backend=self.backend,
+            )
+        branch_ends: dict[str, int] = {}
+        for mixdepth in range(self.mixdepth_count):
+            for change in (0, 1):
+                key = f"{mixdepth}:{change}"
+                branch_ends[key] = max(initial_range_count - 1, recorded_ends.get(key, -1))
+                for index in range(branch_ends[key] + 1):
+                    await self.backend.add_watch_address(self.get_address(mixdepth, change, index))
+
+        registered_bond_addresses = [
+            address.lower() for address, _locktime, _index in self.load_registered_bond_addresses()
+        ]
+        candidate_addresses = list(self._canonical_bond_address_map())
+        for address in [*registered_bond_addresses, *candidate_addresses]:
+            await self.backend.add_watch_address(address)
+
+        effective_start, widened = await self.backend.rescan_watched_history(start_height)
+
+        if widened and self.data_dir is not None:
+            from jmwallet.history_state import lower_wallet_scan_floor
+
+            lower_wallet_scan_floor(
+                self.data_dir,
+                wallet_fingerprint=self.wallet_fingerprint,
+                network=self.network,
+                height=effective_start,
+            )
+        self._clear_reconstruction_cursor()
+        self._record_reconstruction_address_coverage(branch_ends)
+        self._record_explicit_address_coverage([*candidate_addresses, *registered_bond_addresses])
+
+        return await self.discover_fidelity_bonds(history_scanned=True)
 
     def load_registered_bond_addresses(self) -> list[tuple[str, int, int]]:
         """Load this wallet's fidelity bond addresses from the per-wallet registry.

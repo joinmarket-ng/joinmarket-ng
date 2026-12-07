@@ -257,6 +257,23 @@ class BlockchainBackend(ABC):
         scan optimisation override this method.
         """
 
+    def set_wallet_scan_floor(self, height: int | None) -> None:
+        """Provide the lowest block height a completed explicit rescan covered.
+
+        Light-client backends use it to widen (never narrow) the default scan
+        start of later address backfills. Passing ``None`` clears the floor.
+
+        The default implementation is a no-op.
+        """
+
+    async def rescan_watched_history(self, start_height: int) -> tuple[int, bool]:
+        """Rescan every watched address in one pass from ``start_height``.
+
+        Returns ``(effective_start_height, widened_default)``. Only light-client
+        backends implement this.
+        """
+        raise NotImplementedError("Explicit watched-history rescans are not supported")
+
     @abstractmethod
     async def get_utxos(self, addresses: list[str]) -> list[UTXO]:
         """Get UTXOs for given addresses"""
