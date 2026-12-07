@@ -683,6 +683,43 @@ async def config_set(
 # ---------------------------------------------------------------------------
 # GET /api/v1/wallet/{walletname}/rescanblockchain/{blockheight}
 # ---------------------------------------------------------------------------
+def _is_light_client_rescan(backend: Any) -> bool:
+    """Light clients (Neutrino) rescan watched addresses instead of a Core wallet."""
+    return (
+        not hasattr(backend, "start_background_rescan")
+        and not hasattr(backend, "rescan_blockchain")
+        and getattr(backend, "supports_watch_address", False) is True
+    )
+
+
+def _supports_rescan(backend: Any) -> bool:
+    return (
+        hasattr(backend, "start_background_rescan")
+        or hasattr(backend, "rescan_blockchain")
+        or _is_light_client_rescan(backend)
+    )
+
+
+async def _run_light_client_rescan(state: DaemonState, blockheight: int) -> None:
+    """Rescan a light-client (Neutrino) wallet's history from ``blockheight``.
+
+    One server-side pass covers the regular addresses and all fidelity bond
+    candidates, so bond discovery for imported wallets happens here rather
+    than during recovery. The server reports no progress fraction.
+    """
+    ws = state.wallet_service
+    # The post-unlock sync shares the backend; let it finish first so both do
+    # not queue scans on the server. Its ``finally`` clears the daemon flags.
+    sync_task = state._wallet_sync_task
+    if sync_task is not None and not sync_task.done():
+        await asyncio.wait({sync_task})
+    state.rescanning = True
+    state.rescan_progress = None
+
+    await ws.rescan_light_client_history(blockheight)
+    await ws.sync_with_registered_bonds()
+
+
 async def _run_rescan(state: DaemonState, blockheight: int) -> None:
     """Drive a blockchain rescan and keep daemon-side progress up to date.
 
@@ -714,6 +751,8 @@ async def _run_rescan(state: DaemonState, blockheight: int) -> None:
                 completed = await backend.wait_for_rescan_complete(progress_callback=_on_progress)
                 if not completed:
                     raise RuntimeError("Blockchain rescan did not complete")
+        elif _is_light_client_rescan(backend):
+            await _run_light_client_rescan(state, blockheight)
         else:
             await backend.rescan_blockchain(blockheight)
     except Exception as exc:
@@ -741,8 +780,7 @@ async def rescan_blockchain(
     ws, _generation = require_wallet_session(state, token, walletname)
     backend = ws.backend
 
-    # Rescan support is only available on DescriptorWalletBackend.
-    if not (hasattr(backend, "start_background_rescan") or hasattr(backend, "rescan_blockchain")):
+    if not _supports_rescan(backend):
         raise ActionNotAllowed("Rescan not supported by the current backend.")
 
     if state._rescan_task is not None and not state._rescan_task.done():
@@ -752,7 +790,7 @@ async def rescan_blockchain(
     # No await from here until the task exists, so a wallet lock either sees it
     # or has already invalidated this request's token.
     state.rescanning = True
-    state.rescan_progress = 0.0
+    state.rescan_progress = None if _is_light_client_rescan(backend) else 0.0
     state.rescan_error = None
 
     # Keep a reference so the task is not garbage-collected mid-flight and

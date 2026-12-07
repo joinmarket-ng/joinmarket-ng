@@ -162,8 +162,10 @@ class DaemonState:
         # flags updated by the rescan endpoint and the background wallet sync;
         # ``live_rescan_status`` combines them with Bitcoin Core's own
         # ``getwalletinfo.scanning`` state, which is the source of truth.
+        # ``rescan_progress`` is None when the backend reports no fraction
+        # (Neutrino watched-history rescans).
         self.rescanning: bool = False
-        self.rescan_progress: float = 0.0
+        self.rescan_progress: float | None = 0.0
         self.rescan_error: str | None = None
         self._rescan_task: asyncio.Task[None] | None = None
 
@@ -211,8 +213,10 @@ class DaemonState:
                 progress = status.get("progress")
                 return True, float(progress) if progress is not None else self.rescan_progress
         # Core is not scanning (or we could not ask). The daemon-side flag
-        # still covers wallet-side sync work that is not a Core scan.
-        if self.rescanning:
+        # still covers wallet-side sync work that is not a Core scan. A running
+        # rescan task counts too: the post-unlock sync's ``finally`` can clear
+        # the flag while a light-client rescan waits for that sync to finish.
+        if self.rescanning or (self._rescan_task is not None and not self._rescan_task.done()):
             return True, self.rescan_progress
         return False, None
 

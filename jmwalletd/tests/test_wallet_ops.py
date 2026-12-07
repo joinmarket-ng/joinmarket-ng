@@ -800,14 +800,18 @@ class TestRecoverWallet:
     @patch("jmwalletd.wallet_ops._get_network", return_value="mainnet")
     @patch("jmwalletd._backend.get_backend", new_callable=AsyncMock)
     @patch("jmwallet.wallet.service.WalletService")
-    async def test_sw_fb_recovery_on_neutrino_discovers_bonds(
+    async def test_sw_fb_recovery_on_neutrino_defers_bond_discovery(
         self,
         mock_ws_cls: MagicMock,
         mock_get_backend: AsyncMock,
         mock_get_network: MagicMock,
         tmp_path: Path,
     ) -> None:
-        """Light-client recovery scans the canonical bond branch explicitly."""
+        """Light-client recovery leaves bond discovery to the explicit rescan.
+
+        Scanning all bond candidates back to the bond epoch can exceed the
+        request budget; ``rescanblockchain/{height}`` runs discovery instead.
+        """
         wallet_path = tmp_path / "wallets" / "recovered_neutrino_fb.jmdat"
         wallet_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -827,7 +831,8 @@ class TestRecoverWallet:
         )
 
         mock_ws.setup_descriptor_wallet.assert_not_awaited()
-        mock_ws.discover_fidelity_bonds.assert_awaited_once()
+        mock_ws.sync_with_registered_bonds.assert_awaited_once()
+        mock_ws.discover_fidelity_bonds.assert_not_awaited()
         assert wallet_path.exists()
 
     @patch("jmwalletd.wallet_ops._get_network", return_value="mainnet")

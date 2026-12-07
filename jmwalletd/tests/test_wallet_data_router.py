@@ -1156,6 +1156,110 @@ class TestRunRescan:
         assert state.rescanning is False
         assert state.rescan_error == "Blockchain rescan did not complete"
 
+    async def test_light_client_endpoint_starts_rescan_without_progress_fraction(
+        self, daemon_state_with_wallet: DaemonState, auth_token: str
+    ) -> None:
+        """Neutrino honors the requested height instead of rejecting the rescan."""
+        import asyncio
+
+        from jmwalletd.routers.wallet_data import rescan_blockchain
+
+        state = daemon_state_with_wallet
+        ws = state.wallet_service
+        ws.backend = Mock(spec=["supports_watch_address"])
+        ws.backend.supports_watch_address = True
+        release = asyncio.Event()
+
+        async def rescan(_height: int) -> list[object]:
+            await release.wait()
+            return []
+
+        ws.rescan_light_client_history = AsyncMock(side_effect=rescan)
+        ws.sync_with_registered_bonds = AsyncMock()
+
+        await rescan_blockchain(
+            walletname=state.wallet_name,
+            blockheight=769000,
+            _auth={},
+            _wallet=None,
+            state=state,
+            token=auth_token,
+        )
+        await asyncio.sleep(0)
+        assert await state.live_rescan_status() == (True, None)
+
+        release.set()
+        assert state._rescan_task is not None
+        await state._rescan_task
+        ws.rescan_light_client_history.assert_awaited_once_with(769000)
+        ws.sync_with_registered_bonds.assert_awaited_once()
+        assert state.rescan_error is None
+        assert await state.live_rescan_status() == (False, None)
+
+    async def test_light_client_rescan_waits_for_unlock_sync(
+        self, daemon_state_with_wallet: DaemonState
+    ) -> None:
+        """The post-unlock sync finishes first, and clearing its flag does not end the rescan."""
+        import asyncio
+
+        from jmwalletd.routers.wallet_data import _run_rescan
+
+        state = daemon_state_with_wallet
+        ws = state.wallet_service
+        ws.backend = Mock(spec=["supports_watch_address"])
+        ws.backend.supports_watch_address = True
+        order: list[str] = []
+        sync_release = asyncio.Event()
+
+        async def unlock_sync() -> None:
+            try:
+                await sync_release.wait()
+                order.append("unlock-sync")
+            finally:
+                state.rescanning = False
+                state.rescan_progress = 0.0
+
+        async def rescan(height: int) -> list[object]:
+            order.append(f"rescan:{height}")
+            assert state.rescanning is True
+            assert state.rescan_progress is None
+            return []
+
+        ws.rescan_light_client_history = AsyncMock(side_effect=rescan)
+        ws.sync_with_registered_bonds = AsyncMock()
+        state._wallet_sync_task = asyncio.create_task(unlock_sync())
+        state.rescanning = True
+        state._rescan_task = asyncio.create_task(_run_rescan(state, 769000))
+
+        await asyncio.sleep(0)
+        sync_release.set()
+        await state._wallet_sync_task
+        # The unlock sync cleared the flag, but the rescan task still counts.
+        assert (await state.live_rescan_status())[0] is True
+        await state._rescan_task
+
+        assert order == ["unlock-sync", "rescan:769000"]
+        assert state.rescanning is False
+
+    async def test_light_client_rescan_failure_is_reported(
+        self, daemon_state_with_wallet: DaemonState
+    ) -> None:
+        from jmwalletd.routers.wallet_data import _run_rescan
+
+        state = daemon_state_with_wallet
+        ws = state.wallet_service
+        ws.backend = Mock(spec=["supports_watch_address"])
+        ws.backend.supports_watch_address = True
+        ws.rescan_light_client_history = AsyncMock(side_effect=ValueError("in the future"))
+        ws.sync_with_registered_bonds = AsyncMock()
+
+        state.rescanning = True
+        await _run_rescan(state, 99_999_999)
+
+        assert state.rescan_error == "in the future"
+        assert state.rescanning is False
+        ws.sync_with_registered_bonds.assert_not_awaited()
+
 
 class TestYieldGenReport:
     def _append_maker_entry(

@@ -312,12 +312,11 @@ async def _recover_reserved_wallet(
         # bonds would be invisible in /utxos and /display).
         await ws.sync_with_registered_bonds()
 
-        # Light-client backends (neutrino) have no descriptor import, so scan
-        # all 960 canonical timelock addresses explicitly. Discovery registers
-        # found bonds in the per-wallet registry, keeping them visible in
-        # subsequent bond-aware syncs.
-        if wallet_type == "sw-fb" and not _is_descriptor_backend(backend):
-            await ws.discover_fidelity_bonds()
+        # Light-client backends (neutrino) do not discover fidelity bonds here:
+        # scanning the 960 timelock candidates back to the bond epoch can take
+        # far longer than a request. The explicit rescan clients send after
+        # import (``rescanblockchain/{height}``) scans them together with the
+        # regular addresses from the user's chosen height.
 
         # Do not leave a wallet file behind when descriptor setup or initial
         # synchronization fails. The same recovery request must be retryable.
