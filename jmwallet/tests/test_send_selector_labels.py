@@ -187,9 +187,7 @@ async def test_interactive_selection_suspends_logging_during_the_tui(
 
         import jmwallet.utxo_selector
 
-        def fake_select(
-            utxos: list[UTXOInfo], *_args: object, **_kwargs: object
-        ) -> list[UTXOInfo]:
+        def fake_select(utxos: list[UTXOInfo], *_args: object, **_kwargs: object) -> list[UTXOInfo]:
             logger.error("suppressed-while-tui-runs")
             return []
 
