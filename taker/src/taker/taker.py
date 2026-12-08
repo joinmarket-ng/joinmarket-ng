@@ -1122,6 +1122,28 @@ class Taker(TakerMonitoringMixin):
             f"{bumped_count}/{len(fee_plan)} maker payments increased"
         )
 
+    def _chosen_makers_selected(
+        self, chosen_makers: set[str] | None, selected_offers: dict[str, Offer]
+    ) -> bool:
+        """Fail the round when not every manually chosen maker could be selected."""
+        if chosen_makers is None:
+            return True
+        missing = chosen_makers - selected_offers.keys()
+        if not missing:
+            return True
+        details = self.orderbook_manager.describe_unavailable_makers(missing)
+        reason = f"{len(missing)} chosen maker(s) cannot be used"
+        logger.error(reason)
+        for nick, why in details.items():
+            if nick in self.orderbook_manager.own_wallet_nicks:
+                logger.error(f"A chosen maker {why}")
+                logger.bind(sensitive=True).error(f"Chosen maker {nick} {why}")
+            else:
+                logger.error(f"Chosen maker {nick} {why}")
+        self._session.last_failure_reason = reason
+        self.state = TakerState.FAILED
+        return False
+
     async def do_coinjoin(
         self,
         amount: int,
@@ -1131,6 +1153,7 @@ class Taker(TakerMonitoringMixin):
         exclude_nicks: set[str] | None = None,
         input_utxos: list[str] | None = None,
         penalized_maker_keys: set[str] | None = None,
+        chosen_makers: set[str] | None = None,
     ) -> str | None:
         """Run one CoinJoin with fresh, non-reusable per-round state."""
         if self._round_lock.locked():
@@ -1150,6 +1173,7 @@ class Taker(TakerMonitoringMixin):
                 exclude_nicks=exclude_nicks,
                 penalized_maker_keys=penalized_maker_keys,
                 input_utxos=input_utxos,
+                chosen_makers=chosen_makers,
             )
 
     async def _do_coinjoin(
@@ -1161,6 +1185,7 @@ class Taker(TakerMonitoringMixin):
         exclude_nicks: set[str] | None = None,
         input_utxos: list[str] | None = None,
         penalized_maker_keys: set[str] | None = None,
+        chosen_makers: set[str] | None = None,
     ) -> str | None:
         """
         Execute a single CoinJoin transaction.
@@ -1181,6 +1206,9 @@ class Taker(TakerMonitoringMixin):
             penalized_maker_keys: Recent maker nick and bond identity keys to
                 probabilistically penalize without excluding them. The tumbler
                 uses this for one-phase counterparty diversity.
+            chosen_makers: Maker nicks picked by the user. Exactly these makers
+                are asked to join, the counterparty count becomes their number,
+                and failed makers are never replaced with other makers.
 
         Returns:
             Transaction ID if successful, None otherwise
@@ -1215,6 +1243,17 @@ class Taker(TakerMonitoringMixin):
                 else self.config.counterparty_count
             )
             n_makers = resolve_counterparty_count(requested)
+            if chosen_makers is not None:
+                n_makers = len(chosen_makers)
+                if n_makers < self.config.minimum_makers:
+                    reason = (
+                        f"Chose {n_makers} maker(s), but at least "
+                        f"{self.config.minimum_makers} are required (minimum_makers)"
+                    )
+                    logger.error(reason)
+                    self._session.last_failure_reason = reason
+                    self.state = TakerState.FAILED
+                    return None
             self._session.maker_target_count = n_makers
 
             # Resolve explicit or interactive input requests before orderbook
@@ -1441,9 +1480,12 @@ class Taker(TakerMonitoringMixin):
                         required_features=required_features,
                         exclude_nicks=exclude_nicks,
                         penalized_maker_keys=penalized_maker_keys,
+                        only_nicks=chosen_makers,
                     )
                 )
 
+                if not self._chosen_makers_selected(chosen_makers, selected_offers):
+                    return None
                 if len(selected_offers) < self.config.minimum_makers:
                     reason = f"Not enough makers for sweep: {len(selected_offers)}"
                     logger.error(reason)
@@ -1467,8 +1509,11 @@ class Taker(TakerMonitoringMixin):
                     required_features=required_features,
                     exclude_nicks=exclude_nicks,
                     penalized_maker_keys=penalized_maker_keys,
+                    only_nicks=chosen_makers,
                 )
 
+                if not self._chosen_makers_selected(chosen_makers, selected_offers):
+                    return None
                 if len(selected_offers) < self.config.minimum_makers:
                     reason = f"Not enough makers selected: {len(selected_offers)}"
                     logger.error(reason)
@@ -1692,7 +1737,10 @@ class Taker(TakerMonitoringMixin):
                 return None
             self._activate_coinjoin_log_context()
 
-            max_replacement_attempts = self.config.max_maker_replacement_attempts
+            # Replacements would bring in makers the user did not choose.
+            max_replacement_attempts = (
+                0 if chosen_makers is not None else self.config.max_maker_replacement_attempts
+            )
             if not await self._run_fill_with_replacements(
                 destination=destination,
                 selected_offers=selected_offers,

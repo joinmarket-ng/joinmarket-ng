@@ -1161,6 +1161,26 @@ class OrderbookManager:
         self.honest_makers.add(maker)
         logger.debug(f"Added {maker} to honest makers list")
 
+    def describe_unavailable_makers(self, nicks: set[str]) -> dict[str, str]:
+        """Explain why manually chosen maker nicks could not be selected.
+
+        Used after a restricted selection (``only_nicks``) came back short, so the
+        user learns which nick to change instead of a bare count.
+        """
+        listed = {o.counterparty for o in self.offers}
+        reasons: dict[str, str] = {}
+        for nick in sorted(nicks):
+            if nick in self.own_wallet_nicks:
+                reasons[nick] = "is one of this wallet's own nicks"
+            elif nick not in listed:
+                reasons[nick] = "has no offer in the current orderbook"
+            else:
+                reasons[nick] = (
+                    "has no eligible offer for this CoinJoin (amount range, fee limits, "
+                    "required features, or a fidelity bond shared with another chosen maker)"
+                )
+        return reasons
+
     def select_makers(
         self,
         cj_amount: int,
@@ -1171,6 +1191,7 @@ class OrderbookManager:
         hard_exclude_nicks: set[str] | None = None,
         required_features: set[str] | None = None,
         penalized_maker_keys: set[str] | None = None,
+        only_nicks: set[str] | None = None,
     ) -> tuple[dict[str, Offer], int]:
         """
         Select makers for a CoinJoin.
@@ -1190,6 +1211,9 @@ class OrderbookManager:
             required_features: Feature names that makers must support
             penalized_maker_keys: Recent maker nick and bond keys to penalize with
                 :data:`DEFAULT_MAKER_REPEAT_PENALTY` while retaining full support
+            only_nicks: Restrict selection to these maker nicks (manual peer
+                selection). Soft exclusions do not apply to them, since the user
+                chose them explicitly; hard exclusions and offer filters still do.
 
         Returns:
             (selected offers dict, total fee)
@@ -1203,6 +1227,7 @@ class OrderbookManager:
             hard_exclude_nicks=hard_exclude_nicks,
             required_features=required_features,
             penalized_maker_keys=penalized_maker_keys,
+            only_nicks=only_nicks,
         )
 
     def _select_with_soft_fallback(
@@ -1215,6 +1240,7 @@ class OrderbookManager:
         hard_exclude_nicks: set[str] | None,
         required_features: set[str] | None,
         penalized_maker_keys: set[str] | None,
+        only_nicks: set[str] | None = None,
     ) -> tuple[dict[str, Offer], int]:
         """Select makers, falling back to soft-excluded ones if needed.
 
@@ -1239,6 +1265,10 @@ class OrderbookManager:
             soft.update(exclude_nicks)
         # Never let a hard-excluded nick sneak back in through the soft set.
         soft.difference_update(hard)
+
+        if only_nicks is not None:
+            available_offers = [o for o in available_offers if o.counterparty in only_nicks]
+            soft = set()
 
         result, fee = choose_orders(
             offers=available_offers,
@@ -1308,6 +1338,7 @@ class OrderbookManager:
         hard_exclude_nicks: set[str] | None = None,
         required_features: set[str] | None = None,
         penalized_maker_keys: set[str] | None = None,
+        only_nicks: set[str] | None = None,
     ) -> tuple[dict[str, Offer], int, int]:
         """
         Select makers for a sweep CoinJoin.
@@ -1324,6 +1355,8 @@ class OrderbookManager:
             required_features: Feature names that makers must support
             penalized_maker_keys: Recent maker nick and bond keys to penalize while
                 retaining full support
+            only_nicks: Restrict selection to these maker nicks. See
+                :meth:`select_makers`.
 
         Returns:
             (selected offers dict, cj_amount, total fee)
@@ -1343,6 +1376,10 @@ class OrderbookManager:
         if exclude_nicks:
             soft.update(exclude_nicks)
         soft.difference_update(hard)
+
+        if only_nicks is not None:
+            available_offers = [o for o in available_offers if o.counterparty in only_nicks]
+            soft = set()
 
         result = choose_sweep_orders(
             offers=available_offers,

@@ -237,6 +237,20 @@ For full documentation, see [taker Documentation](https://joinmarket-ng.github.i
 │                                                             exclusive with   │
 │                                                             --select-utxos.  │
 │ --log-level        -l                     <str>             Log level        │
+│ --maker                                   <list[str]>       Maker nick to    │
+│                                                             use as a         │
+│                                                             counterparty     │
+│                                                             (repeatable).    │
+│                                                             Only the given   │
+│                                                             makers are used  │
+│                                                             and failed ones  │
+│                                                             are not          │
+│                                                             replaced;        │
+│                                                             --counterparties │
+│                                                             defaults to      │
+│                                                             their number and │
+│                                                             must match it if │
+│                                                             set.             │
 │ --max-abs-fee                             <int>             Max absolute fee │
 │                                                             in sats          │
 │ --max-maker-repl…                         <int range>       Attempts to      │

@@ -115,6 +115,15 @@ def coinjoin(
     counterparties: Annotated[
         int | None, typer.Option("--counterparties", "-n", help="Number of makers")
     ] = None,
+    maker: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--maker",
+            help="Maker nick to use as a counterparty (repeatable). Only the given makers "
+            "are used and failed ones are not replaced; --counterparties defaults to "
+            "their number and must match it if set.",
+        ),
+    ] = None,
     max_maker_replacement_attempts: Annotated[
         int | None,
         typer.Option(
@@ -296,6 +305,21 @@ def coinjoin(
         logger.error("Cannot specify both --select-utxos and --input-utxo")
         raise typer.Exit(1)
 
+    chosen_makers: set[str] | None = None
+    if maker:
+        chosen_makers = set(maker)
+        if len(chosen_makers) != len(maker):
+            logger.error("Each --maker nick must be given only once")
+            raise typer.Exit(1)
+        if counterparties is None:
+            counterparties = len(chosen_makers)
+        elif counterparties != len(chosen_makers):
+            logger.error(
+                f"--counterparties is {counterparties} but {len(chosen_makers)} "
+                "--maker nick(s) were given; they must match"
+            )
+            raise typer.Exit(1)
+
     if amount is None:
         if not select_utxos:
             logger.error("--amount is required unless --select-utxos is used")
@@ -379,6 +403,7 @@ def coinjoin(
                 counterparties=config.counterparty_count,
                 skip_confirmation=yes,
                 input_utxos=input_utxo,
+                chosen_makers=chosen_makers,
             )
         )
     except CommitmentHistoryError as exc:
@@ -407,6 +432,7 @@ async def _run_coinjoin(
     counterparties: int | None,
     skip_confirmation: bool,
     input_utxos: list[str] | None = None,
+    chosen_makers: set[str] | None = None,
 ) -> None:
     """Run CoinJoin transaction."""
     from taker.taker import Taker
@@ -539,6 +565,7 @@ async def _run_coinjoin(
             mixdepth=mixdepth,
             counterparty_count=counterparties,
             input_utxos=input_utxos,
+            chosen_makers=chosen_makers,
         )
 
         if txid:
