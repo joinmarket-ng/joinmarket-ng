@@ -1131,8 +1131,48 @@ class Taker(TakerMonitoringMixin):
         missing = chosen_makers - selected_offers.keys()
         if not missing:
             return True
-        details = self.orderbook_manager.describe_unavailable_makers(missing)
-        reason = f"{len(missing)} chosen maker(s) cannot be used"
+        return self._fail_chosen_makers(self.orderbook_manager.describe_unavailable_makers(missing))
+
+    def _chosen_makers_listed(
+        self,
+        chosen_makers: set[str] | None,
+        offers: list[Offer],
+        required_features: set[str] | None,
+    ) -> bool:
+        """Fail early, naming the nicks, when a chosen maker cannot be in this round.
+
+        Runs before the orderbook-wide early exits, which only report counts.
+        """
+        if chosen_makers is None:
+            return True
+        offers_by_nick: dict[str, list[Offer]] = {}
+        for offer in offers:
+            offers_by_nick.setdefault(offer.counterparty, []).append(offer)
+        details: dict[str, str] = {}
+        for nick in sorted(chosen_makers):
+            nick_offers = offers_by_nick.get(nick, [])
+            if nick in self.orderbook_manager.own_wallet_nicks:
+                details[nick] = "is one of this wallet's own nicks"
+            elif not nick_offers:
+                details[nick] = "has no offer in the current orderbook"
+            elif (
+                required_features
+                and FEATURE_NEUTRINO_COMPAT in required_features
+                and all(
+                    o.features
+                    and not o.features.get(FEATURE_NEUTRINO_COMPAT)
+                    and not o.neutrino_compat
+                    for o in nick_offers
+                )
+            ):
+                details[nick] = "does not support neutrino_compat, which this backend requires"
+        if not details:
+            return True
+        return self._fail_chosen_makers(details)
+
+    def _fail_chosen_makers(self, details: dict[str, str]) -> bool:
+        """Log why each chosen maker cannot be used and fail the round."""
+        reason = f"{len(details)} chosen maker(s) cannot be used"
         logger.error(reason)
         for nick, why in details.items():
             if nick in self.orderbook_manager.own_wallet_nicks:
@@ -1312,6 +1352,9 @@ class Taker(TakerMonitoringMixin):
             required_features: set[str] | None = None
             if self.backend.requires_neutrino_metadata():
                 required_features = {FEATURE_NEUTRINO_COMPAT}
+
+            if not self._chosen_makers_listed(chosen_makers, offers, required_features):
+                return None
 
             # Early compatibility pre-check for neutrino takers: count how many offers
             # are from makers known to support neutrino_compat (via peerlist_features or

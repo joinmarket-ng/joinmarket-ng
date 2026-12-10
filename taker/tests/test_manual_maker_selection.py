@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
 from _taker_test_helpers import initialize_test_commitment_history, make_taker_config, make_utxo
 from jmcore.models import Offer, OfferType
+from loguru import logger
 from typer.testing import CliRunner, Result
 
 from taker.cli import app
@@ -193,6 +194,61 @@ async def test_coinjoin_fails_when_a_chosen_maker_is_unavailable(tmp_path: Path)
     assert taker.state == TakerState.FAILED
     assert taker.last_failure_reason == "1 chosen maker(s) cannot be used"
     taker._run_fill_with_replacements.assert_not_awaited()
+
+
+def _capture_errors() -> tuple[list[str], int]:
+    records: list[str] = []
+    handler_id = logger.add(lambda m: records.append(m.record["message"]), level="ERROR")
+    return records, handler_id
+
+
+@pytest.mark.asyncio
+async def test_coinjoin_names_missing_chosen_maker_in_sparse_orderbook(tmp_path: Path) -> None:
+    taker = _taker(tmp_path)
+    taker.directory_client.fetch_orderbook = AsyncMock(return_value=[_offer("maker1")])
+
+    records, handler_id = _capture_errors()
+    try:
+        result = await taker.do_coinjoin(
+            amount=1_000_000,
+            destination="INTERNAL",
+            mixdepth=0,
+            chosen_makers={"maker1", "ghost"},
+        )
+    finally:
+        logger.remove(handler_id)
+
+    assert result is None
+    assert taker.last_failure_reason == "1 chosen maker(s) cannot be used"
+    assert "Chosen maker ghost has no offer in the current orderbook" in records
+    taker._update_offers_with_bond_values.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_coinjoin_names_chosen_maker_without_neutrino_compat(tmp_path: Path) -> None:
+    taker = _taker(tmp_path)
+    taker.backend.requires_neutrino_metadata = Mock(return_value=True)
+    legacy = _offer("maker2").model_copy(update={"features": {"peerlist_features": True}})
+    taker.directory_client.fetch_orderbook = AsyncMock(return_value=[_offer("maker1"), legacy])
+
+    records, handler_id = _capture_errors()
+    try:
+        result = await taker.do_coinjoin(
+            amount=1_000_000,
+            destination="INTERNAL",
+            mixdepth=0,
+            chosen_makers={"maker1", "maker2"},
+        )
+    finally:
+        logger.remove(handler_id)
+
+    assert result is None
+    assert taker.last_failure_reason == "1 chosen maker(s) cannot be used"
+    assert (
+        "Chosen maker maker2 does not support neutrino_compat, which this backend requires"
+        in records
+    )
+    taker._update_offers_with_bond_values.assert_not_awaited()
 
 
 @pytest.mark.asyncio
