@@ -24,7 +24,11 @@ from jmcore.tasks import run_async
 from jmwallet.wallet.service import WalletService
 from loguru import logger
 
-from taker.config import TakerConfig
+from taker.config import (
+    DEFAULT_COUNTERPARTY_COUNT_MAX,
+    DEFAULT_COUNTERPARTY_COUNT_MIN,
+    TakerConfig,
+)
 from taker.config_builder import build_taker_config
 from taker.podle_manager import CommitmentHistoryError, initialize_commitment_history
 
@@ -120,8 +124,8 @@ def coinjoin(
         typer.Option(
             "--maker",
             help="Maker nick to use as a counterparty (repeatable). Only the given makers "
-            "are used and failed ones are not replaced; --counterparties defaults to "
-            "their number and must match it if set.",
+            "are used and failed ones are not replaced. Their number must match -n, "
+            "or the configured counterparty count (its default range when it is not set).",
         ),
     ] = None,
     max_maker_replacement_attempts: Annotated[
@@ -311,9 +315,7 @@ def coinjoin(
         if len(chosen_makers) != len(maker):
             logger.error("Each --maker nick must be given only once")
             raise typer.Exit(1)
-        if counterparties is None:
-            counterparties = len(chosen_makers)
-        elif counterparties != len(chosen_makers):
+        if counterparties is not None and counterparties != len(chosen_makers):
             logger.error(
                 f"--counterparties is {counterparties} but {len(chosen_makers)} "
                 "--maker nick(s) were given; they must match"
@@ -328,6 +330,9 @@ def coinjoin(
 
     # Load settings (log_level=None means use settings.logging.level)
     settings = setup_cli(log_level, data_dir=data_dir, config_file=config_file)
+
+    if chosen_makers is not None and counterparties is None:
+        _check_chosen_maker_count(len(chosen_makers), settings.taker.counterparty_count)
 
     # Ensure config file exists
     ensure_config_file(settings.get_data_dir())
@@ -420,6 +425,29 @@ def coinjoin(
     except Exception:
         logger.error("Unexpected CoinJoin error")
         logger.bind(sensitive=True).exception("Unexpected CoinJoin error")
+        raise typer.Exit(1)
+
+
+def _check_chosen_maker_count(chosen: int, configured: int | None) -> None:
+    """Require --maker to match the counterparty count the round would use without it.
+
+    Without -n the count is not lowered to the number of nicks (which would also
+    lower minimum_makers). When counterparty_count is unset, the nicks must fall in
+    the default random range so the round looks like any other default taker.
+    """
+    if configured is not None:
+        if chosen != configured:
+            logger.error(
+                f"{chosen} --maker nick(s) were given but counterparty_count is {configured}; "
+                "give that many nicks or set --counterparties"
+            )
+            raise typer.Exit(1)
+    elif not DEFAULT_COUNTERPARTY_COUNT_MIN <= chosen <= DEFAULT_COUNTERPARTY_COUNT_MAX:
+        logger.error(
+            f"{chosen} --maker nick(s) were given; without --counterparties, give "
+            f"{DEFAULT_COUNTERPARTY_COUNT_MIN} to {DEFAULT_COUNTERPARTY_COUNT_MAX} nicks "
+            "(the default counterparty count)"
+        )
         raise typer.Exit(1)
 
 

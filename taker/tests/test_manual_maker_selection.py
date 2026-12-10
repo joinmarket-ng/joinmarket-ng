@@ -269,13 +269,17 @@ async def test_coinjoin_rejects_fewer_chosen_makers_than_minimum(tmp_path: Path)
     taker.directory_client.fetch_orderbook.assert_not_awaited()
 
 
-def _invoke_coinjoin(args: list[str]) -> tuple[Result, MagicMock, AsyncMock]:
+def _invoke_coinjoin(
+    args: list[str], configured_count: int | None = None
+) -> tuple[Result, MagicMock, AsyncMock]:
+    settings = MagicMock()
+    settings.taker.counterparty_count = configured_count
     config = MagicMock()
     config.network.value = "regtest"
     config.backend_type = "descriptor_wallet"
     resolved = MagicMock(mnemonic="test mnemonic", bip39_passphrase="", creation_height=None)
     with (
-        patch("taker.cli.setup_cli", return_value=MagicMock()),
+        patch("taker.cli.setup_cli", return_value=settings),
         patch("taker.cli.ensure_config_file"),
         patch("taker.cli.resolve_mnemonic", return_value=resolved),
         patch("taker.cli.build_taker_config", return_value=config) as build_config,
@@ -285,13 +289,56 @@ def _invoke_coinjoin(args: list[str]) -> tuple[Result, MagicMock, AsyncMock]:
     return result, build_config, run
 
 
-def test_cli_maker_sets_counterparties_and_forwards_nicks() -> None:
-    result, build_config, run = _invoke_coinjoin(["--maker", "J5a", "--maker", "J5b"])
+def _maker_args(*nicks: str) -> list[str]:
+    return [arg for nick in nicks for arg in ("--maker", nick)]
+
+
+def test_cli_maker_matches_configured_count_and_forwards_nicks() -> None:
+    result, build_config, run = _invoke_coinjoin(_maker_args("J5a", "J5b"), configured_count=2)
 
     assert result.exit_code == 0, result.output
-    assert build_config.call_args.kwargs["counterparties"] == 2
+    # The count is not overridden, so minimum_makers is not lowered to it.
+    assert build_config.call_args.kwargs["counterparties"] is None
     assert run.await_args is not None
     assert run.await_args.kwargs["chosen_makers"] == {"J5a", "J5b"}
+
+
+def test_cli_maker_with_explicit_counterparties() -> None:
+    result, build_config, _ = _invoke_coinjoin(
+        [*_maker_args("J5a"), "--counterparties", "1"], configured_count=8
+    )
+
+    assert result.exit_code == 0, result.output
+    assert build_config.call_args.kwargs["counterparties"] == 1
+
+
+def test_cli_maker_accepts_default_range_when_count_is_unset() -> None:
+    nicks = [f"J5m{i}" for i in range(8)]
+    result, build_config, _ = _invoke_coinjoin(_maker_args(*nicks), configured_count=None)
+
+    assert result.exit_code == 0, result.output
+    assert build_config.call_args.kwargs["counterparties"] is None
+
+
+@pytest.mark.parametrize(
+    ("nicks", "configured_count"),
+    [
+        (["J5a"], 8),
+        (["J5a", "J5b"], 3),
+        (["J5a"], None),
+        ([f"J5m{i}" for i in range(11)], None),
+    ],
+)
+def test_cli_rejects_maker_count_that_does_not_match(
+    nicks: list[str], configured_count: int | None
+) -> None:
+    result, build_config, run = _invoke_coinjoin(
+        _maker_args(*nicks), configured_count=configured_count
+    )
+
+    assert result.exit_code == 1
+    build_config.assert_not_called()
+    run.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

@@ -245,12 +245,15 @@ For full documentation, see [taker Documentation](https://joinmarket-ng.github.i
 │                                                             makers are used  │
 │                                                             and failed ones  │
 │                                                             are not          │
-│                                                             replaced;        │
-│                                                             --counterparties │
-│                                                             defaults to      │
-│                                                             their number and │
-│                                                             must match it if │
-│                                                             set.             │
+│                                                             replaced. Their  │
+│                                                             number must      │
+│                                                             match -n, or the │
+│                                                             configured       │
+│                                                             counterparty     │
+│                                                             count (its       │
+│                                                             default range    │
+│                                                             when it is not   │
+│                                                             set).            │
 │ --max-abs-fee                             <int>             Max absolute fee │
 │                                                             in sats          │
 │ --max-maker-repl…                         <int range>       Attempts to      │
