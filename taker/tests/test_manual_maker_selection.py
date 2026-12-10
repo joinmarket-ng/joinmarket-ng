@@ -371,3 +371,29 @@ async def test_podle_retry_keeps_chosen_maker_that_was_on_the_ignore_list() -> N
 
     assert ok is True
     assert retried_with[1] == {"maker1", "maker2", "maker3"}
+
+
+def test_sweep_keeps_chosen_maker_whose_offer_fits_the_final_amount(tmp_path: Path) -> None:
+    # The usual sweep estimate assumes 0.1% per maker (about 9,980,000 sats here).
+    # With the real fees the final amount is about 9,910,000, which fits tight's
+    # maxsize of 9,950,000, so the estimate must not rule tight out.
+    expensive = _offer("expensive").model_copy(update={"cjfee": 50_000})
+    tight = _offer("tight").model_copy(
+        update={"ordertype": OfferType.SW0_RELATIVE, "cjfee": "0.004", "maxsize": 9_950_000}
+    )
+    manager = OrderbookManager(
+        MaxCjFee(abs_fee=100_000, rel_fee="0.01"),
+        bondless_require_zero_fee=False,
+        data_dir=tmp_path,
+    )
+    manager.update_offers([expensive, tight])
+
+    selected, cj_amount, _ = manager.select_makers_for_sweep(
+        total_input_value=10_000_000,
+        my_txfee=0,
+        n=2,
+        only_nicks={"expensive", "tight"},
+    )
+
+    assert set(selected) == {"expensive", "tight"}
+    assert cj_amount <= tight.maxsize
