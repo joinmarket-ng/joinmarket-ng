@@ -2318,11 +2318,13 @@ class Taker(TakerMonitoringMixin):
                         f"(attempt {podle_retry + 2}/{max_podle_retries})..."
                     )
                     podle_retry += 1
+                    # Only drop makers that failed in this fill. A maker that was on
+                    # the ignore list before the round was selected on purpose (soft
+                    # fallback or --maker), so a new commitment must not drop it.
                     prospective_offers = {
                         nick: offer
                         for nick, offer in selected_offers.items()
-                        if nick not in self.orderbook_manager.ignored_makers
-                        and nick not in failed_nicks
+                        if nick not in failed_nicks
                     }
                     if not self._preflight_fee_headroom(prospective_offers):
                         return False
@@ -2377,9 +2379,7 @@ class Taker(TakerMonitoringMixin):
                     self._activate_coinjoin_log_context()
                     self._session.maker_sessions = {
                         nick: MakerSession(nick=nick, offer=offer, supports_neutrino_compat=False)
-                        for nick, offer in selected_offers.items()
-                        if nick not in self.orderbook_manager.ignored_makers
-                        and nick not in failed_nicks
+                        for nick, offer in prospective_offers.items()
                     }
                     continue
 

@@ -307,3 +307,67 @@ def test_cli_rejects_inconsistent_maker_lists(args: list[str]) -> None:
     assert result.exit_code == 1
     build_config.assert_not_called()
     run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_podle_retry_keeps_chosen_maker_that_was_on_the_ignore_list() -> None:
+    from taker.coinjoin_session import CoinJoinSession
+    from taker.models import MakerSession, PhaseResult
+
+    chosen = {nick: _offer(nick) for nick in ("maker1", "maker2", "maker3")}
+    with patch.object(Taker, "__init__", lambda self, *args, **kwargs: None):
+        taker = Taker.__new__(Taker)
+    taker._session = CoinJoinSession()
+    taker._session.attach(taker)
+    taker._session.cj_amount = 1_000_000
+    taker._session.maker_target_count = len(chosen)
+    taker._session.preselected_utxos = [make_utxo(value=25_000_000)]
+    taker._session._fee_rate = taker._session._randomized_fee_rate = 1.0
+    taker._session.maker_sessions = {
+        nick: MakerSession(nick=nick, offer=offer) for nick, offer in chosen.items()
+    }
+    taker._session.podle_commitment = MagicMock()
+    taker._session.podle_commitment.commitment.commitment = bytes.fromhex("ab" * 32)
+    taker._session.verify_own_inputs = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    taker.config = MagicMock()
+    taker.config.minimum_makers = 1
+    taker.config.taker_utxo_retries = 3
+    taker.directory_client = MagicMock()
+    taker.directory_client.clients = {}
+    taker.directory_client.prefer_direct_connections = False
+    taker.orderbook_manager = MagicMock()
+    # maker3 was ignored by an earlier round; --maker let it back in on purpose.
+    taker.orderbook_manager.ignored_makers = {"maker3"}
+    taker.podle_manager = MagicMock()
+    taker._preflight_fee_headroom = Mock(return_value=True)  # type: ignore[method-assign]
+    taker._activate_coinjoin_log_context = Mock()  # type: ignore[method-assign]
+
+    retried_with: list[set[str]] = []
+
+    async def phase_fill() -> PhaseResult:
+        if not retried_with:
+            retried_with.append(set())
+            return PhaseResult(
+                success=False, blacklist_error=True, blacklist_makers=["maker1", "maker2"]
+            )
+        retried_with.append(set(taker._session.maker_sessions))
+        return PhaseResult(success=True)
+
+    taker._session._phase_fill = phase_fill  # type: ignore[method-assign]
+    notifier = MagicMock()
+    notifier.notify_coinjoin_start = AsyncMock()
+    with (
+        patch("taker.taker.get_notifier", return_value=notifier),
+        patch("jmcore.commitment_blacklist.add_commitment"),
+    ):
+        ok = await taker._run_fill_with_replacements(
+            destination="bcrt1qdest",
+            selected_offers=chosen,
+            required_features=None,
+            mixdepth=0,
+            get_private_key=MagicMock(),
+            max_replacement_attempts=0,
+        )
+
+    assert ok is True
+    assert retried_with[1] == {"maker1", "maker2", "maker3"}
