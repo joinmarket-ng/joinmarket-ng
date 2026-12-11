@@ -125,7 +125,8 @@ def coinjoin(
             "--maker",
             help="Maker nick to use as a counterparty (repeatable). Only the given makers "
             "are used and failed ones are not replaced. Their number must match -n, "
-            "or the configured counterparty count (its default range when it is not set).",
+            "or the configured counterparty count (its default range when it is not set), "
+            "and be at least minimum_makers.",
         ),
     ] = None,
     max_maker_replacement_attempts: Annotated[
@@ -331,8 +332,17 @@ def coinjoin(
     # Load settings (log_level=None means use settings.logging.level)
     settings = setup_cli(log_level, data_dir=data_dir, config_file=config_file)
 
-    if chosen_makers is not None and counterparties is None:
-        _check_chosen_maker_count(len(chosen_makers), settings.taker.counterparty_count)
+    if chosen_makers is not None:
+        # Building the config caps minimum_makers at the maker count, so check
+        # the configured minimum here before it can be lowered.
+        if len(chosen_makers) < settings.taker.minimum_makers:
+            logger.error(
+                f"{len(chosen_makers)} --maker nick(s) were given but minimum_makers is "
+                f"{settings.taker.minimum_makers}; give at least that many nicks"
+            )
+            raise typer.Exit(1)
+        if counterparties is None:
+            _check_chosen_maker_count(len(chosen_makers), settings.taker.counterparty_count)
 
     # Ensure config file exists
     ensure_config_file(settings.get_data_dir())

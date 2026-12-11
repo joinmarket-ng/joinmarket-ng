@@ -253,7 +253,9 @@ For full documentation, see [taker Documentation](https://joinmarket-ng.github.i
 │                                                             count (its       │
 │                                                             default range    │
 │                                                             when it is not   │
-│                                                             set).            │
+│                                                             set), and be at  │
+│                                                             least            │
+│                                                             minimum_makers.  │
 │ --max-abs-fee                             <int>             Max absolute fee │
 │                                                             in sats          │
 │ --max-maker-repl…                         <int range>       Attempts to      │

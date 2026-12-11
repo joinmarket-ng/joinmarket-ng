@@ -270,10 +270,11 @@ async def test_coinjoin_rejects_fewer_chosen_makers_than_minimum(tmp_path: Path)
 
 
 def _invoke_coinjoin(
-    args: list[str], configured_count: int | None = None
+    args: list[str], configured_count: int | None = None, minimum_makers: int = 1
 ) -> tuple[Result, MagicMock, AsyncMock]:
     settings = MagicMock()
     settings.taker.counterparty_count = configured_count
+    settings.taker.minimum_makers = minimum_makers
     config = MagicMock()
     config.network.value = "regtest"
     config.backend_type = "descriptor_wallet"
@@ -334,6 +335,26 @@ def test_cli_rejects_maker_count_that_does_not_match(
 ) -> None:
     result, build_config, run = _invoke_coinjoin(
         _maker_args(*nicks), configured_count=configured_count
+    )
+
+    assert result.exit_code == 1
+    build_config.assert_not_called()
+    run.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("args", "configured_count"),
+    [
+        (["--maker", "J5a", "--counterparties", "1"], 8),
+        (["--maker", "J5a", "--maker", "J5b"], 2),
+    ],
+)
+def test_cli_rejects_fewer_makers_than_minimum(
+    args: list[str], configured_count: int | None
+) -> None:
+    # Building the config would lower minimum_makers to the maker count.
+    result, build_config, run = _invoke_coinjoin(
+        args, configured_count=configured_count, minimum_makers=4
     )
 
     assert result.exit_code == 1
