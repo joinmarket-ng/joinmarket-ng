@@ -258,6 +258,8 @@ When makers fail to respond, the taker can automatically select replacements ins
 
 - Configuration: `max_maker_replacement_attempts` (CLI:
   `--max-maker-replacement-attempts`)
+- Disabled when the counterparties are picked manually (`jm-taker coinjoin
+  --maker`), since a replacement would be a maker the user did not choose
 - Failed makers added to ignored list for the session
 - New makers go through the full fill/auth flow
 - Auth-stage replacements use one fresh PoDLE commitment after a revelation

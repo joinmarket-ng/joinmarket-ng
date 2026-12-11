@@ -10,6 +10,8 @@ Implements:
 
 from __future__ import annotations
 
+import itertools
+import math
 from collections.abc import Callable, Iterable
 from decimal import Decimal
 from typing import Any
@@ -874,6 +876,86 @@ def choose_orders(
     return result, total_fee
 
 
+def _solve_sweep_amount(
+    offers: list[Offer],
+    available_sats: int,
+    round_up_cj_fees: bool,
+    equalize_cj_fees: bool,
+) -> int:
+    """Solve the sweep cj_amount that leaves no change after paying these offers."""
+    if equalize_cj_fees:
+        return _calculate_equalized_sweep_amount(offers, available_sats, round_up_cj_fees)
+
+    sum_abs_fees = 0
+    rel_fees = []
+    for offer in offers:
+        if offer.ordertype in (OfferType.SW0_ABSOLUTE, OfferType.SWA_ABSOLUTE):
+            policy = _paid_fee_policy(offer, round_up_cj_fees)
+            assert isinstance(policy, int)
+            sum_abs_fees += policy
+        else:
+            policy = _paid_fee_policy(offer, round_up_cj_fees)
+            assert isinstance(policy, Decimal)
+            rel_fees.append(str(policy))
+    return calculate_sweep_amount(available_sats - sum_abs_fees, rel_fees)
+
+
+# Upper bound on offer combinations tried for a manually chosen sweep.
+_MAX_CHOSEN_SWEEP_COMBINATIONS = 256
+
+
+def _chosen_makers_sweep_estimate(
+    offers: list[Offer],
+    available_sats: int,
+    max_cj_fee: MaxCjFee,
+    min_nick_version: int | None,
+    required_features: set[str] | None,
+    require_quantized_cj_fees: bool,
+    round_up_cj_fees: bool,
+    equalize_cj_fees: bool,
+) -> int | None:
+    """Estimate a sweep cj_amount from the real fees of manually chosen makers.
+
+    Every chosen maker takes part, so their fees are known up front. Filtering
+    at this estimate instead of the generic per-maker guess keeps a maker whose
+    offer fits the final amount but not the guess.
+
+    A maker can have several offers, and the cheapest one may not fit the
+    amount it leads to, so each combination of one offer per maker is solved
+    and checked against the filters at its own amount. The largest amount that
+    every offer in its combination accepts wins. Returns None when there are
+    too many combinations or none of them works.
+    """
+    by_nick: dict[str, list[Offer]] = {}
+    for offer in offers:
+        # Also drops offers whose fee is above the grid when fees are rounded up.
+        if is_fee_within_limits(offer, 0, max_cj_fee, round_up_cj_fees):
+            by_nick.setdefault(offer.counterparty, []).append(offer)
+    if not by_nick:
+        return None
+    if math.prod(len(nick_offers) for nick_offers in by_nick.values()) > (
+        _MAX_CHOSEN_SWEEP_COMBINATIONS
+    ):
+        return None
+
+    best: int | None = None
+    for combination in itertools.product(*by_nick.values()):
+        chosen = list(combination)
+        amount = _solve_sweep_amount(chosen, available_sats, round_up_cj_fees, equalize_cj_fees)
+        eligible = filter_offers(
+            offers=chosen,
+            cj_amount=amount,
+            max_cj_fee=max_cj_fee,
+            min_nick_version=min_nick_version,
+            required_features=required_features,
+            require_quantized_cj_fees=require_quantized_cj_fees,
+            round_up_cj_fees=round_up_cj_fees,
+        )
+        if len(eligible) == len(chosen) and (best is None or amount > best):
+            best = amount
+    return best
+
+
 def choose_sweep_orders(
     offers: list[Offer],
     total_input_value: int,
@@ -891,6 +973,7 @@ def choose_sweep_orders(
     require_quantized_cj_fees: bool = False,
     round_up_cj_fees: bool = False,
     equalize_cj_fees: bool = False,
+    cj_amount_estimate: int | None = None,
 ) -> tuple[dict[str, Offer], int, int]:
     """
     Choose n orders for a sweep transaction (no change).
@@ -912,6 +995,8 @@ def choose_sweep_orders(
         required_features: Feature names that makers must support (passed to filter_offers)
         penalized_maker_keys: Recent maker nick and bond keys to probabilistically penalize
         maker_repeat_penalty: Per-repeated-maker acceptance multiplier
+        cj_amount_estimate: Amount to filter offers at instead of the generic
+            0.1%-per-maker estimate (used for manually chosen makers)
 
     Returns:
         (dict of counterparty -> offer, cj_amount, total_cj_fee)
@@ -931,8 +1016,13 @@ def choose_sweep_orders(
     # For sweep, we need to find offers that work for the available amount
     # First estimate: cj_amount = total_input - my_txfee - estimated_fees
     # Assume ~0.1% per maker for estimation
-    estimated_rel_fees = ["0.001"] * n
-    estimated_cj_amount = calculate_sweep_amount(total_input_value - my_txfee, estimated_rel_fees)
+    if cj_amount_estimate is not None:
+        estimated_cj_amount = cj_amount_estimate
+    else:
+        estimated_rel_fees = ["0.001"] * n
+        estimated_cj_amount = calculate_sweep_amount(
+            total_input_value - my_txfee, estimated_rel_fees
+        )
 
     # Filter with estimated amount
     eligible = filter_offers(
@@ -996,28 +1086,9 @@ def choose_sweep_orders(
     )
 
     # Now solve for exact cj_amount.
-    if equalize_cj_fees:
-        cj_amount = _calculate_equalized_sweep_amount(
-            selected,
-            total_input_value - my_txfee,
-            round_up_cj_fees,
-        )
-    else:
-        sum_abs_fees = 0
-        rel_fees = []
-
-        for offer in selected:
-            if offer.ordertype in (OfferType.SW0_ABSOLUTE, OfferType.SWA_ABSOLUTE):
-                policy = _paid_fee_policy(offer, round_up_cj_fees)
-                assert isinstance(policy, int)
-                sum_abs_fees += policy
-            else:
-                policy = _paid_fee_policy(offer, round_up_cj_fees)
-                assert isinstance(policy, Decimal)
-                rel_fees.append(str(policy))
-
-        available = total_input_value - my_txfee - sum_abs_fees
-        cj_amount = calculate_sweep_amount(available, rel_fees)
+    cj_amount = _solve_sweep_amount(
+        selected, total_input_value - my_txfee, round_up_cj_fees, equalize_cj_fees
+    )
 
     # Verify this works for all selected offers
     for offer in selected:
@@ -1161,6 +1232,26 @@ class OrderbookManager:
         self.honest_makers.add(maker)
         logger.debug(f"Added {maker} to honest makers list")
 
+    def describe_unavailable_makers(self, nicks: set[str]) -> dict[str, str]:
+        """Explain why manually chosen maker nicks could not be selected.
+
+        Used after a restricted selection (``only_nicks``) came back short, so the
+        user learns which nick to change instead of a bare count.
+        """
+        listed = {o.counterparty for o in self.offers}
+        reasons: dict[str, str] = {}
+        for nick in sorted(nicks):
+            if nick in self.own_wallet_nicks:
+                reasons[nick] = "is one of this wallet's own nicks"
+            elif nick not in listed:
+                reasons[nick] = "has no offer in the current orderbook"
+            else:
+                reasons[nick] = (
+                    "has no eligible offer for this CoinJoin (amount range, fee limits, "
+                    "required features, or a fidelity bond shared with another chosen maker)"
+                )
+        return reasons
+
     def select_makers(
         self,
         cj_amount: int,
@@ -1171,6 +1262,7 @@ class OrderbookManager:
         hard_exclude_nicks: set[str] | None = None,
         required_features: set[str] | None = None,
         penalized_maker_keys: set[str] | None = None,
+        only_nicks: set[str] | None = None,
     ) -> tuple[dict[str, Offer], int]:
         """
         Select makers for a CoinJoin.
@@ -1190,6 +1282,9 @@ class OrderbookManager:
             required_features: Feature names that makers must support
             penalized_maker_keys: Recent maker nick and bond keys to penalize with
                 :data:`DEFAULT_MAKER_REPEAT_PENALTY` while retaining full support
+            only_nicks: Restrict selection to these maker nicks (manual peer
+                selection). Soft exclusions do not apply to them, since the user
+                chose them explicitly; hard exclusions and offer filters still do.
 
         Returns:
             (selected offers dict, total fee)
@@ -1203,6 +1298,7 @@ class OrderbookManager:
             hard_exclude_nicks=hard_exclude_nicks,
             required_features=required_features,
             penalized_maker_keys=penalized_maker_keys,
+            only_nicks=only_nicks,
         )
 
     def _select_with_soft_fallback(
@@ -1215,6 +1311,7 @@ class OrderbookManager:
         hard_exclude_nicks: set[str] | None,
         required_features: set[str] | None,
         penalized_maker_keys: set[str] | None,
+        only_nicks: set[str] | None = None,
     ) -> tuple[dict[str, Offer], int]:
         """Select makers, falling back to soft-excluded ones if needed.
 
@@ -1239,6 +1336,10 @@ class OrderbookManager:
             soft.update(exclude_nicks)
         # Never let a hard-excluded nick sneak back in through the soft set.
         soft.difference_update(hard)
+
+        if only_nicks is not None:
+            available_offers = [o for o in available_offers if o.counterparty in only_nicks]
+            soft = set()
 
         result, fee = choose_orders(
             offers=available_offers,
@@ -1308,6 +1409,7 @@ class OrderbookManager:
         hard_exclude_nicks: set[str] | None = None,
         required_features: set[str] | None = None,
         penalized_maker_keys: set[str] | None = None,
+        only_nicks: set[str] | None = None,
     ) -> tuple[dict[str, Offer], int, int]:
         """
         Select makers for a sweep CoinJoin.
@@ -1324,6 +1426,8 @@ class OrderbookManager:
             required_features: Feature names that makers must support
             penalized_maker_keys: Recent maker nick and bond keys to penalize while
                 retaining full support
+            only_nicks: Restrict selection to these maker nicks. See
+                :meth:`select_makers`.
 
         Returns:
             (selected offers dict, cj_amount, total fee)
@@ -1344,6 +1448,21 @@ class OrderbookManager:
             soft.update(exclude_nicks)
         soft.difference_update(hard)
 
+        cj_amount_estimate = None
+        if only_nicks is not None:
+            available_offers = [o for o in available_offers if o.counterparty in only_nicks]
+            soft = set()
+            cj_amount_estimate = _chosen_makers_sweep_estimate(
+                [o for o in available_offers if o.counterparty not in hard],
+                total_input_value - my_txfee,
+                self.max_cj_fee,
+                min_nick_version=min_nick_version,
+                required_features=required_features,
+                require_quantized_cj_fees=self.require_quantized_cj_fees,
+                round_up_cj_fees=self.round_up_cj_fees,
+                equalize_cj_fees=self.equalize_cj_fees,
+            )
+
         result = choose_sweep_orders(
             offers=available_offers,
             total_input_value=total_input_value,
@@ -1359,6 +1478,7 @@ class OrderbookManager:
             require_quantized_cj_fees=self.require_quantized_cj_fees,
             round_up_cj_fees=self.round_up_cj_fees,
             equalize_cj_fees=self.equalize_cj_fees,
+            cj_amount_estimate=cj_amount_estimate,
         )
         if len(result[0]) >= n or not soft:
             return result

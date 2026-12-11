@@ -237,6 +237,25 @@ For full documentation, see [taker Documentation](https://joinmarket-ng.github.i
 │                                                             exclusive with   │
 │                                                             --select-utxos.  │
 │ --log-level        -l                     <str>             Log level        │
+│ --maker                                   <list[str]>       Maker nick to    │
+│                                                             use as a         │
+│                                                             counterparty     │
+│                                                             (repeatable).    │
+│                                                             Only the given   │
+│                                                             makers are used  │
+│                                                             and failed ones  │
+│                                                             are not          │
+│                                                             replaced. Their  │
+│                                                             number must      │
+│                                                             match -n, or the │
+│                                                             configured       │
+│                                                             counterparty     │
+│                                                             count (its       │
+│                                                             default range    │
+│                                                             when it is not   │
+│                                                             set), and be at  │
+│                                                             least            │
+│                                                             minimum_makers.  │
 │ --max-abs-fee                             <int>             Max absolute fee │
 │                                                             in sats          │
 │ --max-maker-repl…                         <int range>       Attempts to      │

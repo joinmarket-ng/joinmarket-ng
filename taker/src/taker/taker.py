@@ -1122,6 +1122,68 @@ class Taker(TakerMonitoringMixin):
             f"{bumped_count}/{len(fee_plan)} maker payments increased"
         )
 
+    def _chosen_makers_selected(
+        self, chosen_makers: set[str] | None, selected_offers: dict[str, Offer]
+    ) -> bool:
+        """Fail the round when not every manually chosen maker could be selected."""
+        if chosen_makers is None:
+            return True
+        missing = chosen_makers - selected_offers.keys()
+        if not missing:
+            return True
+        return self._fail_chosen_makers(self.orderbook_manager.describe_unavailable_makers(missing))
+
+    def _chosen_makers_listed(
+        self,
+        chosen_makers: set[str] | None,
+        offers: list[Offer],
+        required_features: set[str] | None,
+    ) -> bool:
+        """Fail early, naming the nicks, when a chosen maker cannot be in this round.
+
+        Runs before the orderbook-wide early exits, which only report counts.
+        """
+        if chosen_makers is None:
+            return True
+        offers_by_nick: dict[str, list[Offer]] = {}
+        for offer in offers:
+            offers_by_nick.setdefault(offer.counterparty, []).append(offer)
+        details: dict[str, str] = {}
+        for nick in sorted(chosen_makers):
+            nick_offers = offers_by_nick.get(nick, [])
+            if nick in self.orderbook_manager.own_wallet_nicks:
+                details[nick] = "is one of this wallet's own nicks"
+            elif not nick_offers:
+                details[nick] = "has no offer in the current orderbook"
+            elif (
+                required_features
+                and FEATURE_NEUTRINO_COMPAT in required_features
+                and all(
+                    o.features
+                    and not o.features.get(FEATURE_NEUTRINO_COMPAT)
+                    and not o.neutrino_compat
+                    for o in nick_offers
+                )
+            ):
+                details[nick] = "does not support neutrino_compat, which this backend requires"
+        if not details:
+            return True
+        return self._fail_chosen_makers(details)
+
+    def _fail_chosen_makers(self, details: dict[str, str]) -> bool:
+        """Log why each chosen maker cannot be used and fail the round."""
+        reason = f"{len(details)} chosen maker(s) cannot be used"
+        logger.error(reason)
+        for nick, why in details.items():
+            if nick in self.orderbook_manager.own_wallet_nicks:
+                logger.error(f"A chosen maker {why}")
+                logger.bind(sensitive=True).error(f"Chosen maker {nick} {why}")
+            else:
+                logger.error(f"Chosen maker {nick} {why}")
+        self._session.last_failure_reason = reason
+        self.state = TakerState.FAILED
+        return False
+
     async def do_coinjoin(
         self,
         amount: int,
@@ -1131,6 +1193,7 @@ class Taker(TakerMonitoringMixin):
         exclude_nicks: set[str] | None = None,
         input_utxos: list[str] | None = None,
         penalized_maker_keys: set[str] | None = None,
+        chosen_makers: set[str] | None = None,
     ) -> str | None:
         """Run one CoinJoin with fresh, non-reusable per-round state."""
         if self._round_lock.locked():
@@ -1150,6 +1213,7 @@ class Taker(TakerMonitoringMixin):
                 exclude_nicks=exclude_nicks,
                 penalized_maker_keys=penalized_maker_keys,
                 input_utxos=input_utxos,
+                chosen_makers=chosen_makers,
             )
 
     async def _do_coinjoin(
@@ -1161,6 +1225,7 @@ class Taker(TakerMonitoringMixin):
         exclude_nicks: set[str] | None = None,
         input_utxos: list[str] | None = None,
         penalized_maker_keys: set[str] | None = None,
+        chosen_makers: set[str] | None = None,
     ) -> str | None:
         """
         Execute a single CoinJoin transaction.
@@ -1181,6 +1246,9 @@ class Taker(TakerMonitoringMixin):
             penalized_maker_keys: Recent maker nick and bond identity keys to
                 probabilistically penalize without excluding them. The tumbler
                 uses this for one-phase counterparty diversity.
+            chosen_makers: Maker nicks picked by the user. Exactly these makers
+                are asked to join, the counterparty count becomes their number,
+                and failed makers are never replaced with other makers.
 
         Returns:
             Transaction ID if successful, None otherwise
@@ -1215,6 +1283,17 @@ class Taker(TakerMonitoringMixin):
                 else self.config.counterparty_count
             )
             n_makers = resolve_counterparty_count(requested)
+            if chosen_makers is not None:
+                n_makers = len(chosen_makers)
+                if n_makers < self.config.minimum_makers:
+                    reason = (
+                        f"Chose {n_makers} maker(s), but at least "
+                        f"{self.config.minimum_makers} are required (minimum_makers)"
+                    )
+                    logger.error(reason)
+                    self._session.last_failure_reason = reason
+                    self.state = TakerState.FAILED
+                    return None
             self._session.maker_target_count = n_makers
 
             # Resolve explicit or interactive input requests before orderbook
@@ -1273,6 +1352,9 @@ class Taker(TakerMonitoringMixin):
             required_features: set[str] | None = None
             if self.backend.requires_neutrino_metadata():
                 required_features = {FEATURE_NEUTRINO_COMPAT}
+
+            if not self._chosen_makers_listed(chosen_makers, offers, required_features):
+                return None
 
             # Early compatibility pre-check for neutrino takers: count how many offers
             # are from makers known to support neutrino_compat (via peerlist_features or
@@ -1441,9 +1523,12 @@ class Taker(TakerMonitoringMixin):
                         required_features=required_features,
                         exclude_nicks=exclude_nicks,
                         penalized_maker_keys=penalized_maker_keys,
+                        only_nicks=chosen_makers,
                     )
                 )
 
+                if not self._chosen_makers_selected(chosen_makers, selected_offers):
+                    return None
                 if len(selected_offers) < self.config.minimum_makers:
                     reason = f"Not enough makers for sweep: {len(selected_offers)}"
                     logger.error(reason)
@@ -1467,8 +1552,11 @@ class Taker(TakerMonitoringMixin):
                     required_features=required_features,
                     exclude_nicks=exclude_nicks,
                     penalized_maker_keys=penalized_maker_keys,
+                    only_nicks=chosen_makers,
                 )
 
+                if not self._chosen_makers_selected(chosen_makers, selected_offers):
+                    return None
                 if len(selected_offers) < self.config.minimum_makers:
                     reason = f"Not enough makers selected: {len(selected_offers)}"
                     logger.error(reason)
@@ -1692,7 +1780,10 @@ class Taker(TakerMonitoringMixin):
                 return None
             self._activate_coinjoin_log_context()
 
-            max_replacement_attempts = self.config.max_maker_replacement_attempts
+            # Replacements would bring in makers the user did not choose.
+            max_replacement_attempts = (
+                0 if chosen_makers is not None else self.config.max_maker_replacement_attempts
+            )
             if not await self._run_fill_with_replacements(
                 destination=destination,
                 selected_offers=selected_offers,
@@ -2227,11 +2318,13 @@ class Taker(TakerMonitoringMixin):
                         f"(attempt {podle_retry + 2}/{max_podle_retries})..."
                     )
                     podle_retry += 1
+                    # Only drop makers that failed in this fill. A maker that was on
+                    # the ignore list before the round was selected on purpose (soft
+                    # fallback or --maker), so a new commitment must not drop it.
                     prospective_offers = {
                         nick: offer
                         for nick, offer in selected_offers.items()
-                        if nick not in self.orderbook_manager.ignored_makers
-                        and nick not in failed_nicks
+                        if nick not in failed_nicks
                     }
                     if not self._preflight_fee_headroom(prospective_offers):
                         return False
@@ -2286,9 +2379,7 @@ class Taker(TakerMonitoringMixin):
                     self._activate_coinjoin_log_context()
                     self._session.maker_sessions = {
                         nick: MakerSession(nick=nick, offer=offer, supports_neutrino_compat=False)
-                        for nick, offer in selected_offers.items()
-                        if nick not in self.orderbook_manager.ignored_makers
-                        and nick not in failed_nicks
+                        for nick, offer in prospective_offers.items()
                     }
                     continue
 
