@@ -10,6 +10,8 @@ Implements:
 
 from __future__ import annotations
 
+import itertools
+import math
 from collections.abc import Callable, Iterable
 from decimal import Decimal
 from typing import Any
@@ -898,9 +900,17 @@ def _solve_sweep_amount(
     return calculate_sweep_amount(available_sats - sum_abs_fees, rel_fees)
 
 
+# Upper bound on offer combinations tried for a manually chosen sweep.
+_MAX_CHOSEN_SWEEP_COMBINATIONS = 256
+
+
 def _chosen_makers_sweep_estimate(
     offers: list[Offer],
     available_sats: int,
+    max_cj_fee: MaxCjFee,
+    min_nick_version: int | None,
+    required_features: set[str] | None,
+    require_quantized_cj_fees: bool,
     round_up_cj_fees: bool,
     equalize_cj_fees: bool,
 ) -> int | None:
@@ -909,18 +919,41 @@ def _chosen_makers_sweep_estimate(
     Every chosen maker takes part, so their fees are known up front. Filtering
     at this estimate instead of the generic per-maker guess keeps a maker whose
     offer fits the final amount but not the guess.
+
+    A maker can have several offers, and the cheapest one may not fit the
+    amount it leads to, so each combination of one offer per maker is solved
+    and checked against the filters at its own amount. The largest amount that
+    every offer in its combination accepts wins. Returns None when there are
+    too many combinations or none of them works.
     """
     by_nick: dict[str, list[Offer]] = {}
     for offer in offers:
-        by_nick.setdefault(offer.counterparty, []).append(offer)
+        # Also drops offers whose fee is above the grid when fees are rounded up.
+        if is_fee_within_limits(offer, 0, max_cj_fee, round_up_cj_fees):
+            by_nick.setdefault(offer.counterparty, []).append(offer)
     if not by_nick:
         return None
-    rough = calculate_sweep_amount(available_sats, ["0.001"] * len(by_nick))
-    cheapest = [
-        min(nick_offers, key=lambda o: calculate_cj_fee(o, rough, round_up_cj_fees))
-        for nick_offers in by_nick.values()
-    ]
-    return _solve_sweep_amount(cheapest, available_sats, round_up_cj_fees, equalize_cj_fees)
+    if math.prod(len(nick_offers) for nick_offers in by_nick.values()) > (
+        _MAX_CHOSEN_SWEEP_COMBINATIONS
+    ):
+        return None
+
+    best: int | None = None
+    for combination in itertools.product(*by_nick.values()):
+        chosen = list(combination)
+        amount = _solve_sweep_amount(chosen, available_sats, round_up_cj_fees, equalize_cj_fees)
+        eligible = filter_offers(
+            offers=chosen,
+            cj_amount=amount,
+            max_cj_fee=max_cj_fee,
+            min_nick_version=min_nick_version,
+            required_features=required_features,
+            require_quantized_cj_fees=require_quantized_cj_fees,
+            round_up_cj_fees=round_up_cj_fees,
+        )
+        if len(eligible) == len(chosen) and (best is None or amount > best):
+            best = amount
+    return best
 
 
 def choose_sweep_orders(
@@ -1422,8 +1455,12 @@ class OrderbookManager:
             cj_amount_estimate = _chosen_makers_sweep_estimate(
                 [o for o in available_offers if o.counterparty not in hard],
                 total_input_value - my_txfee,
-                self.round_up_cj_fees,
-                self.equalize_cj_fees,
+                self.max_cj_fee,
+                min_nick_version=min_nick_version,
+                required_features=required_features,
+                require_quantized_cj_fees=self.require_quantized_cj_fees,
+                round_up_cj_fees=self.round_up_cj_fees,
+                equalize_cj_fees=self.equalize_cj_fees,
             )
 
         result = choose_sweep_orders(

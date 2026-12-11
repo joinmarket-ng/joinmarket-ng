@@ -444,3 +444,60 @@ def test_sweep_keeps_chosen_maker_whose_offer_fits_the_final_amount(tmp_path: Pa
 
     assert set(selected) == {"expensive", "tight"}
     assert cj_amount <= tight.maxsize
+
+
+def test_sweep_estimate_ignores_cheap_offer_out_of_range(tmp_path: Path) -> None:
+    # Pricing split's free offer would put the sweep at about 9,950,000 sats,
+    # but that offer only goes up to 1,000,000. Its relative offer fits the
+    # real amount (about 9,910,000) and must not be ruled out by the estimate.
+    free_small = _offer("split").model_copy(update={"cjfee": 0, "maxsize": 1_000_000})
+    relative = _offer("split").model_copy(
+        update={
+            "oid": 1,
+            "ordertype": OfferType.SW0_RELATIVE,
+            "cjfee": "0.004",
+            "maxsize": 9_920_000,
+        }
+    )
+    expensive = _offer("expensive").model_copy(update={"cjfee": 50_000})
+    manager = OrderbookManager(
+        MaxCjFee(abs_fee=100_000, rel_fee="0.01"),
+        bondless_require_zero_fee=False,
+        data_dir=tmp_path,
+    )
+    manager.update_offers([free_small, relative, expensive])
+
+    selected, cj_amount, _ = manager.select_makers_for_sweep(
+        total_input_value=10_000_000,
+        my_txfee=0,
+        n=2,
+        only_nicks={"split", "expensive"},
+    )
+
+    assert set(selected) == {"split", "expensive"}
+    assert selected["split"].oid == 1
+    assert cj_amount <= relative.maxsize
+
+
+def test_sweep_estimate_skips_offer_above_the_fee_grid(tmp_path: Path) -> None:
+    # With fee rounding on, a fee above the largest grid value cannot be paid.
+    # The maker's other offer is valid, so the sweep must still go ahead.
+    above_grid = _offer("split").model_copy(update={"cjfee": 20_000})
+    on_grid = _offer("split").model_copy(update={"oid": 1})
+    manager = OrderbookManager(
+        MaxCjFee(abs_fee=100_000, rel_fee="0.01"),
+        bondless_require_zero_fee=False,
+        data_dir=tmp_path,
+        round_up_cj_fees=True,
+    )
+    manager.update_offers([above_grid, on_grid, _offer("maker1")])
+
+    selected, _, _ = manager.select_makers_for_sweep(
+        total_input_value=10_000_000,
+        my_txfee=0,
+        n=2,
+        only_nicks={"split", "maker1"},
+    )
+
+    assert set(selected) == {"split", "maker1"}
+    assert selected["split"].oid == 1
