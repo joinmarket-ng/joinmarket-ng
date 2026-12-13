@@ -25,7 +25,7 @@ from typing import Any
 from loguru import logger
 
 from jmcore.btc_script import mk_freeze_script, redeem_script_to_p2wsh_script
-from jmcore.crypto import NickIdentity, verify_fidelity_bond_proof
+from jmcore.crypto import NickIdentity, verify_fidelity_bond_proof, verify_signed_privmsg
 from jmcore.models import FidelityBond, Offer, OfferType
 from jmcore.network import (
     ONION_HOSTID,
@@ -1851,6 +1851,12 @@ class DirectoryClient:
                                 logger.debug("Dropping message from invalid JoinMarket nick")
                                 continue
 
+                            result = self._parse_offer_from_message(
+                                rest, from_nick, to_nick, msg_type
+                            )
+                            if msg_type == MessageType.PRIVMSG.value and result is None:
+                                continue
+
                             # Accept PUBLIC broadcasts or messages addressed to us
                             if to_nick == "PUBLIC" or to_nick == self.nick:
                                 # If we don't have features for this peer, it's a new peer.
@@ -1901,10 +1907,6 @@ class DirectoryClient:
                                 if msg_type == MessageType.PUBMSG.value and to_nick == "PUBLIC":
                                     self._handle_public_offer_cancellation(rest, from_nick)
 
-                                # Parse offer announcements
-                                result = self._parse_offer_from_message(
-                                    rest, from_nick, to_nick, msg_type
-                                )
                                 if result is not None:
                                     offer, bond_data, _neutrino_compat = result
                                     if not self._cache_offer_announcement(
@@ -2019,9 +2021,19 @@ class DirectoryClient:
             logger.debug("Dropping offer from invalid JoinMarket nick")
             return None
 
+        if msg_type == MessageType.PRIVMSG.value:
+            if to_nick != self.nick:
+                return None
+            valid, command, data = verify_signed_privmsg(from_nick, rest, ONION_HOSTID)
+            if not valid:
+                return None
+            rest = f"{command} {data}"
+        elif msg_type != MessageType.PUBMSG.value or to_nick != "PUBLIC":
+            return None
+
         offer_types = ["sw0absoffer", "sw0reloffer", "swabsoffer", "swreloffer"]
         for offer_type in offer_types:
-            if not rest.startswith(offer_type):
+            if not rest.startswith(offer_type + " "):
                 continue
 
             # Split on '!' to extract flags (neutrino, tbond)
