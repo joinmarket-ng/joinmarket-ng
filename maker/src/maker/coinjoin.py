@@ -19,13 +19,15 @@ from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Any
 
-from jmcore.bitcoin import ParsedTransaction, address_to_scriptpubkey, parse_transaction
-from jmcore.encryption import CryptoSession
-from jmcore.fee_policy import (
-    estimate_p2wpkh_vsize,
-    fee_rate_meets_minimum,
-    format_low_fee_error,
+from jmcore.bitcoin import (
+    ParsedTransaction,
+    address_to_scriptpubkey,
+    encode_varint,
+    parse_transaction,
+    serialize_transaction,
 )
+from jmcore.encryption import CryptoSession
+from jmcore.fee_policy import fee_rate_meets_minimum, format_low_fee_error
 from jmcore.models import NetworkType, Offer
 from jmcore.podle import parse_podle_revelation, verify_podle, verify_podle_binding
 from jmcore.protocol import (
@@ -56,6 +58,68 @@ LOCKTIME_THRESHOLD = 500_000_000
 MAX_LOCKTIME_BLOCKS_AHEAD = 6
 BIP68_DISABLE_FLAG = 1 << 31
 BIP68_DELAY_MASK = 0xFFFF
+# Signature data the unsigned transaction still lacks, in bytes: a P2WPKH witness
+# (count, 72-byte signature, 33-byte key), a P2PKH scriptSig, and the redeem-script
+# push of a nested P2SH-P2WPKH input.
+P2WPKH_WITNESS_SIZE = 1 + (1 + 72) + (1 + 33)
+P2PKH_SCRIPTSIG_SIZE = (1 + 72) + (1 + 33)
+P2SH_P2WPKH_SCRIPTSIG_SIZE = 1 + 22
+
+
+def _missing_signature_sizes(prevout_script: bytes | None) -> tuple[int, int]:
+    """Return the expected (scriptSig, witness) sizes of a fully signed input.
+
+    P2SH is assumed to be nested P2WPKH. Other or unknown prevouts (P2WSH, P2TR,
+    bare scripts) fall back to a P2WPKH-sized witness, since their real witness
+    cannot be known before the owner signs.
+    """
+    if prevout_script is not None:
+        if len(prevout_script) == 25 and prevout_script[:3] == b"\x76\xa9\x14":
+            if prevout_script[-2:] == b"\x88\xac":
+                return P2PKH_SCRIPTSIG_SIZE, 0
+        elif len(prevout_script) == 23 and prevout_script[:2] == b"\xa9\x14":
+            if prevout_script[-1:] == b"\x87":
+                return P2SH_P2WPKH_SCRIPTSIG_SIZE, P2WPKH_WITNESS_SIZE
+    return 0, P2WPKH_WITNESS_SIZE
+
+
+def _witness_size(stack: list[bytes]) -> int:
+    return len(encode_varint(len(stack))) + sum(
+        len(encode_varint(len(item))) + len(item) for item in stack
+    )
+
+
+def estimate_signed_vsize(tx: ParsedTransaction, prevout_scripts: list[bytes | None]) -> int:
+    """Estimate the vsize of ``tx`` once every input is signed.
+
+    Serialized bytes already present (scriptSigs, output scripts, witnesses) are
+    counted as-is; an input's expected signature data is only added where the
+    present data is smaller, so nothing is counted twice or under-counted. For an
+    all-P2WPKH transaction this equals the classic 68 * inputs + 31 * outputs + 11.
+    """
+    non_witness_size = len(serialize_transaction(tx.version, tx.inputs, tx.outputs, tx.locktime))
+    witness_sizes: list[int] = []
+    for index, tx_input in enumerate(tx.inputs):
+        scriptsig_size, witness_size = _missing_signature_sizes(prevout_scripts[index])
+        non_witness_size += max(0, scriptsig_size - len(tx_input.scriptsig))
+        present = tx.witnesses[index] if index < len(tx.witnesses) else []
+        witness_sizes.append(max(witness_size, _witness_size(present) if present else 0))
+
+    witness_total = 0
+    if any(witness_sizes):
+        # Marker and flag, plus a one-byte empty stack for inputs without a witness.
+        witness_total = 2 + sum(size or 1 for size in witness_sizes)
+    return (4 * non_witness_size + witness_total + 3) // 4
+
+
+def _prevout_script(utxo: object) -> bytes | None:
+    script = getattr(utxo, "scriptpubkey", None)
+    if not isinstance(script, str):
+        return None
+    try:
+        return bytes.fromhex(script)
+    except ValueError:
+        return None
 
 
 class CoinJoinState(StrEnum):
@@ -830,7 +894,18 @@ class CoinJoinSession:
         )
         total_output = sum(output.value for output in tx.outputs)
         fee = total_input - total_output
-        vsize = estimate_p2wpkh_vsize(len(tx.inputs), len(tx.outputs))
+        prevouts: dict[tuple[str, int], object] = dict(self.our_utxos)
+        prevouts.update(
+            (outpoint, utxo)
+            for outpoint, (utxo, _) in zip(foreign_inputs, lookup_results, strict=True)
+        )
+        vsize = estimate_signed_vsize(
+            tx,
+            [
+                _prevout_script(prevouts.get((tx_input.txid, tx_input.vout)))
+                for tx_input in tx.inputs
+            ],
+        )
         if fee < 0:
             return "CoinJoin has a negative miner fee"
         minimum_fee_rate = self.minimum_fee_rate_sat_vb

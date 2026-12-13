@@ -97,6 +97,15 @@ If no positive source is available and the static floor is disabled, no positive
 minimum is imposed. This does not guarantee relay or confirmation. Neutrino
 makers cannot verify foreign prevouts and do not enforce this fee policy.
 
+The rate is measured against the estimated signed size of the proposed
+transaction: its actual serialized bytes (including real output scripts and any
+signature data already present), plus the signatures still missing, sized from
+each input's prevout script. P2WPKH, P2PKH, and nested P2SH-P2WPKH are modeled;
+other or unknown prevouts (such as P2WSH or P2TR) are sized as P2WPKH, because
+their real witness is unknown before the owner signs. Inputs of such types
+are not rejected, but a witness larger than this assumption can still lower
+the final rate.
+
 Explicit configured floors are preserved; omitted floors follow the current
 configuration default on restart. DEBUG logs identify the resolved floor and its source.
 
