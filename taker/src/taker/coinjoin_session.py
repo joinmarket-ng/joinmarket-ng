@@ -448,7 +448,9 @@ class CoinJoinSession:
             del self.maker_sessions[nick]
         return dropped
 
-    def process_pubkey_response(self, nick: str, response_data: str) -> bool:
+    def process_pubkey_response(
+        self, nick: str, response_data: str, connection_token: object | None = None
+    ) -> bool:
         """Parse a maker's !pubkey payload and set up its encryption session.
 
         Payload format: ``<nacl_pubkey_hex> [features=<comma-separated>]
@@ -478,6 +480,7 @@ class CoinJoinSession:
         nacl_pubkey = fields[0]
         session.pubkey = nacl_pubkey
         session.pubkey_extended = len(fields) > 1
+        session.pubkey_connection = connection_token
         session.responded_fill = True
 
         # Parse optional features (e.g., "features=neutrino_compat")
@@ -501,6 +504,20 @@ class CoinJoinSession:
         session.crypto = crypto
         logger.debug(f"Processed !pubkey from {nick}: {nacl_pubkey[:16]}..., encryption set up")
         return True
+
+    async def send_fill(self, nick: str, data: str) -> None:
+        session = self.maker_sessions[nick]
+        peer = (
+            self.directory_client.get_connected_peer(nick)
+            if session.comm_channel == "direct"
+            else None
+        )
+        session.fill_connection = peer.connection_token if peer else None
+        channel = await self.directory_client.send_privmsg(
+            nick, "fill", data, log_routing=True, force_channel=session.comm_channel
+        )
+        if channel != session.comm_channel:
+            raise RuntimeError(f"Channel mismatch for {nick}")
 
     async def _phase_fill(self) -> PhaseResult:
         """Send !fill to all selected makers and wait for !pubkey responses.
@@ -610,11 +627,7 @@ class CoinJoinSession:
         for nick in pending_nicks:
             session = self.maker_sessions[nick]
             fill_data = f"{session.offer.oid} {self.cj_amount} {taker_pubkey} {commitment_hex}"
-            channel = await self.directory_client.send_privmsg(
-                nick, "fill", fill_data, log_routing=True, force_channel=session.comm_channel
-            )
-            # Verify the channel used matches what we recorded
-            assert channel == session.comm_channel, f"Channel mismatch for {nick}"
+            await self.send_fill(nick, fill_data)
 
         timeout = self.config.maker_timeout_sec
         expected_nicks = list(pending_nicks)
@@ -663,7 +676,9 @@ class CoinJoinSession:
 
                 try:
                     response_data = responses[nick]["data"].strip()
-                    if not self.process_pubkey_response(nick, response_data):
+                    if not self.process_pubkey_response(
+                        nick, response_data, responses[nick].get("connection_token")
+                    ):
                         failed_makers.append(nick)
                         del self.maker_sessions[nick]
                 except Exception as e:
@@ -1145,6 +1160,12 @@ class CoinJoinSession:
         than falling back to a directory, and that only costs this maker.
         Other send errors propagate.
         """
+        if (
+            not session.pubkey_extended
+            and self.config.bare_pubkey_policy == BarePubkeyPolicy.STRICT
+        ):
+            if not self._same_direct_connection(session):
+                return False
         try:
             await self.directory_client.send_privmsg(
                 nick,
@@ -1160,6 +1181,15 @@ class CoinJoinSession:
             return False
         return True
 
+    def _same_direct_connection(self, session: MakerSession) -> bool:
+        peer = self.directory_client.get_connected_peer(session.nick)
+        return (
+            session.comm_channel == "direct"
+            and peer is not None
+            and session.fill_connection is not None
+            and session.fill_connection is session.pubkey_connection is peer.connection_token
+        )
+
     async def _route_bare_pubkey_sessions(self, nicks: list[str]) -> list[str]:
         """Apply ``bare_pubkey_policy`` to sessions with a key-only ``!pubkey``.
 
@@ -1174,12 +1204,20 @@ class CoinJoinSession:
             return []
 
         routable: set[str] = set()
-        if policy == BarePubkeyPolicy.DIRECT:
+        if policy in (BarePubkeyPolicy.DIRECT, BarePubkeyPolicy.STRICT):
             timeout = float(self.config.maker_timeout_sec)
             verified = await asyncio.gather(
                 *(self.directory_client.connect_verified_direct(n, timeout) for n in bare)
             )
-            routable = {nick for nick, ok in zip(bare, verified, strict=True) if ok}
+            routable = {
+                nick
+                for nick, ok in zip(bare, verified, strict=True)
+                if ok
+                and (
+                    policy == BarePubkeyPolicy.DIRECT
+                    or self._same_direct_connection(self.maker_sessions[nick])
+                )
+            }
 
         removed: list[str] = []
         for nick in bare:

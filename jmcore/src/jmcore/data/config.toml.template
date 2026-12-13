@@ -600,6 +600,8 @@
 # prove that key until after !auth reveals your PoDLE commitment.
 # "direct": send !auth to them only over a direct onion connection to the
 #   location every directory agrees on; skip them for the round otherwise.
+# "strict": also require !fill and !pubkey on that same direct connection.
+#   This skips legacy makers that reply over a relay or connect too late.
 # "reject": always skip them. "allow": send !auth over any channel.
 # bare_pubkey_policy = "direct"
 

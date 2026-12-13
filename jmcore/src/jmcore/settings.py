@@ -1125,13 +1125,14 @@ class TakerSettings(BaseModel):
             "when possible). 0 disables the cap (not recommended)."
         ),
     )
-    bare_pubkey_policy: Literal["direct", "reject", "allow"] = Field(
+    bare_pubkey_policy: Literal["direct", "strict", "reject", "allow"] = Field(
         default="direct",
         description=(
             "Handling of makers whose !pubkey carries only the encryption key "
             "(legacy makers). 'direct' sends !auth to them only over a direct "
             "onion connection at the location every directory agrees on and "
-            "skips them for the round otherwise; 'reject' always skips them; "
+            "skips them for the round otherwise; 'strict' also requires !fill "
+            "and !pubkey on that same connection; 'reject' always skips them; "
             "'allow' sends !auth over any channel."
         ),
     )

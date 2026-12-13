@@ -67,11 +67,13 @@ class BarePubkeyPolicy(StrEnum):
 
     - DIRECT: send ``!auth`` only over a direct connection to the onion location
       every directory agrees on; otherwise skip the maker for this round.
+    - STRICT: additionally require the same direct connection for fill and reply.
     - REJECT: skip such makers.
     - ALLOW: send ``!auth`` on any channel (legacy behavior).
     """
 
     DIRECT = "direct"
+    STRICT = "strict"
     REJECT = "reject"
     ALLOW = "allow"
 
@@ -211,7 +213,7 @@ class TakerConfig(WalletConfig):
         default=BarePubkeyPolicy.DIRECT,
         description=(
             "Handling of makers whose !pubkey carries only the encryption key "
-            "(legacy makers): direct, reject or allow"
+            "(legacy makers): direct, strict, reject or allow"
         ),
     )
 

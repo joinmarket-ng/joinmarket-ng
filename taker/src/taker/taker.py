@@ -48,7 +48,7 @@ from jmwallet.wallet.spend import resolve_input_utxos
 from loguru import logger
 
 from taker.coinjoin_session import CoinJoinSession
-from taker.config import Schedule, TakerConfig, resolve_counterparty_count
+from taker.config import BarePubkeyPolicy, Schedule, TakerConfig, resolve_counterparty_count
 from taker.eligibility import (
     classify_utxos,
     fidelity_bond_inputs,
@@ -2076,6 +2076,11 @@ class Taker(TakerMonitoringMixin):
         logger.debug("Running fill phase for replacement makers...")
         new_maker_nicks = list(replacement_offers.keys())
 
+        if self.config.bare_pubkey_policy == BarePubkeyPolicy.STRICT:
+            await asyncio.gather(
+                *(self.directory_client.connect_verified_direct(n, 5.0) for n in new_maker_nicks)
+            )
+
         commitment_hex = self._session.podle_commitment.to_commitment_str()
         taker_pubkey = self._session.crypto_session.get_pubkey_hex()
 
@@ -2096,13 +2101,7 @@ class Taker(TakerMonitoringMixin):
             fill_data = (
                 f"{session.offer.oid} {self._session.cj_amount} {taker_pubkey} {commitment_hex}"
             )
-            await self.directory_client.send_privmsg(
-                nick,
-                "fill",
-                fill_data,
-                log_routing=True,
-                force_channel=session.comm_channel,
-            )
+            await self._session.send_fill(nick, fill_data)
 
         responses = await self.directory_client.wait_for_responses(
             expected_nicks=new_maker_nicks,
@@ -2115,7 +2114,9 @@ class Taker(TakerMonitoringMixin):
             if nick in responses and not responses[nick].get("error"):
                 try:
                     response_data = responses[nick]["data"].strip()
-                    ready = self._session.process_pubkey_response(nick, response_data)
+                    ready = self._session.process_pubkey_response(
+                        nick, response_data, responses[nick].get("connection_token")
+                    )
                     if ready:
                         logger.debug(f"Replacement maker {nick} ready")
                 except Exception as e:

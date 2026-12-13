@@ -76,7 +76,16 @@ Before connecting to any directory server, the taker syncs the wallet and verifi
 2. Selected makers respond with `!pubkey <nacl_pubkey_hex> [fields...]`
 3. From here, all messages are NaCl encrypted
 
-Fields after the key are separated by single ASCII spaces; a reply with any other whitespace or an empty field is invalid. joinmarket-ng makers always append `features=...`, while reference makers send the key alone. A key-only reply carries no field that only a `!pubkey` would contain, and its key is not confirmed until `!ioauth`. The taker's `bare_pubkey_policy` controls how such makers are authenticated: `direct` (default) sends `!auth` only over a direct connection to the maker's advertised onion, `reject` skips them, and `allow` treats them like any other maker. Makers skipped this way are excluded for the current round only and replaced when possible.
+Fields after the key are separated by single ASCII spaces; a reply with any other whitespace or an empty field is invalid. joinmarket-ng makers always append `features=...`, while reference makers send the key alone. A key-only reply carries no field that only a `!pubkey` would contain, and its key is not confirmed until `!ioauth`.
+
+The taker's `bare_pubkey_policy` controls how such makers are authenticated.
+`direct` (default) sends `!auth` only over a direct connection to a location
+agreed on by all directories listing the maker as serving. `strict` also
+requires `!fill` and the key reply on that same uninterrupted connection.
+This can skip honest legacy makers that reply through a relay. Directory
+agreement does not prove a maker owns the endpoint. `reject` skips key-only
+makers and `allow` permits relayed authentication. Skipped makers are excluded
+for the current round only and replaced when possible.
 
 **Phase 3: Authentication**
 
@@ -156,7 +165,13 @@ JoinMarket supports two routing modes:
 - Reliable fallback for restrictive networks
 
 **Channel Selection:**
-A taker pins a single channel per maker before sending `!fill` and reuses it for the whole session, except that a maker with a key-only `!pubkey` is moved to its direct connection before `!auth` (see Phase 2). A direct connection only carries messages from the nick it was dialed for. The reference taker, however, routes each message opportunistically: it sends `!fill` via a directory while a direct connection is still being established, then sends `!auth`/`!tx` over the direct connection once it handshakes. Makers therefore track the channel for diagnostics but accept such switches rather than aborting the session. Replay across channels is prevented by signing every message with a fixed `hostid` (`onion-network`) shared by all onion transports, not by pinning the transport.
+A taker selects a channel per maker before `!fill` and may upgrade to a direct
+connection before `!auth` (see Phase 2). A direct connection only carries
+messages from the nick it was dialed for. The reference taker also routes
+messages opportunistically, so makers accept channel switches. The legacy
+signature covers the body and a fixed `hostid` (`onion-network`) shared by
+all onion transports. It does not bind the command, recipient or session
+and cannot prevent replay between these transports.
 
 ### Handshake Protocol
 

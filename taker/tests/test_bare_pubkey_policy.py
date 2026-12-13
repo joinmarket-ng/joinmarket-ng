@@ -282,6 +282,67 @@ class TestPhaseAuthPolicy:
         assert [c.kwargs["force_channel"] for c in sent_to_bare] == ["direct"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [False, True])
+@pytest.mark.parametrize("route", ["direct", "relayed_fill", "relayed_reply", "reconnected"])
+async def test_strict_requires_one_connection_for_the_exchange(
+    replacement: bool, route: str
+) -> None:
+    taker = _make_taker(BarePubkeyPolicy.STRICT, verified=True)
+    identity = NickIdentity(5)
+    nick = identity.nick
+    session = taker._session
+    session.crypto_session = CryptoSession()
+    session.cj_amount = 1_000_000
+    client: Any = taker.directory_client
+    client.prefer_direct_connections = False
+    peer = client.get_connected_peer.return_value
+    peer.connection_token = object()
+    binding = client.bind_session.return_value
+    binding.is_direct = route != "relayed_fill"
+    binding.channel_id = "direct" if binding.is_direct else "directory:dir1"
+    payload = identity.sign_message(CryptoSession().get_pubkey_hex(), ONION_HOSTID)
+    response: dict[str, Any] = {"data": payload}
+    if route != "relayed_reply":
+        response["connection_token"] = peer.connection_token
+    client.wait_for_responses.side_effect = [{nick: response}, {}]
+    if replacement:
+        assert await taker._fill_replacement_makers({nick: _offer(nick)}, set())
+    else:
+        session.maker_sessions = {nick: MakerSession(nick=nick, offer=_offer(nick))}
+        assert (await session._phase_fill()).success
+    if route == "reconnected":
+        peer.connection_token = object()
+    result = await session._phase_auth()
+    if route == "direct":
+        assert _auth_channels(taker) == {nick: "direct"}
+    else:
+        assert _auth_channels(taker) == {}
+        assert result.unroutable_makers == [nick]
+
+
+@pytest.mark.asyncio
+async def test_pubkey_provenance_comes_only_from_local_transport() -> None:
+    client = make_directory_client()
+    maker = NickIdentity(5)
+    signed = maker.sign_message(CryptoSession().get_pubkey_hex(), ONION_HOSTID)
+    line = f"{maker.nick}!{client.nick}!pubkey {signed}"
+    directory = OneShotDirectory([line])
+    directory.messages[0].update(from_direct=True, connection_token="not local")
+    client.clients = {"dir": directory}
+    relayed = await client.wait_for_responses([maker.nick], "!pubkey", timeout=1)
+    assert "connection_token" not in relayed[maker.nick]
+
+    register_direct_peer(client, maker.nick)
+    peer = client._peer_connections[maker.nick]
+    token = peer.connection_token = object()
+    message = json.dumps({"type": MessageType.PRIVMSG.value, "line": line}).encode()
+    await client._on_peer_message(maker.nick, message)
+    peer.connection_token = object()
+    direct = await client.wait_for_responses([maker.nick], "!pubkey", timeout=1)
+    assert direct[maker.nick]["connection_token"] is token
+
+
 class TestConnectVerifiedDirect:
     LOCATION = "makerabc.onion:5222"
 

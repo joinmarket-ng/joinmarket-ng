@@ -593,7 +593,7 @@ class TestBuildTakerConfig:
 
         assert config.max_maker_utxos == 4
 
-    @pytest.mark.parametrize("policy", ["direct", "reject", "allow"])
+    @pytest.mark.parametrize("policy", ["direct", "strict", "reject", "allow"])
     def test_bare_pubkey_policy_forwarded(
         self, sample_mnemonic: str, mock_settings: MagicMock, policy: str
     ) -> None:

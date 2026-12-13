@@ -48,6 +48,7 @@ class _QueuedDirectMessage:
     peer_nick: str
     message: dict[str, Any]
     charged_bytes: int
+    connection_token: object | None
 
 
 @dataclass(frozen=True)
@@ -490,7 +491,8 @@ class MultiDirectoryClient(DirectoryClientPool):
             ):
                 logger.debug(f"Direct message queue full, dropping message from {nick}")
                 return
-            self._direct_message_queue.put_nowait(_QueuedDirectMessage(nick, msg, size))
+            token = self._peer_connections[nick].connection_token
+            self._direct_message_queue.put_nowait(_QueuedDirectMessage(nick, msg, size, token))
             self._direct_message_queue_bytes += size
             self._direct_message_usage[nick] = (peer_count + 1, peer_bytes + size)
         except Exception as e:
@@ -501,7 +503,7 @@ class MultiDirectoryClient(DirectoryClientPool):
     def _direct_message_size(msg: dict[str, Any]) -> int:
         return len(json.dumps(msg).encode("utf-8"))
 
-    def _dequeue_direct_message(self) -> dict[str, Any]:
+    def _dequeue_direct_message(self) -> _QueuedDirectMessage:
         """Release the immutable admission charge even for rejected responses."""
         entry = self._direct_message_queue.get_nowait()
         self._direct_message_queue_bytes -= entry.charged_bytes
@@ -510,7 +512,7 @@ class MultiDirectoryClient(DirectoryClientPool):
             del self._direct_message_usage[entry.peer_nick]
         else:
             self._direct_message_usage[entry.peer_nick] = (count - 1, size - entry.charged_bytes)
-        return entry.message
+        return entry
 
     async def _on_peer_disconnect(self, nick: str) -> None:
         """Handle peer disconnection."""
@@ -895,7 +897,9 @@ class MultiDirectoryClient(DirectoryClientPool):
                         return False
             return True
 
-        def process_message(msg: dict[str, Any], source: str) -> None:
+        def process_message(
+            msg: dict[str, Any], source: str, direct: _QueuedDirectMessage | None = None
+        ) -> None:
             """Process a single message from any source (directory or direct)."""
             nonlocal responses, remaining_nicks
 
@@ -918,7 +922,7 @@ class MultiDirectoryClient(DirectoryClientPool):
                 return
             # A direct connection speaks only for the nick we dialed. Without
             # this, a reachable peer could inject lines another maker signed.
-            if msg.get("from_direct") and msg.get("from_nick") != from_nick:
+            if direct is not None and direct.peer_nick != from_nick:
                 logger.warning(f"Dropping direct line claiming {from_nick} via {source}")
                 return
 
@@ -942,6 +946,8 @@ class MultiDirectoryClient(DirectoryClientPool):
                     logger.debug(f"Duplicate {expected_command} from {from_nick} via {source}")
                     return
                 responses[from_nick] = {"data": payload}
+                if command == "pubkey" and direct is not None:
+                    responses[from_nick]["connection_token"] = direct.connection_token
                 remaining_nicks.discard(from_nick)
                 logger.debug(f"Received {expected_command} from {from_nick} via {source}")
             else:
@@ -980,8 +986,8 @@ class MultiDirectoryClient(DirectoryClientPool):
             # First, drain any pending direct peer messages (non-blocking)
             while True:
                 try:
-                    msg = self._dequeue_direct_message()
-                    process_message(msg, "direct")
+                    entry = self._dequeue_direct_message()
+                    process_message(entry.message, "direct", entry)
                 except asyncio.QueueEmpty:
                     break
 

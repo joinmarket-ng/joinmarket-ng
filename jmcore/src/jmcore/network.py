@@ -458,6 +458,7 @@ class OnionPeer:
         # Connection state
         self._status = PeerStatus.UNCONNECTED
         self._connection: TCPConnection | None = None
+        self.connection_token: object | None = None
         self._receive_task: asyncio.Task | None = None  # type: ignore[type-arg]
         self._lock = asyncio.Lock()
 
@@ -604,6 +605,7 @@ class OnionPeer:
 
             async with self._lock:
                 self._status = PeerStatus.HANDSHAKED
+                self.connection_token = object()
                 self._connect_attempts = 0  # Reset on success
 
             logger.bind(sensitive=True).debug(f"Connected and handshaked with peer {self.nick}")
@@ -713,10 +715,13 @@ class OnionPeer:
 
         from jmcore.protocol import MessageType
 
+        connection = self._connection
         try:
-            while self._status == PeerStatus.HANDSHAKED and self._connection.is_connected():
+            while self._status == PeerStatus.HANDSHAKED and connection.is_connected():
                 try:
-                    data = await self._connection.receive()
+                    data = await connection.receive()
+                    if self._connection is not connection:
+                        return
                     try:
                         message = json.loads(data.decode("utf-8"))
                     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -740,7 +745,8 @@ class OnionPeer:
                     )
                     break
         finally:
-            await self._handle_disconnect()
+            if self._connection is connection:
+                await self._handle_disconnect()
 
     async def _handle_disconnect(self) -> None:
         """Handle peer disconnection."""
