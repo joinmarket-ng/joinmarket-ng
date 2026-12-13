@@ -16,6 +16,7 @@ import contextlib
 import json
 import struct
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
@@ -131,6 +132,7 @@ MAX_COLLECTED_MESSAGE_BYTES = 32 * 1024 * 1024
 MAX_INFLIGHT_PEERLIST_CHUNKS = 1_024
 MAX_INFLIGHT_PEERLIST_BYTES = 8 * 1024 * 1024
 MAX_RETAINED_OFFERS = 10_000
+MAX_RETAINED_OFFERS_PER_NICK = 256
 MAX_RETAINED_PEERS = 20_000
 # The MOTD is free text from the directory, kept only for display.
 MAX_DIRECTORY_MOTD_CHARS = 1_024
@@ -307,6 +309,7 @@ class DirectoryClient:
         self.hostid = host
         # Offers indexed by (counterparty, oid) with timestamp metadata
         self.offers: dict[tuple[str, int], OfferWithTimestamp] = {}
+        self._offer_counts: Counter[str] = Counter()
         # Bonds indexed by outpoint, locktime, and UTXO public key claim.
         self.bonds: dict[str, FidelityBond] = {}
         # Reverse index: bond claim key -> set of (counterparty, oid) keys that use this bond
@@ -2139,6 +2142,12 @@ class DirectoryClient:
                     )
                     return False
 
+        if (
+            old_offer_data is None
+            and self._offer_counts[offer_key[0]] >= MAX_RETAINED_OFFERS_PER_NICK
+        ):
+            return False
+
         # Never evict an unrelated cached offer to make room for a newly seen
         # one. Existing keys remain updateable at the limit.
         if old_offer_data is None and len(self.offers) >= MAX_RETAINED_OFFERS:
@@ -2198,6 +2207,8 @@ class DirectoryClient:
         self.offers[offer_key] = OfferWithTimestamp(
             offer=offer, received_at=current_time, bond_utxo_key=bond_utxo_key
         )
+        if old_offer_data is None:
+            self._offer_counts[offer_key[0]] += 1
         return True
 
     def _remove_offer(self, offer_key: tuple[str, int]) -> bool:
@@ -2205,6 +2216,9 @@ class DirectoryClient:
         offer_data = self.offers.pop(offer_key, None)
         if offer_data is None:
             return False
+        self._offer_counts[offer_key[0]] -= 1
+        if self._offer_counts[offer_key[0]] <= 0:
+            del self._offer_counts[offer_key[0]]
 
         bond_utxo_key = offer_data.bond_utxo_key
         if bond_utxo_key is not None:

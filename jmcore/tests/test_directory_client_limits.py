@@ -290,6 +290,53 @@ def test_retained_state_limits_preserve_existing_updates(
     assert set(client.peer_features) == {maker}
 
 
+def test_per_nick_offer_cap_ignores_excess_and_reclaims_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Excess new oids are ignored quietly; every removal path frees capacity."""
+    monkeypatch.setattr("jmcore.directory_client.MAX_RETAINED_OFFERS_PER_NICK", 2)
+    client = DirectoryClient("host", 1234, "mainnet")
+    maker, other_maker = VALID_MAKER_NICKS
+
+    assert client._store_offer((maker, 0), _offer(maker, 0))
+    assert client._store_offer((maker, 1), _offer(maker, 1))
+    assert client._store_offer((maker, 1), _offer(maker, 1, txfee=600))
+    assert client.offers[(maker, 1)].offer.txfee == 600
+    assert not client._store_offer((maker, 2), _offer(maker, 2))
+    assert not client._store_offer((maker, 3), _offer(maker, 3))
+    assert set(client.offers) == {(maker, 0), (maker, 1)}
+    assert client._store_offer((other_maker, 0), _offer(other_maker, 0))
+
+    client._handle_public_offer_cancellation("cancel 0", maker)
+    assert client._store_offer((maker, 2), _offer(maker, 2))
+    assert not client._store_offer((maker, 3), _offer(maker, 3))
+
+    assert client.remove_offers_for_nick(maker) == 2
+    assert client._store_offer((maker, 3), _offer(maker, 3))
+    assert client._store_offer((maker, 4), _offer(maker, 4))
+    assert not client._store_offer((maker, 5), _offer(maker, 5))
+
+    client.offers[(maker, 3)].received_at = 0.0
+    assert client.cleanup_stale_offers(max_age_seconds=60.0) == 1
+    assert client._store_offer((maker, 5), _offer(maker, 5))
+    assert not client._store_offer((maker, 6), _offer(maker, 6))
+
+
+def test_per_nick_offer_cap_reclaims_when_bond_moves_to_new_nick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rebonding removes the old nick's offer through the same accounting."""
+    monkeypatch.setattr("jmcore.directory_client.MAX_RETAINED_OFFERS_PER_NICK", 1)
+    client = DirectoryClient("host", 1234, "mainnet")
+    maker, other_maker = VALID_MAKER_NICKS
+
+    assert client._store_offer((maker, 0), _offer(maker, 0), "claim")
+    assert not client._store_offer((maker, 1), _offer(maker, 1))
+    assert client._store_offer((other_maker, 0), _offer(other_maker, 0), "claim")
+    assert set(client.offers) == {(other_maker, 0)}
+    assert client._store_offer((maker, 1), _offer(maker, 1))
+
+
 def test_storage_field_byte_limits_reject_untrusted_values() -> None:
     """Storage checks backstop protocol parsing for untrusted directory fields."""
     client = DirectoryClient("host", 1234, "mainnet")

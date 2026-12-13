@@ -139,6 +139,7 @@ changing private transaction message sizes or signed-input lock policy:
 | Taker direct-peer queue | 1,024 messages and 8 MiB per assigned peer identity; 2,048 messages and 16 MiB total |
 | Client message collection | 10,000 messages and 32 MiB per collection/fetch |
 | Client retained state | 10,000 offers and 20,000 peers per directory; 64 features per peer |
+| Client retained offers per nick | 256 distinct order IDs across public and private offers; excess new IDs are ignored without disconnecting, existing offers remain updatable |
 | Feature metadata | 128 UTF-8 bytes per identifier; directory admission also retains 32 keys and 64 characters per identifier |
 | Watcher bond caches | 4,096 positive entries and 4,096 short-lived retry entries |
 | Watcher mempool verification | At most 256 claims per update, five concurrent lookups, 60-second retry cooldown |
