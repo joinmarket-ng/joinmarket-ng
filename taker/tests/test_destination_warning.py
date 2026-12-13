@@ -65,7 +65,7 @@ def test_p2tr_destination_warns(captured_warnings: list[str]) -> None:
     assert result == "p2tr"
     assert len(captured_warnings) == 1
     assert "p2tr" in captured_warnings[0]
-    assert addr in captured_warnings[0]
+    assert addr not in captured_warnings[0]
     assert "fingerprint" in captured_warnings[0].lower()
 
 

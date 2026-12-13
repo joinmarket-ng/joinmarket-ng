@@ -173,7 +173,7 @@ def warn_if_destination_script_mismatch(destination: str) -> str | None:
     if dest_type == _WALLET_OUTPUT_SCRIPT_TYPE:
         return None
     logger.warning(
-        f"Destination address {destination} is {dest_type} but wallet is "
+        f"Destination address is {dest_type} but wallet is "
         f"{_WALLET_OUTPUT_SCRIPT_TYPE} (native segwit). Mixing script types "
         "in CoinJoin outputs fingerprints your output and reduces the "
         "effective anonymity set. Consider sending to a bech32 "
