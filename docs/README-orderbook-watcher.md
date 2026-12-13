@@ -50,6 +50,10 @@ direct endpoint is intentional, such as a local service. Direct access exposes
 the watcher's source IP and the bond transactions it queries; it also ignores
 `HTTP_PROXY` and `HTTPS_PROXY` inherited by the process.
 
+The configured URL must be the final API endpoint: redirects are refused rather
+than followed. Responses must be uncompressed and are size-limited, and each
+request has a total deadline equal to the client timeout.
+
 ## Direct maker probes
 
 Feature discovery probes sort by cached fidelity bond value, then zero-fee
