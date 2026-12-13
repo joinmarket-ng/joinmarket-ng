@@ -4464,6 +4464,18 @@ async def test_send_conflict_preflight_allowed_continues_no_broadcast(tmp_path: 
 
 
 @pytest.mark.asyncio
+async def test_send_output_omits_raw_tx_prefix(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with _mock_send_execution(tmp_path) as (backend_settings, _mocks):
+        await _run_mock_send(backend_settings, broadcast=True)
+
+    out = capsys.readouterr().out
+    assert "Signed Transaction (" in out
+    assert "a" * 16 not in out
+
+
+@pytest.mark.asyncio
 async def test_send_with_input_utxo_spends_only_that_utxo(tmp_path: Path) -> None:
     """--input-utxo spends exactly the named UTXO, skipping auto-selection."""
     from jmwallet.wallet.models import UTXOInfo

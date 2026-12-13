@@ -796,7 +796,6 @@ async def _send_transaction(
         utxos = built.inputs
         tx_hex = built.raw.hex()
         print(f"\nSigned Transaction ({len(built.raw)} bytes):")
-        print(f"{tx_hex[:80]}...")
 
         # Persist a "send" history entry BEFORE broadcasting so that the
         # destination and change addresses are recorded as used even if the

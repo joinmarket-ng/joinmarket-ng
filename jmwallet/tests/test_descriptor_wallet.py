@@ -574,6 +574,40 @@ class TestDescriptorWalletBackendUnit:
         assert backend._descriptors_imported is True
 
     @pytest.mark.asyncio
+    async def test_import_range_expansion_log_omits_descriptor(
+        self, mock_backend: DescriptorWalletBackend
+    ) -> None:
+        """Range expansion logging must not leak the descriptor (account xpub)."""
+        from loguru import logger as loguru_logger
+
+        backend = mock_backend
+        desc = "wpkh(xpubSECRETACCOUNTKEY/0/*)"
+        backend.get_descriptor_ranges = AsyncMock(return_value={desc: (0, 500)})  # type: ignore[method-assign]
+
+        async def mock_rpc(method, params=None, client=None, use_wallet=True):
+            if method == "getdescriptorinfo":
+                return {"descriptor": f"{params[0]}#abcd1234"}
+            if method == "importdescriptors":
+                return [{"success": True} for _ in params[0]]
+            if method == "listdescriptors":
+                return {"descriptors": []}
+            raise ValueError(f"Unexpected method: {method}")
+
+        backend._rpc_call = mock_rpc  # type: ignore[method-assign]
+
+        messages: list[str] = []
+        sink_id = loguru_logger.add(lambda m: messages.append(str(m)), level="INFO")
+        try:
+            await backend.import_descriptors([{"desc": desc, "range": [0, 100]}])
+        finally:
+            loguru_logger.remove(sink_id)
+
+        expansion = [m for m in messages if "import range" in m]
+        assert expansion, messages
+        assert "[0, 500]" in expansion[0]
+        assert all("xpubSECRETACCOUNTKEY" not in m for m in messages)
+
+    @pytest.mark.asyncio
     async def test_import_descriptors_partial_failure(self, mock_backend: DescriptorWalletBackend):
         """Test importing descriptors with some failures."""
         backend = mock_backend

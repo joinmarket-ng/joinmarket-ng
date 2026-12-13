@@ -922,7 +922,7 @@ class DescriptorWalletBackend(BlockchainBackend):
             new_end = max(req_end, cur_end)
             if new_end != req_end or new_start != req_start:
                 logger.info(
-                    f"Expanding import range for '{desc_base}' from "
+                    "Expanding descriptor import range from "
                     f"[{req_start}, {req_end}] to [{new_start}, {new_end}] to "
                     f"include current range [{cur_start}, {cur_end}]"
                 )
