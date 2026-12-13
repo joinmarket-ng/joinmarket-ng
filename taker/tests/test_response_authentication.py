@@ -151,7 +151,7 @@ async def test_signature_then_error_keeps_signature_response():
 
 
 @pytest.mark.asyncio
-async def test_error_then_signature_keeps_terminal_error():
+async def test_error_then_signature_keeps_signature():
     client = make_directory_client()
     maker = NickIdentity(5)
     error = signed_line(maker, client.nick_identity.nick, "error", "declined")
@@ -159,18 +159,29 @@ async def test_error_then_signature_keeps_terminal_error():
 
     responses = await run(client, [maker.nick], "!sig", [error, sig], {maker.nick: 2})
 
-    assert responses[maker.nick]["error"] is True
-    assert "declined" in responses[maker.nick]["data"]
+    assert responses[maker.nick] == {"data": [sig.split("!sig ", 1)[1]]}
 
 
 @pytest.mark.asyncio
-async def test_signature_error_completes_independent_of_message_length():
+async def test_signature_error_waits_for_deadline():
     client = make_directory_client()
     maker = NickIdentity(5)
     error = signed_line(maker, client.nick_identity.nick, "error", "x")
 
-    responses = await asyncio.wait_for(
-        run(client, [maker.nick], "!sig", [error], {maker.nick: 100}), timeout=0.2
+    client.clients = {"dir1": OneShotDirectory([error])}
+    started = asyncio.get_running_loop().time()
+    responses = await client.wait_for_responses(
+        [maker.nick], "!sig", timeout=0.1, expected_counts={maker.nick: 100}
     )
-
+    assert asyncio.get_running_loop().time() - started >= 0.09
     assert responses[maker.nick]["error"] is True
+
+
+@pytest.mark.asyncio
+async def test_expected_response_supersedes_provisional_error():
+    client = make_directory_client()
+    maker = NickIdentity(5)
+    error = signed_line(maker, client.nick, "error", "declined")
+    reply = signed_line(maker, client.nick, "pubkey", "MAKER_NACL features=ping")
+    responses = await run(client, [maker.nick], "!pubkey", [error, reply])
+    assert responses[maker.nick]["data"] == reply.split("!pubkey ", 1)[1]

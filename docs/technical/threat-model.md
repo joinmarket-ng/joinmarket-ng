@@ -136,9 +136,11 @@ funds; backups and mnemonic hygiene are out of scope here and live in
 - **Mitigations**:
     - **Signature binding.** Every private message is signed by the
       sender's nick key, and the maker enforces a strict state machine
-      so out-of-order or replayed messages are dropped. Anti-replay uses
-      a fixed `hostid` (`onion-network`) shared by all onion transports,
-      so a relay cannot replay a message onto an attacker-chosen channel.
+      to reject out-of-order messages. The signature covers the body and
+      a fixed `hostid` (`onion-network`), not the command, recipient, or
+      session. It does not prevent replay between onion transports.
+      Takers treat plaintext errors as provisional until the deadline and
+      prefer an expected reply if one arrives.
     - **Strict state machine.** Makers only accept the expected message
       for the current session state.
     - **Transport flexibility.** A taker may legitimately switch between

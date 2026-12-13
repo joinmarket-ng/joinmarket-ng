@@ -841,8 +841,8 @@ class MultiDirectoryClient(DirectoryClientPool):
 
         Error handling:
         - Makers may send !error messages instead of the expected response
-        - These indicate protocol failures (e.g., blacklisted PoDLE commitment)
-        - Errors are returned in the response dict with {"error": True, "data": "reason"}
+            - The legacy signature does not cover the command. Report errors only
+              at the deadline, when there was no expected response from that maker.
 
         Deduplication:
         - When connected to multiple directory servers, the same response may arrive
@@ -865,6 +865,7 @@ class MultiDirectoryClient(DirectoryClientPool):
         accumulate_responses = expected_command == "!sig"
 
         responses: dict[str, dict[str, Any]] = {}
+        pending_errors: dict[str, str] = {}
         remaining_nicks = set(expected_nicks)
         deduplicator = ResponseDeduplicator()
         # For !sig accumulation: track seen data per nick to drop cross-directory
@@ -886,8 +887,6 @@ class MultiDirectoryClient(DirectoryClientPool):
                     if nick not in responses:
                         return False
                     response = responses[nick]
-                    if response.get("error"):
-                        continue
                     data = response.get("data", [])
                     if not isinstance(data, list):
                         return False
@@ -932,24 +931,10 @@ class MultiDirectoryClient(DirectoryClientPool):
             payload = parsed[2].split(" ", 1)[1].strip() if " " in parsed[2] else ""
 
             if command == "error":
-                if not deduplicator.add_response(from_nick, "error", line, source):
-                    return
-                if from_nick in responses:
-                    logger.warning(
-                        f"Ignoring late !error from {from_nick} after an earlier response"
-                    )
-                    return
-                responses[from_nick] = {"error": True, "data": _data or "Unknown error"}
-                remaining_nicks.discard(from_nick)
-                logger.warning("Received error from peer")
-                logger.bind(sensitive=True).warning(f"Received error from {from_nick}: {_data}")
+                pending_errors.setdefault(from_nick, _data or "Unknown error")
                 return
 
             if command != expected_command.lstrip("!"):
-                return
-
-            if responses.get(from_nick, {}).get("error"):
-                logger.warning(f"Ignoring late {expected_command} from {from_nick} after !error")
                 return
 
             if not accumulate_responses:
@@ -1060,6 +1045,8 @@ class MultiDirectoryClient(DirectoryClientPool):
                 f"({stats.duplicate_rate:.1f}% duplicate rate)"
             )
 
+        for nick, reason in pending_errors.items():
+            responses.setdefault(nick, {"error": True, "data": reason})
         return responses
 
     async def wait_for_response(
