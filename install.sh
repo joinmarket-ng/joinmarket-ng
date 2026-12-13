@@ -1026,9 +1026,13 @@ setup_virtualenv() {
     source "$VENV_DIR/bin/activate"
     print_success "Virtual environment activated"
 
-    # Upgrade pip
-    print_info "Upgrading pip..."
-    pip install --upgrade pip --quiet
+    # An authenticated install must not pull an unverified pip (or any other
+    # build tool) from the package index; hash-locked build tools are loaded
+    # from the verified release later. Only explicit unverified modes upgrade pip.
+    if [[ "$SKIP_VERIFY" == "true" ]]; then
+        print_info "Upgrading pip..."
+        pip install --upgrade pip --quiet
+    fi
 }
 
 # Fetch the dependency lock files for the JoinMarket-NG packages from the
@@ -1049,15 +1053,25 @@ setup_virtualenv() {
 #
 # Honours $SKIP_VERIFY: when verification is skipped (dev/main) there is no
 # pinned commit to anchor the locks to, so pinning is disabled.
+#
+# The hash-locked build toolchain (requirements-build.txt) is read from the
+# same verified source. JoinMarket packages are then built without build
+# isolation so pip never fetches unverified setuptools/wheel/setuptools-scm:
+#   DEP_BUILD_FILE      hashed build-tool lock
+#   DEP_BUILD_ARGS      extra pip args for every JoinMarket source install
 DEP_PIN_ARGS=()
+DEP_BUILD_ARGS=()
 DEP_HASHED_FILE=""
 DEP_CONSTRAINTS_FILE=""
+DEP_BUILD_FILE=""
 prepare_dep_pinning() {
     local commit="$1"
 
     DEP_PIN_ARGS=()
+    DEP_BUILD_ARGS=()
     DEP_HASHED_FILE=""
     DEP_CONSTRAINTS_FILE=""
+    DEP_BUILD_FILE=""
 
     # Without a verified commit (dev/main install or offline) we cannot
     # anchor the locks to trusted content, so fall back to unpinned.
@@ -1114,15 +1128,31 @@ prepare_dep_pinning() {
         fi
     done
 
+    local build_file
+    build_file=$(mktemp -t jmng-build.XXXXXX) || {
+        print_error "Could not create temporary storage for the build-tool lock."
+        rm -f "$work_file"
+        return 1
+    }
+    if ! read_release_file "requirements-build.txt" > "$build_file" 2>/dev/null \
+        || [[ ! -s "$build_file" ]]; then
+        print_error "Release ${VERSION} has no hash-locked build toolchain (requirements-build.txt)."
+        print_error "Refusing to build JoinMarket-NG with unverified build tools from the package"
+        print_error "index. Install a release that includes the build-tool lock."
+        rm -f "$work_file" "$build_file"
+        return 1
+    fi
+
     DEP_HASHED_FILE="$work_file"
+    DEP_BUILD_FILE="$build_file"
+    DEP_BUILD_ARGS=(--no-build-isolation)
 
     # --no-hash-deps still requires an exact-version constraints view.
     if [[ "$PINNED_DEPS" != "true" ]]; then
         local constraints_file
         constraints_file=$(mktemp -t jmng-constraints.XXXXXX) || {
             print_error "Could not create temporary storage for dependency constraints."
-            rm -f "$work_file"
-            DEP_HASHED_FILE=""
+            cleanup_dep_pinning
             return 1
         }
         # Keep only "name==version" tokens: drop --hash lines, comments,
@@ -1130,8 +1160,8 @@ prepare_dep_pinning() {
         if ! sed -n 's/^\([A-Za-z0-9._-]*==[^ ;#\\]*\).*/\1/p' \
             "$work_file" > "$constraints_file"; then
             print_error "Could not prepare dependency version constraints."
-            rm -f "$work_file" "$constraints_file"
-            DEP_HASHED_FILE=""
+            rm -f "$constraints_file"
+            cleanup_dep_pinning
             return 1
         fi
         DEP_CONSTRAINTS_FILE="$constraints_file"
@@ -1143,8 +1173,11 @@ prepare_dep_pinning() {
 cleanup_dep_pinning() {
     [[ -n "$DEP_HASHED_FILE" ]] && rm -f "$DEP_HASHED_FILE"
     [[ -n "$DEP_CONSTRAINTS_FILE" ]] && rm -f "$DEP_CONSTRAINTS_FILE"
+    [[ -n "$DEP_BUILD_FILE" ]] && rm -f "$DEP_BUILD_FILE"
     DEP_HASHED_FILE=""
     DEP_CONSTRAINTS_FILE=""
+    DEP_BUILD_FILE=""
+    DEP_BUILD_ARGS=()
 }
 
 # Decide how the JoinMarket-NG package installs should pin dependencies and
@@ -1156,9 +1189,11 @@ cleanup_dep_pinning() {
 # --no-hash-deps so opting out is an explicit, informed choice.
 #
 # Sets DEP_PIN_ARGS to the pip args the package installs should append:
-#   * (--no-deps)           when hashed deps were installed up front
-#   * (-c <constraints>)    when version-pinning (--no-hash-deps)
+#   * (--no-deps ...)       when hashed deps were installed up front
+#   * (-c <constraints> ...) when version-pinning (--no-hash-deps)
 #   * ()                    when lock pinning was intentionally disabled
+# Verified modes also append --no-build-isolation (DEP_BUILD_ARGS) after
+# installing the hash-locked build tools.
 # Returns non-zero only on a hard, non-recoverable failure.
 apply_dep_pinning() {
     DEP_PIN_ARGS=()
@@ -1168,13 +1203,23 @@ apply_dep_pinning() {
         return 0
     fi
 
+    # Load the verified build toolchain from hash-checked wheels only; every
+    # JoinMarket source build below then runs with --no-build-isolation.
+    print_info "Installing hash-verified build tools..."
+    if ! pip install --require-hashes --only-binary=:all: -r "$DEP_BUILD_FILE" --quiet; then
+        print_error "Hash-verified build tool installation failed."
+        print_error "No unverified build tools will be used, so the install was aborted."
+        return 1
+    fi
+    print_success "Hash-verified build tools installed"
+
     if [[ "$PINNED_DEPS" != "true" ]]; then
         # User opted out of hash checking with --no-hash-deps. Still pin
         # exact versions to block silent upstream upgrades.
         if [[ -n "$DEP_CONSTRAINTS_FILE" ]]; then
             print_warning "SECURITY: --no-hash-deps set; dependencies are version-pinned but"
             print_warning "their hashes are NOT verified."
-            DEP_PIN_ARGS=(-c "$DEP_CONSTRAINTS_FILE")
+            DEP_PIN_ARGS=(-c "$DEP_CONSTRAINTS_FILE" "${DEP_BUILD_ARGS[@]}")
         fi
         return 0
     fi
@@ -1182,17 +1227,16 @@ apply_dep_pinning() {
     # Default: hash-checked install. This is a hard requirement; on any
     # failure we abort instead of weakening supply-chain integrity.
     print_info "Installing hash-verified dependencies..."
-    if ! pip install --require-hashes -r "$DEP_HASHED_FILE" --quiet; then
+    if ! pip install --require-hashes --only-binary=:all: -r "$DEP_HASHED_FILE" --quiet; then
         print_error "Hash-verified dependency installation failed."
         print_error "Dependency integrity could not be guaranteed, so the install was"
-        print_error "aborted. If your platform/Python lacks a pre-built wheel for a"
-        print_error "pinned version (forcing an un-hashable source build), rerun with"
-        print_error "--no-hash-deps to install version-pinned dependencies WITHOUT hash"
-        print_error "verification."
+        print_error "aborted. Use a platform and Python version with wheels for all pinned"
+        print_error "dependencies. --no-hash-deps disables runtime hash checks and does"
+        print_error "not guarantee source builds will work. Do not use it for funded wallets."
         return 1
     fi
     print_success "Hash-verified dependencies installed"
-    DEP_PIN_ARGS=(--no-deps)
+    DEP_PIN_ARGS=(--no-deps "${DEP_BUILD_ARGS[@]}")
     return 0
 }
 
@@ -1359,6 +1403,7 @@ update_packages() {
     prepare_dep_pinning "$commit_hash" || { cleanup_dep_pinning; exit 1; }
     apply_dep_pinning || { cleanup_dep_pinning; exit 1; }
     local dep_extra=("${DEP_PIN_ARGS[@]}")
+    local build_extra=("${DEP_BUILD_ARGS[@]}")
 
     # Update core libraries. We force-reinstall the JoinMarket-NG
     # packages (so a same-version-different-commit update is picked up)
@@ -1369,9 +1414,9 @@ update_packages() {
     # explicitly named URLs by pip, so third-party deps that are already
     # satisfied are not needlessly rebuilt.
     print_info "Updating jmcore..."
-    pip install --upgrade --force-reinstall --no-deps "$core_url" --quiet
+    pip install --upgrade --force-reinstall --no-deps "$core_url" "${build_extra[@]}" --quiet
     print_info "Updating jmwallet..."
-    pip install --upgrade --force-reinstall --no-deps "$wallet_url" --quiet
+    pip install --upgrade --force-reinstall --no-deps "$wallet_url" "${build_extra[@]}" --quiet
 
     # Resolve and install any new/changed dependencies for the core
     # libraries from the git source (not PyPI, which has no jmcore /
@@ -1385,7 +1430,7 @@ update_packages() {
     local should_install_maker="${INSTALL_MAKER:-true}"
     if pip show jm-maker &> /dev/null; then
         print_info "Updating maker..."
-        pip install --upgrade --force-reinstall --no-deps "$maker_url" --quiet
+        pip install --upgrade --force-reinstall --no-deps "$maker_url" "${build_extra[@]}" --quiet
         # Resolve maker deps from git so jmcore/jmwallet are not sought
         # on PyPI and new third-party deps (e.g. pynacl) are installed.
         pip install --upgrade "$maker_url" "$core_url" "$wallet_url" "${dep_extra[@]}" --quiet
@@ -1400,7 +1445,7 @@ update_packages() {
     local should_install_taker="${INSTALL_TAKER:-true}"
     if pip show jm-taker &> /dev/null; then
         print_info "Updating taker..."
-        pip install --upgrade --force-reinstall --no-deps "$taker_url" --quiet
+        pip install --upgrade --force-reinstall --no-deps "$taker_url" "${build_extra[@]}" --quiet
         pip install --upgrade "$taker_url" "$core_url" "$wallet_url" "${dep_extra[@]}" --quiet
         print_success "Taker updated"
     elif [[ "$should_install_taker" == "true" ]]; then
@@ -1414,7 +1459,7 @@ update_packages() {
     local should_install_tumbler="${INSTALL_TUMBLER:-false}"
     if pip show jm-tumbler &> /dev/null; then
         print_info "Updating tumbler..."
-        pip install --upgrade --force-reinstall --no-deps "$tumbler_url" --quiet
+        pip install --upgrade --force-reinstall --no-deps "$tumbler_url" "${build_extra[@]}" --quiet
         pip install --upgrade "$tumbler_url" "$core_url" "$wallet_url" "$maker_url" "$taker_url" \
             "${dep_extra[@]}" --quiet
         print_success "Tumbler updated"
@@ -1429,7 +1474,7 @@ update_packages() {
     # profile. Only an explicit update flag adds it; existing installs update.
     if pip show jmwalletd &> /dev/null; then
         print_info "Updating jmwalletd..."
-        pip install --upgrade --force-reinstall --no-deps "$jmwalletd_url" --quiet
+        pip install --upgrade --force-reinstall --no-deps "$jmwalletd_url" "${build_extra[@]}" --quiet
         pip install --upgrade "$jmwalletd_url" "$core_url" "$wallet_url" \
             "$maker_url" "$taker_url" "$tumbler_url" "${dep_extra[@]}" --quiet
         print_success "jmwalletd updated"
@@ -1447,7 +1492,7 @@ update_packages() {
     local should_install_orderbook_watcher="${INSTALL_ORDERBOOK_WATCHER:-false}"
     if pip show joinmarket-orderbook-watcher &> /dev/null; then
         print_info "Updating orderbook watcher..."
-        pip install --upgrade --force-reinstall --no-deps "$orderbook_watcher_url" --quiet
+        pip install --upgrade --force-reinstall --no-deps "$orderbook_watcher_url" "${build_extra[@]}" --quiet
         pip install --upgrade "$orderbook_watcher_url" "$core_url" "$wallet_url" \
             "${dep_extra[@]}" --quiet
         print_success "Orderbook watcher updated"
@@ -1485,9 +1530,7 @@ verify_update_imports() {
     # cleanly, every runtime dependency they actually need for this version
     # is present by definition. We must NOT hard-require version-specific
     # transitive modules like ``nacl`` here: older releases do not use
-    # PyNaCl, so importing ``nacl`` directly would fail and trigger a
-    # misleading "repair" that installs a dependency the release does not
-    # need.
+    # PyNaCl, so importing ``nacl`` directly would fail on a healthy install.
     local err
     if err=$(python3 -c "import jmcore, jmwallet" 2>&1); then
         print_success "Core libraries verified"
@@ -1496,27 +1539,15 @@ verify_update_imports() {
 
     print_error "Installation verification failed: $err"
 
-    # A known failure mode after the libnacl -> PyNaCl swap is jmcore/
-    # jmwallet failing to import because ``nacl`` is missing. Only repair
-    # when the failure is actually caused by a missing ``nacl`` module
-    # (i.e. this version needs PyNaCl), then re-verify the packages import.
-    # Keep each step on its own line (not nested ``if``s) so a failing
-    # repair does not interact badly with ``set -e``.
-    if echo "$err" | grep -qi "No module named 'nacl'"; then
-        print_warning "Missing the 'nacl' module (PyNaCl). Attempting to install it..."
-        pip install --upgrade "pynacl>=1.5.0" --quiet || true
-        if python3 -c "import jmcore, jmwallet" 2>/dev/null; then
-            print_success "Installed PyNaCl; core libraries verified"
-            return 0
-        fi
-        print_error "Automatic repair failed."
-    fi
-
+    # Never repair by installing an unverified package from the index. A missing
+    # dependency means the verified lock did not cover it; reinstall from the
+    # release so the hash-checked locks are applied.
     echo ""
-    print_warning "To fix this manually, activate the virtual environment and install the"
-    print_warning "missing dependency, then re-run the installer:"
-    echo "  source \"$VENV_DIR/bin/activate\""
-    echo "  pip install 'pynacl>=1.5.0'"
+    print_warning "No packages were installed automatically. To recover, re-run the installer"
+    print_warning "(it reinstalls hash-verified dependencies from the release locks):"
+    echo "  bash ~/.joinmarket-ng/install.sh --update"
+    print_warning "If the problem persists, report the error above. Installing the missing module"
+    print_warning "manually from the package index in $VENV_DIR is unverified and not recommended."
     return 1
 }
 

@@ -148,25 +148,20 @@ def test_update_verifies_nacl_import() -> None:
 
 
 def test_update_fails_loudly_when_import_broken() -> None:
-    """A broken import after update must fail and print remediation.
+    """A broken import after update must fail with recovery guidance.
 
-    Even when automatic repair (re-installing PyNaCl) is attempted, a
-    persistently broken venv must exit non-zero with manual guidance so
-    the user is not left with a silent ModuleNotFoundError later.
+    The installer must not repair by installing anything from the package
+    index; it exits non-zero and tells the user how to recover safely.
     """
     result = _run_update(python_import_ok=False)
     assert "EXIT:1" in result.stdout, result.stdout + result.stderr
     combined = result.stdout
     assert "verification failed" in combined.lower(), combined
-    assert "pynacl" in combined.lower(), combined
+    assert "install.sh --update" in combined, combined
 
 
-def test_update_attempts_pynacl_repair_on_missing_nacl() -> None:
-    """When the import error names ``nacl``, repair installs PyNaCl.
-
-    We stub python3 to fail with the exact ModuleNotFoundError message so
-    the remediation branch that pip-installs ``pynacl`` is exercised.
-    """
+def test_missing_nacl_is_not_repaired_with_unverified_install() -> None:
+    """A missing ``nacl`` module fails verification without any pip call."""
     script = f"""
 source "{INSTALL_SH}"
 set +e
@@ -188,12 +183,10 @@ echo "EXIT:$?"
         timeout=30,
         check=False,
     )
-    # python3 always fails here, so verification ultimately fails, but the
-    # repair branch must have attempted to install PyNaCl.
-    assert "PIP: install --upgrade pynacl>=1.5.0 --quiet" in result.stdout, (
-        result.stdout + result.stderr
-    )
     assert "EXIT:1" in result.stdout, result.stdout
+    assert "No module named 'nacl'" in result.stdout, result.stdout
+    assert "PIP:" not in result.stdout, result.stdout
+    assert "install.sh --update" in result.stdout, result.stdout
 
 
 def test_verify_does_not_require_nacl_for_versions_without_pynacl() -> None:
@@ -246,6 +239,9 @@ def _run_update_with_pinning(
     fetch_ok: bool = True,
     hash_install_ok: bool = True,
     installed: str = "",
+    build_lock_ok: bool = True,
+    build_install_ok: bool = True,
+    skip_verify: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``update_packages`` with dependency pinning enabled.
 
@@ -263,18 +259,17 @@ def _run_update_with_pinning(
     # Stubbed release-file reader: succeed (writing one pin) or fail to read
     # the lock after recording the requested relative path.
     read_file_body = 'printf "idna==3.10\\n"; return 0' if fetch_ok else "return 22"
+    build_lock_body = "return 0" if build_lock_ok else "return 22"
     # pip stub: optionally fail the hash-checked install so the hard-abort
     # path is exercised; all other pip calls succeed.
-    if hash_install_ok:
-        pip_body = 'echo "PIP: $*"; return 0'
-    else:
-        pip_body = (
-            'echo "PIP: $*"; '
-            'case "$*" in '
-            "*--require-hashes*) return 1 ;; "
-            "*) return 0 ;; "
-            "esac"
-        )
+    pip_body = (
+        'echo "PIP: $*"; '
+        'case "$*" in '
+        f"*--require-hashes*jmng-build.*) return {0 if build_install_ok else 1} ;; "
+        f"*--require-hashes*) return {0 if hash_install_ok else 1} ;; "
+        "*) return 0 ;; "
+        "esac"
+    )
     script = f"""
 source "{INSTALL_SH}"
 set +e
@@ -293,6 +288,10 @@ RELEASE_FILE_LOG="$(mktemp)"
 prepare_verified_source() {{ return 0; }}
 read_release_file() {{
     printf '%s\n' "$1" >> "$RELEASE_FILE_LOG"
+    if [[ "$1" == requirements-build.txt ]]; then
+        printf 'setuptools==1.0\n'
+        {build_lock_body}
+    fi
     {read_file_body}
 }}
 
@@ -305,7 +304,7 @@ pip() {{
 }}
 python3() {{ return 0; }}
 
-SKIP_VERIFY=false
+SKIP_VERIFY={"true" if skip_verify else "false"}
 PINNED_DEPS={pinned}
 INSTALL_MAKER=false
 INSTALL_TAKER=false
@@ -356,9 +355,11 @@ def test_update_default_hash_checks_dependencies() -> None:
         "package installs must use --no-deps in default hash mode:\n"
         + "\n".join(pip_lines)
     )
+    assert "--no-build-isolation" in resolving[0], "\n".join(pip_lines)
     assert _release_file_paths(result.stdout) == [
         "jmcore/requirements.txt",
         "jmwallet/requirements.txt",
+        "requirements-build.txt",
     ]
 
 
@@ -377,13 +378,13 @@ def test_update_no_hash_deps_pins_versions_only() -> None:
         "expected -c constraints on the dependency-resolving install:\n"
         + "\n".join(pip_lines)
     )
-    # --no-hash-deps must NOT use --require-hashes.
-    assert not any("--require-hashes" in line for line in pip_lines), (
-        "--no-hash-deps must not hash-check:\n" + "\n".join(pip_lines)
-    )
+    # --no-hash-deps must NOT hash-check dependencies; only the build-tool
+    # install (wheels only) is still hash-checked.
+    assert sum("--require-hashes" in line for line in pip_lines) == 1, pip_lines
     assert _release_file_paths(result.stdout) == [
         "jmcore/requirements.txt",
         "jmwallet/requirements.txt",
+        "requirements-build.txt",
     ]
 
 
@@ -402,6 +403,7 @@ def test_update_aborts_when_hash_check_fails() -> None:
     assert _release_file_paths(result.stdout) == [
         "jmcore/requirements.txt",
         "jmwallet/requirements.txt",
+        "requirements-build.txt",
     ]
     # It must not silently version-pin instead.
     pip_lines = _pip_lines(result.stdout)
@@ -433,7 +435,8 @@ def test_update_aborts_when_locks_are_unavailable() -> None:
     ("pinned_deps", "failed_call", "expected_error"),
     [
         (True, 1, "temporary storage for dependency locks"),
-        (False, 2, "temporary storage for dependency constraints"),
+        (True, 2, "temporary storage for the build-tool lock"),
+        (False, 3, "temporary storage for dependency constraints"),
     ],
 )
 def test_lock_preparation_aborts_when_temporary_storage_fails(
@@ -492,12 +495,14 @@ cleanup_dep_pinning
     assert "EXIT:1" in result.stdout, result.stdout + result.stderr
     assert expected_error in result.stdout
     expected_paths = []
-    if failed_call == 2:
+    if failed_call >= 2:
         expected_paths = [
             "jmcore/requirements.txt",
             "jmwallet/requirements.txt",
             "orderbook_watcher/requirements.txt",
         ]
+    if failed_call == 3:
+        expected_paths.append("requirements-build.txt")
     assert _release_file_paths(result.stdout) == expected_paths
 
 
@@ -511,4 +516,108 @@ def test_update_locks_cover_an_installed_tumbler() -> None:
         "maker/requirements.txt",
         "taker/requirements.txt",
         "tumbler/requirements.txt",
+        "requirements-build.txt",
+    ]
+
+
+ALL_INSTALLED = "jm-maker jm-taker jm-tumbler jmwalletd joinmarket-orderbook-watcher"
+
+
+def _source_installs(pip_lines: list[str]) -> list[str]:
+    return [line for line in pip_lines if "subdirectory=" in line]
+
+
+@pytest.mark.parametrize("pinned_deps", [True, False])
+@pytest.mark.parametrize("installed", ["", ALL_INSTALLED])
+def test_verified_update_builds_only_with_locked_tools(
+    pinned_deps: bool, installed: str
+) -> None:
+    """Build tools come from the hash lock first; no source build may fetch its own."""
+    result = _run_update_with_pinning(pinned_deps=pinned_deps, installed=installed)
+    assert "EXIT:0" in result.stdout, result.stdout + result.stderr
+    pip_lines = _pip_lines(result.stdout)
+
+    assert "--require-hashes" in pip_lines[0], pip_lines
+    assert "--only-binary=:all:" in pip_lines[0], pip_lines
+    if pinned_deps:
+        assert (
+            "--require-hashes" in pip_lines[1] and "--only-binary=:all:" in pip_lines[1]
+        )
+    assert not any(line.startswith("install --upgrade pip") for line in pip_lines), (
+        pip_lines
+    )
+
+    sources = _source_installs(pip_lines)
+    assert sources
+    for line in sources:
+        assert "--no-build-isolation" in line, line
+        if "--force-reinstall" in line:
+            assert "--no-deps" in line, line
+    if installed:
+        assert any("--force-reinstall" in line for line in sources)
+
+
+def test_unverified_update_keeps_default_build_behavior() -> None:
+    """The explicit unverified opt-out neither reads nor requires a build lock."""
+    result = _run_update()
+    assert "EXIT:0" in result.stdout, result.stdout + result.stderr
+    pip_lines = _pip_lines(result.stdout)
+    assert pip_lines
+    assert not any("--no-build-isolation" in line for line in pip_lines), pip_lines
+
+
+@pytest.mark.parametrize("pinned_deps", [True, False])
+def test_update_without_build_lock_aborts_before_any_mutation(
+    pinned_deps: bool,
+) -> None:
+    """Historical releases without requirements-build.txt must not fall back."""
+    result = _run_update_with_pinning(pinned_deps=pinned_deps, build_lock_ok=False)
+    assert "EXIT:1" in result.stdout, result.stdout + result.stderr
+    assert "no hash-locked build toolchain" in result.stdout, result.stdout
+    assert _pip_lines(result.stdout) == []
+
+
+def test_update_aborts_when_build_tool_install_fails() -> None:
+    """A failed hash-verified build-tool install must not start package builds."""
+    result = _run_update_with_pinning(build_install_ok=False)
+    assert "EXIT:1" in result.stdout, result.stdout + result.stderr
+    pip_lines = _pip_lines(result.stdout)
+    assert len(pip_lines) == 1 and "--only-binary" in pip_lines[0], pip_lines
+
+
+def _run_setup_virtualenv(tmp_path: Path, skip_verify: bool) -> list[str]:
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin/activate").write_text("")
+    script = f"""
+source "{INSTALL_SH}"
+set +e
+print_header() {{ :; }}
+print_info() {{ :; }}
+print_success() {{ :; }}
+print_warning() {{ :; }}
+pip() {{ echo "PIP: $*"; }}
+VENV_DIR="{venv}"
+MODE=update
+SKIP_VERIFY={"true" if skip_verify else "false"}
+setup_virtualenv
+"""
+    result = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return _pip_lines(result.stdout)
+
+
+def test_authenticated_setup_does_not_upgrade_pip(tmp_path: Path) -> None:
+    assert _run_setup_virtualenv(tmp_path, skip_verify=False) == []
+
+
+def test_unverified_setup_may_upgrade_pip(tmp_path: Path) -> None:
+    assert _run_setup_virtualenv(tmp_path, skip_verify=True) == [
+        "install --upgrade pip --quiet"
     ]

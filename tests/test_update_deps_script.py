@@ -115,6 +115,35 @@ def test_updater_refreshes_locks_by_mode(
     assert helpers == expected_helpers
 
 
+def test_full_production_refresh_includes_installer_toolchain(
+    updater_tree: tuple[Path, Path, dict[str, str]],
+) -> None:
+    root, log, env = updater_tree
+    env.pop("JMNG_PACKAGES")
+    for package in (
+        "directory_server",
+        "orderbook_watcher",
+        "jmwallet",
+        "maker",
+        "taker",
+        "tumbler",
+        "jmwalletd",
+    ):
+        shutil.copytree(root / "jmcore", root / package)
+    shutil.copy2(PROJECT_ROOT / "requirements-build.in", root)
+    env["JMNG_TEST_FAIL_INPUT"] = "requirements-build.in"
+    result = subprocess.run(
+        ["bash", str(root / "scripts/update-deps.sh"), "--prod-only"],
+        cwd=root.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 27
+    assert "update-flatpak-deps.py" not in log.read_text()
+
+
 def test_security_compile_failure_stops_updater(
     updater_tree: tuple[Path, Path, dict[str, str]],
 ) -> None:

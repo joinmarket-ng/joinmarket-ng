@@ -230,6 +230,14 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - name: Check the verified installer build toolchain
+        run: |
+          python -m venv "$RUNNER_TEMP/installer-build"
+          python="$RUNNER_TEMP/installer-build/bin/python"
+          "$python" -m pip install --require-hashes --only-binary=:all: -r requirements-build.txt
+          "$python" -m pip wheel --no-index --no-deps --no-build-isolation \
+            --check-build-dependencies --wheel-dir "$RUNNER_TEMP/wheels" \
+            ./jmcore ./jmwallet ./maker ./taker ./tumbler ./jmwalletd ./orderbook_watcher
       - name: Install pytest
         run: pip install pytest pytest-timeout pytest-cov
       - name: Run install.sh smoke tests in Debian and Ubuntu containers

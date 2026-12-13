@@ -151,5 +151,11 @@ def test_complete_profile_fetches_tumbler_lock_for_hash_verification() -> None:
         "taker/requirements.txt",
         "tumbler/requirements.txt",
         "jmwalletd/requirements.txt",
+        "requirements-build.txt",
     ]
     assert any("--require-hashes" in line for line in _pip_lines(result))
+    assert all(
+        "--no-build-isolation" in line
+        for line in _pip_lines(result)
+        if "subdirectory=" in line
+    )

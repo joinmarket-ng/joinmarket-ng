@@ -34,6 +34,7 @@ def make_source(tmp_path: Path) -> tuple[Path, str]:
     files = {
         "jmcore/requirements.txt": "idna==3.10\n",
         "jmwallet/requirements.txt": "mnemonic==0.21\n",
+        "requirements-build.txt": "setuptools==1.0\n",
         "completions/jm-wallet.bash": "# authenticated completion\n",
         "jmcore/src/jmcore/data/config.toml.template": "# authenticated config\n",
     }
@@ -132,7 +133,7 @@ curl() { echo 'UNEXPECTED HTTP' >&2; return 1; }
 pip() { return 1; }
 trap cleanup_install EXIT
 prepare_dep_pinning "$TEST_COMMIT"
-cat "$DEP_HASHED_FILE"
+cat "$DEP_HASHED_FILE" "$DEP_BUILD_FILE"
 setup_data_directory
 setup_cli_completion
 """,
@@ -141,6 +142,7 @@ setup_cli_completion
     assert result.returncode == 0, result.stdout + result.stderr
     assert "idna==3.10" in result.stdout
     assert "mnemonic==0.21" in result.stdout
+    assert "setuptools==1.0" in result.stdout
     assert "UNEXPECTED HTTP" not in result.stderr
     data = tmp_path / "data"
     assert (data / "config.toml").read_text() == "# authenticated config\n"
@@ -148,6 +150,60 @@ setup_cli_completion
         data / "completions/jm-wallet.bash"
     ).read_text() == "# authenticated completion\n"
     assert not list(tmp_path.glob("jmng-source.*"))
+
+
+@pytest.mark.parametrize("pinned_deps", ["true", "false"])
+def test_release_without_build_lock_aborts_without_fallback(
+    tmp_path: Path, pinned_deps: str
+) -> None:
+    source, _ = make_source(tmp_path)
+    subprocess.run(
+        ["git", "-C", str(source), "rm", "-q", "requirements-build.txt"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(source),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "historical release",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    commit = subprocess.check_output(
+        ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
+    ).strip()
+    result = run_shell(
+        f"""
+SKIP_VERIFY=false
+PINNED_DEPS={pinned_deps}
+VERSION=1.2.3
+VERIFIED_RELEASE_COMMIT="$TEST_COMMIT"
+INSTALL_MAKER=false
+INSTALL_TAKER=false
+INSTALL_TUMBLER=false
+INSTALL_ORDERBOOK_WATCHER=false
+curl() {{ echo 'UNEXPECTED HTTP' >&2; return 1; }}
+pip() {{ [[ "$1" == show ]] && return 1; echo "UNEXPECTED PIP $*"; }}
+trap cleanup_install EXIT
+prepare_dep_pinning "$TEST_COMMIT"
+echo "UNEXPECTED CONTINUATION"
+""",
+        source_env(tmp_path, source, commit),
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "no hash-locked build toolchain" in result.stdout
+    assert "Install a release that includes the build-tool lock" in result.stdout
+    assert "UNEXPECTED" not in result.stdout + result.stderr
+    assert not list(tmp_path.glob("jmng-*.??????"))
 
 
 def test_authenticated_starter_and_full_reference_are_distinct(tmp_path: Path) -> None:

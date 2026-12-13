@@ -98,6 +98,12 @@ if [ "$UPDATE_PROD" = true ]; then
         cd ..
         echo ""
     done
+
+    if [[ -z "${JMNG_PACKAGES:-}" ]]; then
+        echo "=== build tooling ==="
+        run_pip_compile -U --strip-extras --generate-hashes --allow-unsafe requirements-build.in -o requirements-build.txt
+        echo ""
+    fi
 fi
 
 if [ "$UPDATE_DEV" = true ]; then
@@ -157,7 +163,7 @@ echo "All dependencies updated successfully"
 echo "========================================="
 echo ""
 echo "Next steps:"
-echo "  1. Review changes: git diff */requirements*.txt requirements-docs.txt requirements-security.in requirements-security.txt flatpak/org.joinmarketng.JamNG.yml docker-compose.yml tests/test_jmwalletd_dockerfile.py .github/workflows/ci.yaml docs/install-advanced.md"
+echo "  1. Review changes: git diff */requirements*.txt requirements-build.in requirements-build.txt requirements-docs.txt requirements-security.in requirements-security.txt flatpak/org.joinmarketng.JamNG.yml docker-compose.yml tests/test_jmwalletd_dockerfile.py .github/workflows/ci.yaml docs/install-advanced.md"
 echo "  2. Test locally: pip install -r <package>/requirements-dev.txt"
 echo "  3. Run tests: pytest"
 echo "  4. Commit: git add -p && git commit"

@@ -29,7 +29,18 @@ saved for later updates.
 
 `--skip-verify`, `--dev`, and `--version main` bypass signed release
 verification. `--no-hash-deps` disables hash verification for third-party
-dependencies. Do not use those options for a funded wallet. The signature
+dependencies. Do not use those options for a funded wallet.
+
+Authenticated installs and updates also build JoinMarket-NG from a hash-locked
+toolchain (`requirements-build.txt`, installed from wheels only) taken from the
+verified release, with build isolation disabled so pip never fetches unverified
+build tools. Runtime dependencies also require hash-verified wheels by default.
+Some platforms, including Intel macOS and ARMv7, may lack compatible wheels.
+Disabling hash checks does not guarantee source builds will work.
+pip itself is not upgraded from the package index. A release without the build
+lock is refused before installing Python packages. Use a newer release.
+If the post-install import check fails, the installer prints recovery steps
+and does not install packages on its own. The signature
 verification covers downloaded release content, not a compromised local machine
 or a compromised signing quorum.
 

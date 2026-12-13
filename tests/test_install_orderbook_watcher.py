@@ -199,6 +199,7 @@ def test_orderbook_watcher_profile_fetches_lock_for_hash_verification() -> None:
         "jmcore/requirements.txt",
         "jmwallet/requirements.txt",
         "orderbook_watcher/requirements.txt",
+        "requirements-build.txt",
     ]
     assert any("--require-hashes" in line for line in _pip_lines(result))
 
@@ -213,6 +214,7 @@ def test_update_fetches_lock_for_existing_orderbook_watcher() -> None:
         "jmcore/requirements.txt",
         "jmwallet/requirements.txt",
         "orderbook_watcher/requirements.txt",
+        "requirements-build.txt",
     ]
     assert any("--require-hashes" in line for line in _pip_lines(result))
 
