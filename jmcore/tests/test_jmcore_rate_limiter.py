@@ -7,6 +7,9 @@ from __future__ import annotations
 import time
 from unittest.mock import patch
 
+import pytest
+from pydantic import ValidationError
+
 from jmcore.rate_limiter import RateLimitAction, RateLimiter, TokenBucket
 
 
@@ -268,3 +271,66 @@ class TestRateLimiterActions:
         bucket.reset()
         bucket.consume(9)  # 1 token left
         assert bucket.get_delay_seconds() == 0.0
+
+
+class TestRateLimiterBounded:
+    """Tests for the optional max_tracked_identities bound."""
+
+    def test_unbounded_by_default(self) -> None:
+        limiter = RateLimiter(rate_limit=10, burst_limit=2)
+        for i in range(50):
+            limiter.check(f"peer{i}")
+        assert limiter.get_stats()["tracked_peers"] == 50
+        long_key = "x" * 500
+        limiter.check(long_key)
+        assert long_key in limiter._buckets
+
+    def test_rejects_non_positive_bound(self) -> None:
+        with pytest.raises(ValidationError):
+            RateLimiter(max_tracked_identities=0)
+
+    def test_evicts_first_seen_and_keeps_violation_accounting(self) -> None:
+        limiter = RateLimiter(rate_limit=10, burst_limit=1, max_tracked_identities=2)
+        limiter.check("a")
+        limiter.check("a")  # violation
+        limiter.check("b")
+        limiter.check("c")  # evicts a
+
+        assert limiter.get_stats()["tracked_peers"] == 2
+        assert limiter.get_violation_count("a") == 0
+        assert limiter.get_recorded_violations() == 1
+
+    def test_repeated_keys_do_not_evict(self) -> None:
+        limiter = RateLimiter(rate_limit=10, burst_limit=100, max_tracked_identities=2)
+        limiter.check("a")
+        limiter.check("b")
+        for _ in range(10):
+            limiter.check("a")
+            limiter.check("b")
+        assert set(limiter._buckets) == {"a", "b"}
+
+    def test_oversized_keys_use_fixed_size_storage(self) -> None:
+        limiter = RateLimiter(rate_limit=10, burst_limit=1, max_tracked_identities=5)
+        long_key = "n" * 100_000
+        limiter.check(long_key)
+        limiter.check(long_key)
+        limiter.check(long_key)
+
+        assert all(len(key) < 100 for key in limiter._buckets)
+        assert limiter.get_violation_count(long_key) == 2
+        assert limiter.get_delay_for_peer(long_key) > 0.0
+        assert len(limiter._buckets) == 1
+
+    def test_cleanup_and_remove_work_for_oversized_keys(self) -> None:
+        limiter = RateLimiter(rate_limit=10, burst_limit=1, max_tracked_identities=5)
+        long_key = "n" * 200
+        limiter.check(long_key)
+        limiter.check(long_key)
+        with patch("jmcore.rate_limiter.time.monotonic", return_value=time.monotonic() + 5000):
+            assert limiter.cleanup_old_peers(max_idle_seconds=3600.0) == 1
+        assert limiter.get_stats()["tracked_peers"] == 0
+        assert limiter.get_recorded_violations() == 1
+
+        limiter.check(long_key)
+        limiter.remove_peer(long_key)
+        assert limiter.get_stats()["tracked_peers"] == 0

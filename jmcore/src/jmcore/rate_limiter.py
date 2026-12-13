@@ -19,11 +19,15 @@ Security considerations:
 
 from __future__ import annotations
 
+import hashlib
 import time
+from collections import OrderedDict
 from enum import Enum
 
-from pydantic import Field, validate_call
+from pydantic import Field, PositiveInt, validate_call
 from pydantic.dataclasses import dataclass
+
+MAX_BOUNDED_KEY_LENGTH = 64
 
 
 class RateLimitAction(Enum):
@@ -112,6 +116,7 @@ class RateLimiter:
         rate_limit: int = 10,
         burst_limit: int | None = None,
         disconnect_threshold: int | None = None,
+        max_tracked_identities: PositiveInt | None = None,
     ):
         """
         Initialize rate limiter.
@@ -120,13 +125,24 @@ class RateLimiter:
             rate_limit: Maximum messages per second (sustained, default: 10)
             burst_limit: Maximum burst size (default: 10x rate_limit = 100)
             disconnect_threshold: Violations before disconnect (None = never disconnect)
+            max_tracked_identities: Maximum peers retained (None = unbounded). When set,
+                the first-seen peer is evicted to admit a new one, and keys longer than
+                MAX_BOUNDED_KEY_LENGTH are replaced by a fixed-size digest.
         """
         self.rate_limit = rate_limit
         self.burst_limit = burst_limit or (rate_limit * 10)
         self.disconnect_threshold = disconnect_threshold
-        self._buckets: dict[str, TokenBucket] = {}
+        self.max_tracked_identities = max_tracked_identities
+        self._buckets: OrderedDict[str, TokenBucket] = OrderedDict()
         self._violation_counts: dict[str, int] = {}
         self._removed_peer_violations = 0
+
+    def _storage_key(self, peer_key: str) -> str:
+        """Return the key under which state is kept, bounding oversized keys when limited."""
+        if self.max_tracked_identities is None or len(peer_key) <= MAX_BOUNDED_KEY_LENGTH:
+            return peer_key
+        digest = hashlib.sha256(peer_key.encode("utf-8", "surrogatepass")).hexdigest()
+        return f"sha256:{digest}"
 
     def check(self, peer_key: str) -> tuple[RateLimitAction, float]:
         """
@@ -138,7 +154,13 @@ class RateLimiter:
             - DELAY: Message should be delayed/dropped, delay=recommended wait time
             - DISCONNECT: Peer should be disconnected (severe abuse), delay=0
         """
+        peer_key = self._storage_key(peer_key)
         if peer_key not in self._buckets:
+            if (
+                self.max_tracked_identities is not None
+                and len(self._buckets) >= self.max_tracked_identities
+            ):
+                self._remove_stored(next(iter(self._buckets)))
             self._buckets[peer_key] = TokenBucket(
                 capacity=self.burst_limit,
                 refill_rate=float(self.rate_limit),
@@ -164,12 +186,15 @@ class RateLimiter:
 
     def remove_peer(self, peer_key: str) -> None:
         """Remove rate limit state for a disconnected peer."""
-        self._buckets.pop(peer_key, None)
-        self._removed_peer_violations += self._violation_counts.pop(peer_key, 0)
+        self._remove_stored(self._storage_key(peer_key))
+
+    def _remove_stored(self, stored_key: str) -> None:
+        self._buckets.pop(stored_key, None)
+        self._removed_peer_violations += self._violation_counts.pop(stored_key, 0)
 
     def get_violation_count(self, peer_key: str) -> int:
         """Get the number of rate limit violations for a peer."""
-        return self._violation_counts.get(peer_key, 0)
+        return self._violation_counts.get(self._storage_key(peer_key), 0)
 
     def get_recorded_violations(self) -> int:
         """Violations recorded since start, including those of removed peers."""
@@ -177,7 +202,7 @@ class RateLimiter:
 
     def get_delay_for_peer(self, peer_key: str) -> float:
         """Get recommended delay in seconds for a rate-limited peer."""
-        bucket = self._buckets.get(peer_key)
+        bucket = self._buckets.get(self._storage_key(peer_key))
         if bucket is None:
             return 0.0
         return bucket.get_delay_seconds()
@@ -196,7 +221,7 @@ class RateLimiter:
         ]
 
         for peer_key in stale_peers:
-            self.remove_peer(peer_key)
+            self._remove_stored(peer_key)
 
         return len(stale_peers)
 

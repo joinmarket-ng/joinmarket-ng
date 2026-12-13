@@ -68,6 +68,7 @@ from maker.rate_limiting import (
     DEFAULT_HP2_ADMISSION_REFILL_PER_SECOND,
     DEFAULT_HP2_RELAY_WORK_BURST,
     DEFAULT_HP2_RELAY_WORK_REFILL_PER_SECOND,
+    DEFAULT_MAX_TRACKED_IDENTITIES,
     DirectConnectionRateLimiter,
     OrderbookRateLimiter,
     ProcessWideTokenBucket,
@@ -180,6 +181,7 @@ class MakerBot(BackgroundTasksMixin, ProtocolHandlersMixin, DirectConnectionMixi
         self._message_rate_limiter = RateLimiter(
             rate_limit=config.message_rate_limit,
             burst_limit=config.message_burst_limit,
+            max_tracked_identities=DEFAULT_MAX_TRACKED_IDENTITIES,
         )
 
         # Fidelity bond addresses loaded at startup, kept for periodic rescans so

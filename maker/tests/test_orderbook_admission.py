@@ -381,3 +381,9 @@ async def test_session_cleanup_prunes_idle_message_rate_limiter_entries(
     await bot._cleanup_timed_out_sessions()
 
     assert bot._message_rate_limiter.get_stats()["tracked_peers"] == 0
+
+
+def test_message_rate_limiter_is_bounded_with_default_identity_cap(bot: MakerBot) -> None:
+    from maker.rate_limiting import DEFAULT_MAX_TRACKED_IDENTITIES
+
+    assert bot._message_rate_limiter.max_tracked_identities == DEFAULT_MAX_TRACKED_IDENTITIES
