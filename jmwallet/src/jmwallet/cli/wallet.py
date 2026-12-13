@@ -449,8 +449,6 @@ def import_mnemonic(
     typer.echo("=" * 80)
     word_list = resolved_mnemonic.split()
     typer.echo(f"Word count: {len(word_list)}")
-    typer.echo(f"First word: {word_list[0]}")
-    typer.echo(f"Last word: {word_list[-1]}")
     typer.echo("=" * 80 + "\n")
 
     # Determine output file
@@ -2477,7 +2475,7 @@ def validate(
         if env_mnemonic:
             mnemonic = env_mnemonic.strip()
         else:
-            mnemonic = typer.prompt("Enter mnemonic to validate")
+            mnemonic = typer.prompt("Enter mnemonic to validate", hide_input=True)
 
     if validate_mnemonic(mnemonic):
         print("Mnemonic is VALID")

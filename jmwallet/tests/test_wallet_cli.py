@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from textwrap import dedent
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import click
@@ -736,6 +737,23 @@ def test_validate_accepts_supported_non_english_mnemonic() -> None:
 
     assert result.exit_code == 0, result.stdout
     assert "Mnemonic is VALID" in result.stdout
+
+
+def test_validate_prompt_hides_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MNEMONIC", raising=False)
+    prompt_calls: list[dict[str, Any]] = []
+
+    def fake_prompt(text: str, **kwargs: Any) -> str:
+        prompt_calls.append(kwargs)
+        return "abandon " * 11 + "about"
+
+    monkeypatch.setattr("typer.prompt", fake_prompt)
+
+    result = runner.invoke(app, ["validate"])
+
+    assert result.exit_code == 0, result.output
+    assert "Mnemonic is VALID" in result.stdout
+    assert prompt_calls == [{"hide_input": True}]
 
 
 def test_validate_invalid_mnemonic():
@@ -2467,6 +2485,21 @@ def test_import_warns_recovery_is_unverified(tmp_path: Path) -> None:
     assert "idle scan does not prove complete recovery" in result.stdout
     assert "You can now use" not in result.stdout
     assert "about one year" not in result.stdout
+
+
+def test_import_summary_does_not_echo_mnemonic_words(tmp_path: Path) -> None:
+    mnemonic = "legal winner thank year wave sausage worth useful legal winner thank yellow"
+
+    result = runner.invoke(
+        app,
+        ["import", "--output", str(tmp_path / "imported.mnemonic"), "--no-prompt-password"],
+        env={"MNEMONIC": mnemonic},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Word count: 12" in result.stdout
+    for word in ("legal", "yellow"):
+        assert word not in result.stdout
 
 
 def test_import_with_mnemonic_argument():
