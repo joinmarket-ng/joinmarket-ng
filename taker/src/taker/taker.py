@@ -22,7 +22,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
-from jmcore.bitcoin import calculate_tx_vsize, get_address_type
+from jmcore.bitcoin import (
+    address_to_scriptpubkey_for_network,
+    calculate_tx_vsize,
+    get_address_type,
+)
 from jmcore.bond_calc import calculate_timelocked_fidelity_bond_value
 from jmcore.btc_script import derive_bond_address
 from jmcore.commitment_blacklist import set_blacklist_path
@@ -1242,6 +1246,19 @@ class Taker(TakerMonitoringMixin):
                 # Warn when the user-supplied destination does not match the
                 # wallet's native script type (#113).
                 warn_if_destination_script_mismatch(destination)
+                try:
+                    address_to_scriptpubkey_for_network(
+                        destination,
+                        (self.config.bitcoin_network or self.config.network).value,
+                    )
+                except ValueError as e:
+                    logger.error("CoinJoin destination address is not valid for the network")
+                    logger.bind(sensitive=True).error("Destination address error: {}", e)
+                    self._session.last_failure_reason = (
+                        "Destination address is not valid for the configured Bitcoin network"
+                    )
+                    self.state = TakerState.FAILED
+                    return None
 
             # Resolve fee rate early (before any fee estimation calls)
             try:

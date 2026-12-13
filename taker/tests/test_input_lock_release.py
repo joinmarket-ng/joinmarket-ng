@@ -16,9 +16,12 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from _taker_test_helpers import make_taker_config, make_utxo
+from bitcointx.segwit_addr import encode as encode_segwit_address
 from jmcore.models import Offer, OfferType
 
 from taker.taker import Taker, TakerState
+
+_DESTINATION = str(encode_segwit_address("bcrt", 0, b"\xaa" * 20))
 
 
 def _make_wallet(utxos: list) -> AsyncMock:
@@ -82,7 +85,7 @@ async def test_failure_after_reservation_releases_persisted_locks() -> None:
 
     result = await taker.do_coinjoin(
         amount=5_000_000,
-        destination="bcrt1qxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        destination=_DESTINATION,
         mixdepth=0,
     )
 
@@ -130,7 +133,7 @@ async def test_initial_confirmation_timeout_stops_before_podle_and_releases_lock
 
     result = await taker.do_coinjoin(
         amount=5_000_000,
-        destination="bcrt1qxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        destination=_DESTINATION,
         mixdepth=0,
     )
 
