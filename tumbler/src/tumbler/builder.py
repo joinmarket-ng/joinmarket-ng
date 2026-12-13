@@ -259,8 +259,10 @@ class PlanBuilder:
         """Return the stage-2 source mixdepth chain.
 
         The reference tumbler mixes through ``wallet_mixdepth_count - 1``
-        successive mixdepths starting from the lowest mixdepth left non-empty
-        after the descending stage-1 sweeps.
+        successive mixdepths. The chain starts at the lowest mixdepth left
+        non-empty by the descending stage-1 sweeps whose predecessor (with
+        wraparound) is empty, so a run of occupied mixdepths is entered at its
+        head and every occupied mixdepth is visited.
         """
         wallet_mixdepth_count = max(self.params.mixdepth_balances) + 1
         occupied = set(self._nonempty_mixdepths())
@@ -269,9 +271,12 @@ class PlanBuilder:
             occupied.add((origin + 1) % wallet_mixdepth_count)
         if not occupied:
             return []
-        lowest = min(occupied)
+        start = min(
+            (m for m in occupied if (m - 1) % wallet_mixdepth_count not in occupied),
+            default=min(occupied),
+        )
         chain_length = max(wallet_mixdepth_count - 1, 0)
-        return [((lowest + offset) % wallet_mixdepth_count) for offset in range(chain_length)]
+        return [((start + offset) % wallet_mixdepth_count) for offset in range(chain_length)]
 
     def _sample_counterparty_count(self, rng: random.Random) -> int:
         lo = self.params.maker_count_min

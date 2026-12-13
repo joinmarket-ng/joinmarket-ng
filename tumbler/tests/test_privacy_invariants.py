@@ -68,6 +68,32 @@ def _build_plan(
     return params, builder, builder.build()
 
 
+def _assert_flow_empties_wallet(seed: int, balances: dict[int, int], n_destinations: int) -> None:
+    _, _, plan = _build_plan(seed, balances, destinations=_DESTINATIONS[:n_destinations])
+    mixdepth_count = max(balances) + 1
+    running: dict[int, int] = dict(balances)
+    external = 0
+    for phase in plan.phases:
+        if not isinstance(phase, TakerCoinjoinPhase):
+            continue
+        balance = running.get(phase.mixdepth, 0)
+        if phase.amount is not None:
+            spent = balance if phase.amount == 0 else min(phase.amount, balance)
+        else:
+            spent = int(balance * (phase.amount_fraction or 0.0))
+        running[phase.mixdepth] = balance - spent
+        if phase.destination == INTERNAL_DESTINATION:
+            next_md = (phase.mixdepth + 1) % mixdepth_count
+            running[next_md] = running.get(next_md, 0) + spent
+        else:
+            external += spent
+    assert all(v == 0 for v in running.values()), (
+        f"funds stranded in wallet after simulated tumble: {running} "
+        f"(seed={seed}, balances={balances}, destinations={n_destinations})"
+    )
+    assert external == sum(balances.values())
+
+
 class TestFractionInvariants:
     """Properties of the destination fraction sequence."""
 
@@ -233,29 +259,13 @@ class TestNoFundLoss:
         (regression: fractional INTERNAL phases from the terminal chain
         mixdepth fed a mixdepth that no later phase swept).
         """
-        _, _, plan = _build_plan(seed, balances, destinations=_DESTINATIONS[:n_destinations])
-        mixdepth_count = max(balances) + 1
-        running: dict[int, int] = dict(balances)
-        external = 0
-        for phase in plan.phases:
-            if not isinstance(phase, TakerCoinjoinPhase):
-                continue
-            balance = running.get(phase.mixdepth, 0)
-            if phase.amount is not None:
-                spent = balance if phase.amount == 0 else min(phase.amount, balance)
-            else:
-                spent = int(balance * (phase.amount_fraction or 0.0))
-            running[phase.mixdepth] = balance - spent
-            if phase.destination == INTERNAL_DESTINATION:
-                next_md = (phase.mixdepth + 1) % mixdepth_count
-                running[next_md] = running.get(next_md, 0) + spent
-            else:
-                external += spent
-        assert all(v == 0 for v in running.values()), (
-            f"funds stranded in wallet after simulated tumble: {running} "
-            f"(seed={seed}, destinations={n_destinations})"
-        )
-        assert external == sum(balances.values())
+        _assert_flow_empties_wallet(seed, balances, n_destinations)
+
+    @pytest.mark.parametrize("funded", range(1, 32))
+    def test_every_funding_subset_empties_the_wallet(self, funded: int) -> None:
+        """Regression: stage-2 chain stranded funds for e.g. only md3 and md4 funded."""
+        balances = {md: (1_000_000 * (md + 1) if funded >> md & 1 else 0) for md in range(5)}
+        _assert_flow_empties_wallet(seed=1, balances=balances, n_destinations=1)
 
     @pytest.mark.parametrize("seed", _SEEDS)
     def test_phase_count_matches_taker_plus_maker(self, seed: int) -> None:
