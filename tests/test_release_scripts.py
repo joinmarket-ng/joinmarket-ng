@@ -601,6 +601,10 @@ case "$url" in
         [[ -f "{data_dir}/install.sh.asset" ]] || exit 22
         cat "{data_dir}/install.sh.asset" > "$output"
         ;;
+    */releases/download/1.2.3/org.joinmarketng.JamNG-1.2.3-x86_64.flatpak)
+        [[ -f "{data_dir}/flatpak.asset" ]] || exit 22
+        cat "{data_dir}/flatpak.asset" > "$output"
+        ;;
     *)
         exit 22
         ;;
@@ -614,8 +618,11 @@ esac
             """#!/usr/bin/env bash
 set -euo pipefail
 if [[ "${@: -3:1}" == "--verify" ]]; then
-    read -r result signer primary < "${@: -2:1}"
+    read -r result signer primary bound < "${@: -2:1}"
     [[ "$result" == "GOODSIG" ]] || exit 1
+    if [[ -n "$bound" ]]; then
+        [[ "$(sha256sum < "${@: -1}" | awk '{print $1}')" == "$bound" ]] || exit 1
+    fi
     printf '[GNUPG:] VALIDSIG %s 2026-01-01 0 0 4 0 22 8 00 %s\\n' "$signer" "$primary"
 fi
 exit 0
@@ -775,3 +782,184 @@ def test_verify_release_rejects_installer_signature_from_untrusted_primary(
         "Insufficient valid installer signatures. Required: 2, Found: 1"
         in result.stdout
     )
+
+
+FLATPAK_NAME = "org.joinmarketng.JamNG-1.2.3-x86_64.flatpak"
+FLATPAK_BYTES = b"flatpak bundle bytes\n"
+
+
+def _flatpak_statement(bundle: bytes, name: str = FLATPAK_NAME) -> str:
+    return f"{hashlib.sha256(bundle).hexdigest()}  {name}\n"
+
+
+def _setup_flatpak(
+    tmp_path: Path,
+    *,
+    signers: tuple[str, ...] = (TEST_FINGERPRINT, SECOND_FINGERPRINT),
+    signed_statement: str | None = None,
+) -> tuple[Path, Path, Path]:
+    """Sandbox with a local bundle plus Flatpak signatures bound to the statement
+    sha256 (the gpg mock rejects a signature whose bound hash differs from the
+    text it is asked to verify)."""
+    repo_dir, bin_dir = _setup_verify_release(
+        tmp_path,
+        installer_asset=None,
+        installer_sig_contents={},
+        committed_installer=None,
+    )
+    statement = signed_statement or _flatpak_statement(FLATPAK_BYTES)
+    bound = hashlib.sha256(statement.encode()).hexdigest()
+    for fingerprint in signers:
+        (repo_dir / "signatures" / "1.2.3" / f"{fingerprint}.flatpak.sig").write_text(
+            f"GOODSIG {fingerprint} {fingerprint} {bound}\n"
+        )
+    bundle = tmp_path / "dl" / FLATPAK_NAME
+    bundle.parent.mkdir()
+    bundle.write_bytes(FLATPAK_BYTES)
+    (tmp_path / "data" / "flatpak.asset").write_bytes(FLATPAK_BYTES)
+    return repo_dir, bin_dir, bundle
+
+
+def test_verify_release_reports_flatpak_not_verified_by_default(tmp_path: Path) -> None:
+    repo_dir, bin_dir, _ = _setup_flatpak(tmp_path)
+
+    result = _run_verify_release(repo_dir, bin_dir)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Flatpak bundle: NOT verified" in result.stdout
+
+
+def test_verify_release_accepts_signed_local_flatpak(tmp_path: Path) -> None:
+    repo_dir, bin_dir, bundle = _setup_flatpak(tmp_path)
+
+    result = _run_verify_release(repo_dir, bin_dir, "--flatpak", str(bundle))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Valid Flatpak signatures: 2" in result.stdout
+    assert "NOT verified" not in result.stdout
+
+
+def test_verify_release_require_flatpak_downloads_release_asset(tmp_path: Path) -> None:
+    repo_dir, bin_dir, _ = _setup_flatpak(tmp_path)
+
+    result = _run_verify_release(repo_dir, bin_dir, "--require-flatpak")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Valid Flatpak signatures: 2" in result.stdout
+
+
+def test_verify_release_require_flatpak_rejects_tampered_download(
+    tmp_path: Path,
+) -> None:
+    repo_dir, bin_dir, _ = _setup_flatpak(tmp_path)
+    (tmp_path / "data" / "flatpak.asset").write_bytes(b"tampered\n")
+
+    result = _run_verify_release(repo_dir, bin_dir, "--require-flatpak")
+
+    assert result.returncode != 0
+    assert (
+        "Insufficient valid Flatpak signatures. Required: 2, Found: 0" in result.stdout
+    )
+
+
+def test_verify_release_require_flatpak_fails_when_asset_missing(
+    tmp_path: Path,
+) -> None:
+    repo_dir, bin_dir, _ = _setup_flatpak(tmp_path)
+    (tmp_path / "data" / "flatpak.asset").unlink()
+
+    result = _run_verify_release(repo_dir, bin_dir, "--require-flatpak")
+
+    assert result.returncode != 0
+    assert "Failed to download Flatpak bundle" in result.stdout
+
+
+def test_verify_release_flatpak_missing_file_fails(tmp_path: Path) -> None:
+    repo_dir, bin_dir, bundle = _setup_flatpak(tmp_path)
+    bundle.unlink()
+
+    result = _run_verify_release(repo_dir, bin_dir, "--flatpak", str(bundle))
+
+    assert result.returncode != 0
+    assert "Cannot read Flatpak bundle" in result.stdout
+
+
+def test_verify_release_flatpak_changed_bundle_fails(tmp_path: Path) -> None:
+    repo_dir, bin_dir, bundle = _setup_flatpak(tmp_path)
+    bundle.write_bytes(FLATPAK_BYTES + b"x")
+
+    result = _run_verify_release(repo_dir, bin_dir, "--flatpak", str(bundle))
+
+    assert result.returncode != 0
+    assert (
+        "Insufficient valid Flatpak signatures. Required: 2, Found: 0" in result.stdout
+    )
+
+
+def test_verify_release_flatpak_requires_exact_asset_name(tmp_path: Path) -> None:
+    repo_dir, bin_dir, bundle = _setup_flatpak(tmp_path)
+    renamed = bundle.with_name("org.joinmarketng.JamNG-1.2.4-x86_64.flatpak")
+    renamed.write_bytes(FLATPAK_BYTES)
+
+    result = _run_verify_release(repo_dir, bin_dir, "--flatpak", str(renamed))
+
+    assert result.returncode != 0
+    assert f"Flatpak bundle must be named {FLATPAK_NAME}" in result.stdout
+
+
+def test_verify_release_flatpak_signature_over_other_name_fails(tmp_path: Path) -> None:
+    repo_dir, bin_dir, bundle = _setup_flatpak(
+        tmp_path,
+        signed_statement=_flatpak_statement(
+            FLATPAK_BYTES, "org.joinmarketng.JamNG-1.2.4-x86_64.flatpak"
+        ),
+    )
+
+    result = _run_verify_release(repo_dir, bin_dir, "--flatpak", str(bundle))
+
+    assert result.returncode != 0
+    assert "Found: 0" in result.stdout
+
+
+def test_verify_release_flatpak_quorum_needs_distinct_trusted_signers(
+    tmp_path: Path,
+) -> None:
+    repo_dir, bin_dir, bundle = _setup_flatpak(tmp_path, signers=(TEST_FINGERPRINT,))
+    sigs = repo_dir / "signatures" / "1.2.3"
+    bound = hashlib.sha256(_flatpak_statement(FLATPAK_BYTES).encode()).hexdigest()
+    (sigs / f"{SECOND_FINGERPRINT}.flatpak.sig").write_text(
+        f"GOODSIG {SECOND_FINGERPRINT} {'B' * 40} {bound}\n"
+    )
+    (sigs / f"{'C' * 40}.flatpak.sig").write_text(
+        f"GOODSIG {'C' * 40} {'C' * 40} {bound}\n"
+    )
+
+    result = _run_verify_release(repo_dir, bin_dir, "--flatpak", str(bundle))
+
+    assert result.returncode != 0
+    assert (
+        "Insufficient valid Flatpak signatures. Required: 2, Found: 1" in result.stdout
+    )
+
+
+def test_verify_release_flatpak_ignores_manifest_signatures(tmp_path: Path) -> None:
+    repo_dir, bin_dir, bundle = _setup_flatpak(tmp_path, signers=())
+
+    result = _run_verify_release(repo_dir, bin_dir, "--flatpak", str(bundle))
+
+    assert result.returncode != 0
+    assert (
+        "Insufficient valid Flatpak signatures. Required: 2, Found: 0" in result.stdout
+    )
+
+
+def test_verify_release_flatpak_rejects_skip_signatures(tmp_path: Path) -> None:
+    repo_dir, bin_dir, bundle = _setup_flatpak(tmp_path)
+
+    for args in (
+        ("--flatpak", str(bundle), "--skip-signatures"),
+        ("--require-flatpak", "--skip-signatures"),
+    ):
+        result = _run_verify_release(repo_dir, bin_dir, *args)
+        assert result.returncode != 0
+        assert "cannot be combined with --skip-signatures" in result.stdout

@@ -5,7 +5,7 @@ name: Promote Release
 # update check) until the trusted signature quorum lands on main. This
 # workflow runs on every signature push, verifies each pending pre-release
 # with scripts/verify-release.sh (manifest signature quorum, local-manifest
-# layer cross-check, registry digests, installer signature quorum, and the
+# layer cross-check, registry digests, installer and Flatpak signature quorums, and the
 # installer asset matching the release commit), and promotes releases that
 # pass to the published latest release.
 #
@@ -88,7 +88,7 @@ jobs:
             fi
 
             echo "=== Verifying signature quorum for $version ==="
-            if ! ./scripts/verify-release.sh "$version" --require-installer; then
+            if ! ./scripts/verify-release.sh "$version" --require-installer --require-flatpak; then
               echo "$version: verification incomplete; leaving as pre-release."
               continue
             fi

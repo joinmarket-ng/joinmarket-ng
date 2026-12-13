@@ -104,5 +104,4 @@ jobs:
         run: |
           VERSION=${{ steps.get_version.outputs.version }}
           gh release upload "${VERSION}" \
-            "org.joinmarketng.JamNG-${VERSION}-${{ matrix.arch }}.flatpak" \
-            --clobber
+            "org.joinmarketng.JamNG-${VERSION}-${{ matrix.arch }}.flatpak"

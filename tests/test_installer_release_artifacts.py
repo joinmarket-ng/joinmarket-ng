@@ -66,7 +66,7 @@ def test_deduplicated_manifest_signatures_work_with_existing_consumers(
     scripts_dir.mkdir(parents=True)
     pubkeys_dir.mkdir(parents=True)
     bin_dir.mkdir()
-    for name in ("sign-release.sh", "verify-release.sh"):
+    for name in ("sign-release.sh", "verify-release.sh", "sign-flatpak.sh"):
         shutil.copy2(REPO_ROOT / "scripts" / name, scripts_dir / name)
     shutil.copy2(REPO_ROOT / "install.sh", repo_dir / "install.sh")
     run_git(repo_dir, "init", "--initial-branch=main")
@@ -160,7 +160,16 @@ def test_deduplicated_manifest_signatures_work_with_existing_consumers(
     write_executable(
         bin_dir / "docker", "#!/usr/bin/env bash\nprintf '%s' raw-manifest\n"
     )
+    bundle = tmp_path / "org.joinmarketng.JamNG-1.2.3-x86_64.flatpak"
+    bundle.write_bytes(b"reviewed bundle")
     for fingerprint in fingerprints:
+        run(
+            "bash",
+            str(scripts_dir / "sign-flatpak.sh"),
+            "1.2.3",
+            fingerprint,
+            str(bundle),
+        )
         run(
             "bash",
             str(scripts_dir / "sign-release.sh"),
@@ -181,6 +190,18 @@ def test_deduplicated_manifest_signatures_work_with_existing_consumers(
     )
     assert "Valid signatures: 2" in result.stdout
     assert "Valid installer signatures: 2" in result.stdout
+    verify_bundle = (
+        "bash",
+        str(scripts_dir / "verify-release.sh"),
+        "1.2.3",
+        "--flatpak",
+        str(bundle),
+    )
+    assert "Valid Flatpak signatures: 2" in run(*verify_bundle).stdout
+    bundle.write_bytes(b"changed bundle")
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        run(*verify_bundle)
+    assert "Insufficient valid Flatpak signatures" in failure.value.stdout
     result = run(
         "bash",
         "-c",

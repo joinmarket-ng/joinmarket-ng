@@ -8,13 +8,27 @@ For a browser interface, use the upstream [JAM project](https://github.com/joinm
 
 ## Build and install
 
-Download the `.flatpak` bundle from the
-[release page](https://github.com/joinmarket-ng/joinmarket-ng/releases), then install
-that local file (replace the placeholder with its path):
+Download the x86_64 bundle from the
+[release page](https://github.com/joinmarket-ng/joinmarket-ng/releases). From a
+trusted checkout of `main` containing the release signatures, verify that exact
+file before installing it. Replace `X.Y.Z` with the release version:
 
 ```bash
-flatpak install --user /path/to/release.flatpak
+version=X.Y.Z
+bundle="$HOME/Downloads/org.joinmarketng.JamNG-${version}-x86_64.flatpak"
+./scripts/verify-release.sh "$version" --flatpak "$bundle" &&
+    flatpak install --user "$bundle"
 ```
+
+Do not install an unverified bundle. Older bundles without separate Flatpak
+signatures cannot be verified this way. Manifest and installer signatures
+alone do not authenticate the bundle.
+
+Release signers: independently check the x86_64 bundle from the tagged CI build
+against the release asset before signing. Docker reproduction does not verify its
+contents. Run `./scripts/sign-flatpak.sh VERSION PRIMARY_FINGERPRINT REVIEWED_BUNDLE`
+and commit the resulting signature. Each signature covers the SHA-256 digest
+and versioned filename. A changed bundle needs a new quorum.
 
 Or, from a source checkout with `flatpak-builder` installed:
 

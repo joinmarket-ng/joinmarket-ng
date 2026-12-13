@@ -10,6 +10,7 @@
 # Usage:
 #   ./scripts/verify-release.sh <version>
 #   ./scripts/verify-release.sh <version> --reproduce
+#   ./scripts/verify-release.sh <version> --flatpak <bundle>
 #
 # Requirements:
 #   - gpg (GnuPG)
@@ -92,6 +93,16 @@ verify_signer() {
     ' <<< "$status"
 }
 
+sha256_of_file() {
+    if command -v sha256sum &> /dev/null; then
+        sha256sum < "$1" | awk '{print $1}'
+    elif command -v shasum &> /dev/null; then
+        shasum -a 256 < "$1" | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
 section_image_name() {
     local section="$1"
     section="${section%-amd64-layers}"
@@ -128,6 +139,11 @@ Options:
   --min-sigs N        Require at least N valid signatures (default: 2)
   --require-installer Fail when the release has no install.sh asset
                       (default: warn and skip for historical releases)
+  --flatpak FILE      Verify a local Flatpak bundle against the release signatures.
+                      FILE must be named org.joinmarketng.JamNG-<version>-x86_64.flatpak
+  --require-flatpak   Fail unless the Flatpak bundle is verified; downloads the
+                      release asset when --flatpak is not given
+                      (default: Flatpak is reported as NOT verified)
   --skip-signatures   Skip GPG signature verification (for testing reproducibility)
   --help              Show this help message
 
@@ -142,6 +158,7 @@ Examples:
   $(basename "$0") 1.0.0
   $(basename "$0") 1.0.0 --reproduce
   $(basename "$0") 1.0.0 --min-sigs 2
+  $(basename "$0") 1.0.0 --flatpak ~/Downloads/org.joinmarketng.JamNG-1.0.0-x86_64.flatpak
 EOF
     exit 1
 }
@@ -152,6 +169,8 @@ REPRODUCE=false
 MIN_SIGS=2
 SKIP_SIGNATURES=false
 REQUIRE_INSTALLER=false
+FLATPAK_FILE=""
+REQUIRE_FLATPAK=false
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -165,6 +184,18 @@ while [[ $# -gt 0 ]]; do
             ;;
         --require-installer)
             REQUIRE_INSTALLER=true
+            shift
+            ;;
+        --flatpak)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                log_error "--flatpak requires a bundle path"
+                usage
+            fi
+            FLATPAK_FILE="$2"
+            shift 2
+            ;;
+        --require-flatpak)
+            REQUIRE_FLATPAK=true
             shift
             ;;
         --skip-signatures)
@@ -189,6 +220,28 @@ done
 if [[ -z "$VERSION" ]]; then
     log_error "Version is required"
     usage
+fi
+
+FLATPAK_NAME="org.joinmarketng.JamNG-${VERSION}-x86_64.flatpak"
+FLATPAK_REQUESTED=false
+if [[ -n "$FLATPAK_FILE" || "$REQUIRE_FLATPAK" == true ]]; then
+    FLATPAK_REQUESTED=true
+fi
+
+if [[ "$FLATPAK_REQUESTED" == true && "$SKIP_SIGNATURES" == true ]]; then
+    log_error "Flatpak verification cannot be combined with --skip-signatures"
+    exit 1
+fi
+
+if [[ -n "$FLATPAK_FILE" ]]; then
+    if [[ "$(basename "$FLATPAK_FILE")" != "$FLATPAK_NAME" ]]; then
+        log_error "Flatpak bundle must be named $FLATPAK_NAME"
+        exit 1
+    fi
+    if [[ ! -f "$FLATPAK_FILE" || ! -r "$FLATPAK_FILE" ]]; then
+        log_error "Cannot read Flatpak bundle: $FLATPAK_FILE"
+        exit 1
+    fi
 fi
 
 # Check for jq (required for all operations now)
@@ -448,6 +501,60 @@ if [[ "$SKIP_SIGNATURES" != true ]]; then
 fi
 
 # =============================================================================
+# Step 2c: Verify Flatpak bundle signatures
+# =============================================================================
+# Signers attest the bundle by signing a canonical text statement binding the
+# bundle SHA-256 to its release asset name. The statement is rebuilt locally;
+# the manifest signatures never count toward this quorum.
+FLATPAK_SIGS=0
+FLATPAK_SIGNERS=()
+FLATPAK_CHECKED=false
+
+if [[ "$FLATPAK_REQUESTED" == true ]]; then
+    if [[ -z "$FLATPAK_FILE" ]]; then
+        FLATPAK_FILE="$WORK_DIR/$FLATPAK_NAME"
+        FLATPAK_URL="https://github.com/${REPO}/releases/download/${VERSION}/${FLATPAK_NAME}"
+        log_info "Downloading Flatpak bundle..."
+        if ! download_release_asset "$FLATPAK_URL" "$FLATPAK_FILE"; then
+            log_error "Failed to download Flatpak bundle from $FLATPAK_URL"
+            exit 1
+        fi
+    fi
+
+    log_info "Checking Flatpak signatures..."
+    if ! flatpak_sha=$(sha256_of_file "$FLATPAK_FILE") || [[ ! "$flatpak_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        log_error "Could not compute SHA-256 of $FLATPAK_FILE (need sha256sum or shasum)"
+        exit 1
+    fi
+
+    FLATPAK_STATEMENT="$WORK_DIR/flatpak-statement.txt"
+    printf '%s  %s\n' "$flatpak_sha" "$FLATPAK_NAME" > "$FLATPAK_STATEMENT"
+
+    for fingerprint in "${TRUSTED_FINGERPRINTS[@]}"; do
+        sig_file="$SIG_DIR/$fingerprint.flatpak.sig"
+        [[ -f "$sig_file" ]] || continue
+        log_info "Verifying Flatpak signature from $fingerprint..."
+
+        if verify_signer "$fingerprint" "$sig_file" "$FLATPAK_STATEMENT"; then
+            log_info "Valid Flatpak signature from $fingerprint"
+            FLATPAK_SIGS=$((FLATPAK_SIGS + 1))
+            FLATPAK_SIGNERS+=("$fingerprint")
+        else
+            log_warn "Invalid Flatpak signature from $fingerprint"
+        fi
+    done
+
+    log_info "Valid Flatpak signatures: $FLATPAK_SIGS"
+
+    if [[ $FLATPAK_SIGS -lt $MIN_SIGS ]]; then
+        log_error "Insufficient valid Flatpak signatures. Required: $MIN_SIGS, Found: $FLATPAK_SIGS"
+        log_error "The Flatpak bundle has not been verified by enough trusted parties."
+        exit 1
+    fi
+    FLATPAK_CHECKED=true
+fi
+
+# =============================================================================
 # Step 3: Verify Docker image digests from registry
 # =============================================================================
 log_info "Verifying Docker image manifest digests from registry..."
@@ -693,6 +800,16 @@ else
     else
         echo "Installer signature verification: SKIPPED (no install.sh asset)"
     fi
+    if [[ "$FLATPAK_CHECKED" == true ]]; then
+        echo "Valid Flatpak signatures: $FLATPAK_SIGS"
+        echo "Flatpak signers:"
+        for signer in "${FLATPAK_SIGNERS[@]}"; do
+            echo "  - $signer"
+        done
+    fi
+fi
+if [[ "$FLATPAK_CHECKED" != true ]]; then
+    echo "Flatpak bundle: NOT verified (use --flatpak FILE or --require-flatpak)"
 fi
 echo "Digest verification: PASSED"
 if [[ "$REPRODUCE" == true ]]; then
