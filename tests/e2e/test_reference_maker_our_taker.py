@@ -1040,8 +1040,15 @@ async def test_rounded_fees_are_accepted_by_current_reference_makers(
     compose_file = reference_maker_services["compose_file"]
     destination = await _prepare_taker_environment(compose_file)
 
+    # Fee compatibility does not depend on how !auth is routed, so avoid racing
+    # direct onion handshakes; the routing tests cover the default policy.
     result = _run_taker_cmd(
-        _build_taker_docker_cmd(compose_file, destination, round_up_cj_fees=True)
+        _build_taker_docker_cmd(
+            compose_file,
+            destination,
+            round_up_cj_fees=True,
+            extra_env={"TAKER__BARE_PUBKEY_POLICY": "allow"},
+        )
     )
     output, _output_lower, has_success = _analyze_taker_output(result)
 
