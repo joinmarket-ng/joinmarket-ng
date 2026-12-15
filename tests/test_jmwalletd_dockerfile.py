@@ -25,7 +25,7 @@ RELEASE_SCRIPTS = (
     REPO_ROOT / "scripts" / "verify-release.sh",
 )
 STANDALONE_NG_IMAGE = "ghcr.io/joinmarket-webui/jam-dev-standalone-ng:master"
-JAM_DOCKER_COMMIT = "47584c71fc58fbc7cb325281d3c51a8c82e7e6e2"
+JAM_DOCKER_COMMIT = "35822ecd08829cdee9b531557167eb06640e7b84"
 STANDALONE_NG_CONTEXT = f"https://github.com/joinmarket-webui/jam-docker.git#{JAM_DOCKER_COMMIT}:standalone-ng"
 JAM_REPO_REF = "v2.0.0-beta.4"
 
