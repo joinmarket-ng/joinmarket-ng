@@ -203,7 +203,9 @@ commit the resulting changes manually before bumping the version:
 `scripts/update-deps.sh` also advances the maintained `python-bitcointx` release
 wheel URL and SHA-256 pin everywhere it is referenced before regenerating locks.
 Its default and `--dev-only` modes regenerate both documentation and security-tool
-locks. The security input allows newer `pip-audit` versions, while its generated
+locks. Images and the installer install several component locks together, so each
+component lock is constrained by the locks compiled before it (starting with
+`jmcore`). A compile failure there means two components need incompatible versions. The security input allows newer `pip-audit` versions, while its generated
 lock keeps exact versions and hashes for reproducible CI installations.
 
 From the repository root, in an activated development environment:
