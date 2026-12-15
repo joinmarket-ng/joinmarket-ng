@@ -22,7 +22,7 @@ Install and enable [prek](https://github.com/j178/prek) to run checks automatica
 
 ```bash
 pip install prek
-prek install
+prek install -t pre-commit -t commit-msg
 ```
 
 Run all checks manually:
