@@ -34,6 +34,7 @@ _jm_taker() {
             '--destination=[Destination address (or '\''INTERNAL'\'' for next mixdepth)]: :' \
             '--mixdepth=[Source mixdepth (default 0; with --select-utxos, derived from the selection unless set explicitly; --input-utxo entries must belong to this mixdepth)]: :' \
             '--counterparties=[Number of makers]: :' \
+            '--max-maker-replacement-attempts=[Attempts to replace failed makers per phase (0 disables replacement)]: :' \
             '--mnemonic-file=[Path to mnemonic file]:file:_files' \
             '--prompt-bip39-passphrase[Prompt for BIP39 passphrase interactively]' \
             '--network=[Protocol network for handshakes]:choice:(mainnet testnet signet regtest)' \
