@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import sys
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 
 import typer
@@ -79,12 +80,16 @@ def _import_app(import_path: str) -> typer.Typer:
     return getattr(mod, attr)
 
 
-def _extract_params(params: list) -> list[ParamInfo]:
-    """Extract parameter metadata from Click parameter list.
+def _choice_str(choice: object) -> str:
+    return str(choice.value) if isinstance(choice, Enum) else str(choice)
 
-    Note: typer >= 0.16 vendors click as ``typer._click``, so ``isinstance``
-    checks against the installed ``click`` package fail. Use the stable
-    ``param_type_name`` attribute instead (present in both click flavors).
+
+def _extract_params(params: list) -> list[ParamInfo]:
+    """Extract parameter metadata from Typer parameter list.
+
+    Typer vendors click as ``typer._click`` and describes value types with
+    ``type_descriptor`` instead of click ``ParamType`` objects, so this relies
+    on ``param_type_name`` and the descriptor rather than ``isinstance`` checks.
     """
     result: list[ParamInfo] = []
     for p in params:
@@ -94,14 +99,10 @@ def _extract_params(params: list) -> list[ParamInfo]:
         if p.name in ("install_completion", "show_completion"):
             continue
 
-        choices: list[str] = []
-        if hasattr(p.type, "choices"):
-            choices = list(p.type.choices)
-
-        is_path = (
-            "Path" in type(p.type).__name__ or "path" in type(p.type).__name__.lower()
-        )
-        is_dir = is_path and getattr(p.type, "file_okay", True) is False
+        desc = p.type_descriptor
+        choices = [_choice_str(c) for c in desc.choices or ()]
+        is_path = desc.is_path
+        is_dir = is_path and desc.path_type == "dir"
 
         help_text = getattr(p, "help", "") or ""
         # Truncate multi-line help to first line for completion descriptions
@@ -374,7 +375,7 @@ def generate_bash(cli: CLIInfo) -> str:
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(
         description="Generate static shell completions for JoinMarket CLIs",
     )
@@ -401,12 +402,14 @@ def main() -> None:
         "zsh": (generate_zsh, ".zsh"),
     }
 
+    failed: list[str] = []
     for cli_name, import_path in CLI_APPS.items():
         print(f"Introspecting {cli_name} ({import_path})...")
         try:
             cli = introspect_cli(cli_name, import_path)
         except Exception as e:
             print(f"  ERROR: {e}", file=sys.stderr)
+            failed.append(cli_name)
             continue
 
         cmd_count = len(cli.commands) if cli.commands else 1
@@ -424,11 +427,19 @@ def main() -> None:
             out_file.write_text(content)
             print(f"  Wrote {out_file}")
 
+    if failed:
+        print(
+            f"\nFailed to generate completions for: {', '.join(failed)}",
+            file=sys.stderr,
+        )
+        return 1
+
     print(f"\nDone. Files written to {out_dir}/")
     print("Source these files in your shell config, or install via:")
     print("  source <(cat completions/*.bash)  # bash")
     print("  fpath=(completions $fpath); autoload -Uz compinit && compinit  # zsh")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
