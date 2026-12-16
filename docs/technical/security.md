@@ -143,6 +143,7 @@ changing private transaction message sizes or signed-input lock policy:
 | Feature metadata | 128 UTF-8 bytes per identifier; directory admission also retains 32 keys and 64 characters per identifier |
 | Watcher bond caches | 4,096 positive entries and 4,096 short-lived retry entries |
 | Watcher mempool verification | At most 256 claims per update, five concurrent lookups, 60-second retry cooldown |
+| Notification deliveries | 32 queued or in flight per process, retries included; excess notifications are dropped |
 
 Excess public broadcasts are dropped. While fetching a peerlist or orderbook, a
 client also drops relayed traffic beyond its buffer and collection limits, so any

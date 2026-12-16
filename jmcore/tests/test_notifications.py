@@ -7,7 +7,9 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -22,6 +24,7 @@ from jmcore._notification_worker import (
     _sanitize_worker_diagnostic,
 )
 from jmcore.notifications import (
+    _MAX_PENDING_NOTIFICATIONS,
     NotificationConfig,
     NotificationPriority,
     Notifier,
@@ -2506,3 +2509,131 @@ class TestNotificationRetry:
         # 1 initial + 2 retries = 3 calls, last one succeeded
         assert len(worker.calls) == 3
         assert len(notifier._retry_tasks) == 0
+
+
+class GatedNotificationWorker(RecordingNotificationWorker):
+    """Worker whose sends block until released, to build a delivery backlog."""
+
+    def __init__(self, fail: bool = False, raises: bool = False) -> None:
+        super().__init__()
+        self.gate = threading.Event()
+        self.gate.set()
+        self.fail = fail
+        self.raises = raises
+
+    def send(self, title: str, body: str, priority: str) -> NotificationWorkerResult:
+        self.calls.append((title, body, priority))
+        self.gate.wait()
+        if self.raises:
+            raise RuntimeError("send exploded")
+        return NotificationWorkerResult(not self.fail)
+
+
+async def _wait_until(predicate: Callable[[], bool]) -> None:
+    for _ in range(500):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
+
+
+class TestNotificationBacklogBound:
+    """Queued plus in-flight deliveries are bounded per notifier."""
+
+    @staticmethod
+    def _config(**kwargs: Any) -> NotificationConfig:
+        return NotificationConfig(
+            enabled=True, urls=["gotify://host/token"], retry_enabled=False, **kwargs
+        )
+
+    @pytest.mark.asyncio
+    async def test_excess_sends_dropped_and_backlog_drains(self) -> None:
+        worker = GatedNotificationWorker()
+        notifier = Notifier(self._config(), worker_factory=worker)
+        assert await notifier._send("warmup", "body") is True
+        worker.calls.clear()
+        worker.gate.clear()
+
+        total = _MAX_PENDING_NOTIFICATIONS + 8
+        tasks = [asyncio.create_task(notifier._send(f"t{i}", "body")) for i in range(total)]
+        await _wait_until(lambda: sum(t.done() for t in tasks) == 8)
+
+        assert notifier._pending_deliveries == _MAX_PENDING_NOTIFICATIONS
+        assert all(t.result() is False for t in tasks if t.done())
+
+        worker.gate.set()
+        results = await asyncio.gather(*tasks)
+
+        assert results.count(True) == _MAX_PENDING_NOTIFICATIONS
+        assert len(worker.calls) == _MAX_PENDING_NOTIFICATIONS
+        assert notifier._pending_deliveries == 0
+
+    @pytest.mark.asyncio
+    async def test_dropped_send_schedules_no_retry(self) -> None:
+        config = NotificationConfig(enabled=True, urls=["gotify://host/token"], retry_enabled=True)
+        notifier = Notifier(config, worker_factory=GatedNotificationWorker())
+        assert await notifier._send("warmup", "body") is True
+        notifier._pending_deliveries = _MAX_PENDING_NOTIFICATIONS
+
+        assert await notifier._send("dropped", "body") is False
+
+        assert len(notifier._retry_tasks) == 0
+        assert notifier._pending_deliveries == _MAX_PENDING_NOTIFICATIONS
+
+    @pytest.mark.asyncio
+    async def test_try_send_respects_cap_for_retries(self) -> None:
+        worker = GatedNotificationWorker()
+        notifier = Notifier(self._config(), worker_factory=worker)
+        assert await notifier._send("warmup", "body") is True
+        worker.calls.clear()
+        notifier._pending_deliveries = _MAX_PENDING_NOTIFICATIONS
+
+        assert await notifier._try_send("retry", "body") is False
+        assert worker.calls == []
+
+    @pytest.mark.asyncio
+    async def test_retry_tasks_bounded(self) -> None:
+        config = NotificationConfig(enabled=True, urls=["gotify://host/token"], retry_enabled=True)
+        notifier = Notifier(config, worker_factory=GatedNotificationWorker(fail=True))
+
+        async def hang(_delay: float) -> None:
+            await asyncio.Event().wait()
+
+        with patch("jmcore.notifications.asyncio.sleep", hang):
+            for i in range(_MAX_PENDING_NOTIFICATIONS + 10):
+                assert await notifier._send(f"t{i}", "body") is False
+            assert len(notifier._retry_tasks) == _MAX_PENDING_NOTIFICATIONS
+            notifier.close()
+
+    @pytest.mark.asyncio
+    async def test_failed_send_releases_slot(self) -> None:
+        notifier = Notifier(self._config(), worker_factory=GatedNotificationWorker(raises=True))
+
+        assert await notifier._send("boom", "body") is False
+
+        assert notifier._pending_deliveries == 0
+
+    @pytest.mark.asyncio
+    async def test_cancelled_send_releases_slot(self) -> None:
+        worker = GatedNotificationWorker()
+        notifier = Notifier(self._config(), worker_factory=worker)
+        assert await notifier._send("warmup", "body") is True
+        worker.gate.clear()
+
+        task = asyncio.create_task(notifier._send("cancel", "body"))
+        await _wait_until(lambda: notifier._pending_deliveries == 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        worker.gate.set()
+        assert notifier._pending_deliveries == 0
+
+    @pytest.mark.asyncio
+    async def test_disabled_notifier_is_noop(self) -> None:
+        notifier = Notifier(NotificationConfig(enabled=False))
+
+        assert await notifier._send("title", "body") is False
+
+        assert notifier._pending_deliveries == 0
+        assert notifier._dropped_notifications == 0

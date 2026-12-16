@@ -139,6 +139,9 @@ _BARE_NUMBER_RE = re.compile(r"(?<![\w:])(?<!\d\.)\d+(?:[,_]\d+)*(?:\.\d+)?(?!\w
 # Shorter numbers are kept: they are counts or indices, not amounts worth hiding.
 _MIN_HIDDEN_BARE_DIGITS = 3
 
+_MAX_PENDING_NOTIFICATIONS = 32
+_DROP_WARNING_INTERVAL = 100
+
 
 def _hide_bare_amount(match: re.Match[str]) -> str:
     token = match.group()
@@ -717,6 +720,19 @@ class Notifier:
         self._lock = asyncio.Lock()
         self._worker_send_lock = asyncio.Lock()
         self._retry_tasks: set[asyncio.Task[None]] = set()
+        self._pending_deliveries = 0
+        self._dropped_notifications = 0
+
+    def _record_drop(self, title: str) -> None:
+        """Count a notification dropped because the delivery backlog is full."""
+        self._dropped_notifications += 1
+        if self._dropped_notifications % _DROP_WARNING_INTERVAL == 1:
+            logger.warning(
+                f"Notification backlog full ({_MAX_PENDING_NOTIFICATIONS}), dropping: {title} "
+                f"({self._dropped_notifications} dropped so far)"
+            )
+        else:
+            logger.debug(f"Notification backlog full, dropping: {title}")
 
     def _prepare_url(self, url: str) -> str:
         """Apply global Apprise URL parameters derived from the configuration.
@@ -832,8 +848,16 @@ class Notifier:
         if not await self._ensure_initialized():
             return False
 
+        if self._pending_deliveries >= _MAX_PENDING_NOTIFICATIONS:
+            self._record_drop(title)
+            return False
+
         result = await self._try_send(title, body, priority)
-        if not result and self.config.retry_enabled:
+        if (
+            not result
+            and self.config.retry_enabled
+            and len(self._retry_tasks) < _MAX_PENDING_NOTIFICATIONS
+        ):
             self._schedule_retry(title, body, priority)
         return result
 
@@ -860,6 +884,11 @@ class Notifier:
         # At this point, the isolated delivery worker is guaranteed to be ready.
         assert self._worker is not None
         worker = self._worker
+
+        if self._pending_deliveries >= _MAX_PENDING_NOTIFICATIONS:
+            self._record_drop(title)
+            return False
+        self._pending_deliveries += 1
 
         try:
             # Build title: "JoinMarket NG (Maker): Title" or "JoinMarket NG: Title" if no component
@@ -904,6 +933,8 @@ class Notifier:
         except Exception:
             logger.warning("Failed to send notification")
             return False
+        finally:
+            self._pending_deliveries -= 1
 
     def close(self) -> None:
         """Stop retries and release the isolated Apprise worker."""
