@@ -13,6 +13,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
@@ -1125,6 +1126,20 @@ def choose_sweep_orders(
     return result, cj_amount, total_fee
 
 
+@dataclass(frozen=True)
+class MakerChoice:
+    """One maker offered by the interactive maker picker.
+
+    ``offer`` is the maker's cheapest eligible offer for the CoinJoin amount,
+    and ``fee`` is what that offer would charge for it.
+    """
+
+    nick: str
+    offer: Offer
+    fee: int
+    bond_key: str | None
+
+
 class OrderbookManager:
     """Manages orderbook state and maker selection."""
 
@@ -1289,6 +1304,45 @@ class OrderbookManager:
                     "or a fidelity bond shared with another chosen maker)"
                 )
         return reasons
+
+    def selectable_makers(
+        self,
+        cj_amount: int,
+        required_features: set[str] | None = None,
+    ) -> list[MakerChoice]:
+        """List the makers the user can pick for a CoinJoin of ``cj_amount``.
+
+        Applies the same offer filters as the automatic selection (amount
+        range, fee limits, required features, quantized fees, the bondless
+        zero-fee rule) and skips this wallet's own nicks. Ignored makers are
+        kept: a manual choice overrides them, as with ``--maker``. Each maker
+        appears once, with its cheapest eligible offer. The list is sorted by
+        fidelity bond value (highest first), then by fee (lowest first).
+        """
+        eligible = filter_offers(
+            offers=self.offers,
+            cj_amount=cj_amount,
+            max_cj_fee=self.max_cj_fee,
+            ignored_makers=self.own_wallet_nicks,
+            required_features=required_features,
+            require_quantized_cj_fees=self.require_quantized_cj_fees,
+            round_up_cj_fees=self.round_up_cj_fees,
+        )
+        if self.bondless_require_zero_fee:
+            eligible = [
+                o for o in eligible if o.fidelity_bond_value > 0 or not _is_nonzero_cj_fee(o)
+            ]
+        choices = [
+            MakerChoice(
+                nick=offer.counterparty,
+                offer=offer,
+                fee=calculate_cj_fee(offer, cj_amount, self.round_up_cj_fees),
+                bond_key=_bond_key(offer),
+            )
+            for offer in dedupe_offers_by_maker(eligible, cj_amount, self.round_up_cj_fees)
+        ]
+        choices.sort(key=lambda c: (-c.offer.fidelity_bond_value, c.fee, c.nick))
+        return choices
 
     def select_makers(
         self,

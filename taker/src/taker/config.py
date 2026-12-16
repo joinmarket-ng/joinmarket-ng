@@ -313,6 +313,10 @@ class TakerConfig(WalletConfig):
         default=False,
         description="Interactively select UTXOs before CoinJoin (CLI only)",
     )
+    select_makers: bool = Field(
+        default=False,
+        description="Interactively select makers after fetching the orderbook (CLI only)",
+    )
 
     # Wallet rescan configuration
     rescan_interval_sec: int = Field(
