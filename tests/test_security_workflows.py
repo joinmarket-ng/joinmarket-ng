@@ -240,11 +240,26 @@ def test_create_release_uses_explicit_repository_context_and_existing_tag() -> N
 
     assert create_release["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert create_release["env"]["GH_REPO"] == "${{ github.repository }}"
-    assert (
-        'gh release create "${{ needs.prepare.outputs.version }}"'
-        in create_release["run"]
-    )
+    assert create_release["env"]["VERSION"] == "${{ needs.prepare.outputs.version }}"
+    assert 'gh release create "$VERSION"' in create_release["run"]
     assert "--verify-tag" in create_release["run"]
+
+
+def test_release_shell_steps_receive_values_only_through_environment() -> None:
+    """Release notes and version strings must stay data. A workflow expression
+    inside ``run`` is substituted into the script before the shell parses it,
+    so CHANGELOG text could otherwise run in a job with write permissions."""
+    for name in ("release.yaml", "promote-release.yaml"):
+        for job_name, job in _workflow(name)["jobs"].items():
+            for step in job.get("steps", []):
+                assert "${{" not in step.get("run", ""), (
+                    name,
+                    job_name,
+                    step.get("name"),
+                )
+
+    prepare = _workflow("release.yaml")["jobs"]["prepare"]
+    assert set(prepare["outputs"]) == {"version"}
 
 
 def test_releases_start_as_prereleases_awaiting_signature_quorum() -> None:
