@@ -71,6 +71,16 @@ class TestTokenBucket:
         bucket.reset()
         assert bucket.tokens == 10.0
 
+    def test_reserve_keeps_tokens_after_charge(self) -> None:
+        """A reserve rejects charges that would leave fewer tokens than the reserve."""
+        bucket = TokenBucket(capacity=10, refill_rate=0.0)
+        assert bucket.consume(5, reserve=5)
+        assert bucket.tokens == 5.0
+        assert not bucket.consume(1, reserve=5)
+        assert bucket.tokens == 5.0
+        assert bucket.consume(5)
+        assert bucket.tokens == 0.0
+
 
 class TestRateLimiter:
     """Tests for RateLimiter class."""

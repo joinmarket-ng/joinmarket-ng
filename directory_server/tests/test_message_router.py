@@ -3,6 +3,7 @@ Tests for message router, focusing on failed send cleanup and offer tracking.
 """
 
 import asyncio
+import math
 
 import pytest
 from jmcore.models import MessageEnvelope, NetworkType, PeerInfo, PeerStatus
@@ -10,7 +11,7 @@ from jmcore.protocol import MessageType
 from jmcore.rate_limiter import TokenBucket
 from loguru import logger
 
-from directory_server.message_router import _MAX_OFFERS_PER_OWNER, MessageRouter
+from directory_server.message_router import _MAX_OFFERS_PER_OWNER, MessageRouter, _FanoutRate
 from directory_server.peer_registry import PeerRegistry
 
 
@@ -906,6 +907,148 @@ class TestPublicRoutingLimits:
         assert [peer_key for peer_key, _data in sent_messages] == [
             peer.nick for peer in sample_peers[1:]
         ]
+
+    def _fanout_setup(
+        self,
+        registry: PeerRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        sent_messages: list[tuple[str, bytes]],
+        tokens_in_message_units: int,
+        reserve_in_message_units: int,
+    ) -> tuple[MessageRouter, int]:
+        monkeypatch.setattr("directory_server.message_router.time.monotonic", lambda: 1000.0)
+
+        async def record_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+            sent_messages.append((peer_key, data))
+
+        router = MessageRouter(peer_registry=registry, send_callback=record_send)
+        cost = len(self._pubmsg("peer0").to_bytes()) * 4
+        monkeypatch.setattr(
+            "directory_server.message_router._PUBLIC_OUTGOING_RESERVE_BYTES",
+            reserve_in_message_units * cost,
+        )
+        router._public_outgoing_bucket = TokenBucket(
+            capacity=max(tokens_in_message_units, reserve_in_message_units) * cost,
+            refill_rate=0.0,
+        )
+        router._public_outgoing_bucket.tokens = float(tokens_in_message_units * cost)
+        return router, cost
+
+    @staticmethod
+    def _pubmsg(nick: str) -> MessageEnvelope:
+        return MessageEnvelope(
+            message_type=MessageType.PUBMSG, payload=f"{nick}!PUBLIC!bounded broadcast"
+        )
+
+    async def _broadcast_from(
+        self, router: MessageRouter, registry: PeerRegistry, nick: str
+    ) -> None:
+        connection_id = registry.get_connection_id(nick)
+        assert connection_id is not None
+        await router.route_message(self._pubmsg(nick), nick, connection_id)
+
+    def _mark_heavy(self, router: MessageRouter, registry: PeerRegistry, nicks: list[str]) -> None:
+        for nick in nicks:
+            connection_id = registry.get_connection_id(nick)
+            assert connection_id is not None
+            router._public_fanout_rates[(nick, connection_id)] = _FanoutRate(
+                rate=1.0, updated_at=1000.0
+            )
+
+    @pytest.mark.anyio
+    async def test_light_owner_forwards_below_reserve_while_heavy_owners_drop(
+        self, registry, sample_peers, monkeypatch
+    ):
+        sent_messages: list[tuple[str, bytes]] = []
+        router, cost = self._fanout_setup(
+            registry,
+            monkeypatch,
+            sent_messages,
+            tokens_in_message_units=3,
+            reserve_in_message_units=5,
+        )
+        self._mark_heavy(router, registry, ["peer0", "peer1", "peer2"])
+
+        await self._broadcast_from(router, registry, "peer0")
+        assert sent_messages == []
+
+        await self._broadcast_from(router, registry, "peer3")
+        assert sorted(peer_key for peer_key, _data in sent_messages) == [
+            "peer0",
+            "peer1",
+            "peer2",
+            "peer4",
+        ]
+        assert router._public_outgoing_bucket.tokens == 2 * cost
+
+    @pytest.mark.anyio
+    async def test_heavy_owner_cannot_draw_bucket_below_reserve(
+        self, registry, sample_peers, monkeypatch
+    ):
+        sent_messages: list[tuple[str, bytes]] = []
+        router, cost = self._fanout_setup(
+            registry,
+            monkeypatch,
+            sent_messages,
+            tokens_in_message_units=6,
+            reserve_in_message_units=5,
+        )
+        self._mark_heavy(router, registry, ["peer0", "peer1"])
+
+        await self._broadcast_from(router, registry, "peer0")
+        assert len(sent_messages) == 4
+        assert router._public_outgoing_bucket.tokens == 5 * cost
+
+        await self._broadcast_from(router, registry, "peer1")
+        assert len(sent_messages) == 4
+        assert router._public_outgoing_bucket.tokens == 5 * cost
+
+    @pytest.mark.anyio
+    async def test_single_sender_can_drain_bucket_fully(self, registry, sample_peers, monkeypatch):
+        sent_messages: list[tuple[str, bytes]] = []
+        router, cost = self._fanout_setup(
+            registry,
+            monkeypatch,
+            sent_messages,
+            tokens_in_message_units=2,
+            reserve_in_message_units=5,
+        )
+
+        for _ in range(3):
+            await self._broadcast_from(router, registry, "peer0")
+
+        assert len(sent_messages) == 2 * 4
+        assert router._public_outgoing_bucket.tokens == 0
+
+    @pytest.mark.anyio
+    async def test_fanout_tracker_is_removed_with_peer(self, registry, sample_peers, monkeypatch):
+        sent_messages: list[tuple[str, bytes]] = []
+        router, _cost = self._fanout_setup(
+            registry,
+            monkeypatch,
+            sent_messages,
+            tokens_in_message_units=10,
+            reserve_in_message_units=5,
+        )
+        await self._broadcast_from(router, registry, "peer0")
+        await self._broadcast_from(router, registry, "peer1")
+        await self._broadcast_from(router, registry, "peer2")
+        assert {owner[0] for owner in router._public_fanout_rates} == {"peer0", "peer1", "peer2"}
+
+        connection_id = registry.get_connection_id("peer0")
+        assert connection_id is not None
+        router.remove_peer_offers("peer0", connection_id)
+        router.remove_peer_offers("peer1")
+
+        assert {owner[0] for owner in router._public_fanout_rates} == {"peer2"}
+
+    def test_fanout_rate_decays_with_time(self):
+        rate = _FanoutRate(rate=600.0, updated_at=0.0)
+
+        assert rate.decayed(0.0) == 600.0
+        assert rate.decayed(60.0) == pytest.approx(600.0 / math.e)
+        rate.add(60.0, 6000)
+        assert rate.rate == pytest.approx(600.0 / math.e + 100.0)
 
     @pytest.mark.anyio
     async def test_private_messages_bypass_public_byte_budgets(self, registry, sample_peers):

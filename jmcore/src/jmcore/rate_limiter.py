@@ -57,9 +57,11 @@ class TokenBucket:
         self.tokens = float(self.capacity)
         self.last_refill = time.monotonic()
 
-    def consume(self, tokens: int = 1) -> bool:
+    def consume(self, tokens: int = 1, *, reserve: int = 0) -> bool:
         """
         Try to consume tokens. Returns True if successful, False if rate limited.
+
+        With a reserve, succeeds only if at least that many tokens remain after the charge.
         """
         now = time.monotonic()
         elapsed = now - self.last_refill
@@ -68,7 +70,7 @@ class TokenBucket:
         # Refill tokens based on elapsed time
         self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_rate)
 
-        if self.tokens >= tokens:
+        if self.tokens - tokens >= reserve:
             self.tokens -= tokens
             return True
         return False
