@@ -1001,6 +1001,20 @@ test.describe("fidelity bond certificate expiry", () => {
     }
   });
 
+  test("modal amount uses the first bond with an identical claim", async ({ page }) => {
+    const body = bondPayload(BOND_EXPIRY) as any;
+    body.fidelitybonds.push({ ...body.fidelitybonds[0], amount: 300_000_000 });
+    const server = await openChart(page, body);
+    try {
+      await page.locator(".bond-value-clickable").click();
+      await expect(page.locator("#bond-amount")).toHaveText(
+        "100,000,000 sats (1.00000000 BTC)",
+      );
+    } finally {
+      server.close();
+    }
+  });
+
   test("modal amount matches the complete script claim", async ({ page }) => {
     const body = bondPayload(BOND_EXPIRY) as any;
     body.fidelitybonds.unshift({

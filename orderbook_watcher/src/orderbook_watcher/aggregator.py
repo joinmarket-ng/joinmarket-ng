@@ -1251,28 +1251,45 @@ class OrderbookAggregator:
             offer.fidelity_bond_verified = None
             offer.fidelity_bond_verification_stale = False
 
-        for offer in orderbook.offers:
-            if offer.fidelity_bond_data:
-                matching_bonds = [
-                    bond
-                    for bond in orderbook.fidelity_bonds
-                    if bond.counterparty == offer.counterparty
-                    and bond.utxo_txid == offer.fidelity_bond_data.get("utxo_txid")
-                    and bond.utxo_vout == offer.fidelity_bond_data.get("utxo_vout")
-                    and bond.locktime == offer.fidelity_bond_data.get("locktime")
-                    and ((bond.fidelity_bond_data or {}).get("utxo_pub") or bond.script)
-                    == offer.fidelity_bond_data.get("utxo_pub")
-                ]
-                if matching_bonds and matching_bonds[0].bond_value is not None:
-                    offer.fidelity_bond_value = matching_bonds[0].bond_value
-                if matching_bonds:
-                    offer.fidelity_bond_verified = matching_bonds[0].verification_valid
-                    offer.fidelity_bond_verification_stale = matching_bonds[0].verification_stale
+        bonds_by_claim: dict[tuple[Any, ...], FidelityBond] = {}
+        bonds_by_counterparty: dict[str, list[FidelityBond]] = {}
+        for bond in orderbook.fidelity_bonds:
+            bonds_by_counterparty.setdefault(bond.counterparty, []).append(bond)
+            claim = (
+                bond.counterparty,
+                bond.utxo_txid,
+                bond.utxo_vout,
+                bond.locktime,
+                (bond.fidelity_bond_data or {}).get("utxo_pub") or bond.script,
+            )
+            try:
+                bonds_by_claim.setdefault(claim, bond)
+            except TypeError:
                 continue
 
-            matching_bonds = [
-                bond for bond in orderbook.fidelity_bonds if bond.counterparty == offer.counterparty
-            ]
+        for offer in orderbook.offers:
+            if offer.fidelity_bond_data:
+                data = offer.fidelity_bond_data
+                try:
+                    linked = bonds_by_claim.get(
+                        (
+                            offer.counterparty,
+                            data.get("utxo_txid"),
+                            data.get("utxo_vout"),
+                            data.get("locktime"),
+                            data.get("utxo_pub"),
+                        )
+                    )
+                except TypeError:
+                    linked = None
+                if linked is not None:
+                    if linked.bond_value is not None:
+                        offer.fidelity_bond_value = linked.bond_value
+                    offer.fidelity_bond_verified = linked.verification_valid
+                    offer.fidelity_bond_verification_stale = linked.verification_stale
+                continue
+
+            matching_bonds = bonds_by_counterparty.get(offer.counterparty)
             if not matching_bonds:
                 continue
 

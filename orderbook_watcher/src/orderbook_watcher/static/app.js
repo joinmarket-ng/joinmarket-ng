@@ -312,16 +312,43 @@ function hasActiveCertificate(bondData) {
         currentBlockHeight <= bondData.cert_expiry;
 }
 
+let bondIndexSource = null;
+let bondIndex = null;
+
+function bondLinkKey(counterparty, txid, vout, locktime, utxoPub) {
+    return JSON.stringify(
+        [counterparty, txid, vout, locktime, utxoPub],
+        (_key, value) => (value === undefined ? { undefined: true } : value),
+    );
+}
+
+function getBondIndex() {
+    const bonds = orderbookData.fidelitybonds;
+    if (bondIndexSource !== bonds) {
+        const index = new Map();
+        bonds.forEach(bond => {
+            const key = bondLinkKey(
+                bond.counterparty, bond.utxo.txid, bond.utxo.vout, bond.locktime, bond.utxo_pub,
+            );
+            if (!index.has(key)) index.set(key, bond);
+        });
+        bondIndex = index;
+        bondIndexSource = bonds;
+    }
+    return bondIndex;
+}
+
 function findMatchingBond(offer) {
     const bondData = offer.fidelity_bond_data;
     if (!bondData) return null;
-    return orderbookData.fidelitybonds.find(
-        bond => bond.counterparty === offer.counterparty &&
-            bond.utxo.txid === bondData.utxo_txid &&
-            bond.utxo.vout === bondData.utxo_vout &&
-            bond.locktime === bondData.locktime &&
-            bond.utxo_pub === bondData.utxo_pub
-    ) || null;
+    const key = bondLinkKey(
+        offer.counterparty,
+        bondData.utxo_txid,
+        bondData.utxo_vout,
+        bondData.locktime,
+        bondData.utxo_pub,
+    );
+    return getBondIndex().get(key) || null;
 }
 
 function createBondStatusIndicator(className, symbol, warning) {
