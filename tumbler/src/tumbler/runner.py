@@ -900,10 +900,10 @@ class TumbleRunner:
                         )
                         logger.bind(sensitive=True).warning(
                             "tumbler: backend cannot resolve txid {} after "
-                            "{:.0f}s ({} polls). The broadcast was already "
-                            "logged so the transaction is on the network; "
+                            "{:.0f}s ({} polls). The backend could not "
+                            "confirm that the transaction exists; "
                             "continuing to the inter-phase wait without "
-                            "confirming the {}-confirmation gate. If your "
+                            "the {}-confirmation gate. If your "
                             "backend supports get_transaction (Bitcoin Core "
                             "or mempool.space), confirmations would be "
                             "tracked normally.",

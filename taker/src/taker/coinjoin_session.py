@@ -2620,7 +2620,8 @@ class CoinJoinSession:
         - RANDOM_PEER: Random maker selected. Falls back to next maker on failure,
                        then self as last resort. Good balance of privacy and reliability.
         - MULTIPLE_PEERS: Broadcast to N random makers simultaneously (default 3).
-                          Falls back to self if all fail. Recommended for Neutrino.
+                          Succeeds only once the transaction is observed on the backend;
+                          falls back to self if all sends fail or it is never observed.
         - NOT_SELF: Try makers sequentially, never self. Maximum privacy.
                     WARNING: No fallback if all makers fail!
 
@@ -2729,27 +2730,21 @@ class CoinJoinSession:
             peer_count = min(self.config.broadcast_peer_count, len(maker_nicks))
             selected_peers = secure_random.sample(maker_nicks, peer_count)
 
+            start_time = time.monotonic()
+            deadline = start_time + self.config.broadcast_timeout_sec
             success_count = await self._broadcast_to_all_makers(selected_peers, tx_b64)
 
             if success_count > 0:
-                self.broadcast_method = f"makers-unverified:{success_count}"
-                if has_mempool:
-                    logger.info(
-                        f"Broadcast sent to {success_count}/{peer_count} makers "
-                        "(MULTIPLE_PEERS policy)."
-                    )
-                else:
-                    logger.info(
-                        "Broadcast sent to makers and will be confirmed via block monitoring"
-                    )
-                    logger.bind(sensitive=True).info(
-                        "Broadcast sent to {}/{} makers. "
-                        "Transaction {} will be confirmed via block monitoring",
-                        success_count,
-                        peer_count,
-                        expected_txid,
-                    )
-                return expected_txid
+                if await self._wait_for_broadcast(
+                    expected_txid,
+                    deadline,
+                    via=f"{success_count}/{peer_count} makers",
+                    start_time=start_time,
+                ):
+                    self.broadcast_method = f"makers:{success_count}"
+                    return expected_txid
+                logger.warning("Transaction not visible after !push to makers")
+                return await self._broadcast_self(fallback_reason="maker_broadcast_unverified")
 
             # All peers failed, fall back to self
             return await self._broadcast_self(fallback_reason="peer_delivery_failed")
@@ -2941,6 +2936,104 @@ class CoinJoinSession:
             logger.bind(sensitive=True).warning("Self-broadcast failure detail: {}", e)
             return ""
 
+    async def _wait_for_broadcast(
+        self, expected_txid: str, deadline: float, *, via: str, start_time: float
+    ) -> bool:
+        """
+        Poll the backend until the expected transaction is visible or the deadline passes.
+
+        Exact-txid visibility through get_transaction() is checked first (for Neutrino this
+        uses the watched-mempool tracker). Output verification of the taker's CJ and change
+        outputs is the fallback for transactions that confirm and leave the tracker before
+        they are observed here, and for backends without arbitrary txid lookup.
+
+        Args:
+            expected_txid: Transaction ID the signed transaction must produce
+            deadline: ``time.monotonic()`` value after which polling stops
+            via: Sensitive description of the relay used (maker nick or peer summary)
+            start_time: ``time.monotonic()`` value when the broadcast attempt began
+
+        Returns:
+            True if the transaction was observed before the deadline
+        """
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            async with asyncio.timeout(remaining):
+                current_height = await self.backend.get_block_height()
+        except Exception as e:
+            logger.debug("Could not get block height, proceeding without a hint")
+            logger.bind(sensitive=True).debug("Block height lookup detail: {}", e)
+            current_height = None
+
+        taker_cj_vout = self._get_taker_cj_output_index()
+        if taker_cj_vout is None:
+            logger.warning(
+                "Could not find taker CJ output index; chain-output fallback is unavailable"
+            )
+
+        taker_change_vout = self._get_taker_change_output_index()
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+
+            try:
+                async with asyncio.timeout(remaining):
+                    try:
+                        tx = await self.backend.get_transaction(expected_txid)
+                    except Exception as e:
+                        logger.debug("Exact transaction lookup failed, trying output verification")
+                        logger.bind(sensitive=True).debug(
+                            "Exact transaction lookup failed for {}: {}", expected_txid, e
+                        )
+                        tx = None
+                    if tx is not None and tx.txid == expected_txid:
+                        logger.info("Transaction broadcast detected in mempool")
+                        logger.bind(sensitive=True).info(
+                            "Transaction broadcast via {} detected in mempool: {} (total: {:.2f}s)",
+                            via,
+                            expected_txid,
+                            time.monotonic() - start_time,
+                        )
+                        return True
+
+                    cj_verified = False
+                    if taker_cj_vout is not None and self.cj_destination:
+                        cj_verified = await self.backend.verify_tx_output(
+                            txid=expected_txid,
+                            vout=taker_cj_vout,
+                            address=self.cj_destination,
+                            start_height=current_height,
+                        )
+                    change_verified = True
+                    if taker_change_vout is not None and self.taker_change_address:
+                        change_verified = await self.backend.verify_tx_output(
+                            txid=expected_txid,
+                            vout=taker_change_vout,
+                            address=self.taker_change_address,
+                            start_height=current_height,
+                        )
+
+                    if cj_verified and change_verified:
+                        logger.info("Transaction broadcast confirmed on chain")
+                        logger.bind(sensitive=True).info(
+                            "Transaction broadcast via {} confirmed on chain: {} (total: {:.2f}s)",
+                            via,
+                            expected_txid,
+                            time.monotonic() - start_time,
+                        )
+                        return True
+            except TimeoutError:
+                return False
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(2.0, remaining))
+
     async def _broadcast_via_maker(self, maker_nick: str, tx_b64: str) -> str:
         """
         Request a maker to broadcast the transaction.
@@ -2982,99 +3075,12 @@ class CoinJoinSession:
             builder = CoinJoinTxBuilder(self.config.bitcoin_network or self.config.network)
             expected_txid = builder.get_txid(self.final_tx)
 
-            # Get current block height for Neutrino optimization
-            try:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError
-                async with asyncio.timeout(remaining):
-                    current_height = await self.backend.get_block_height()
-            except Exception as e:
-                logger.debug("Could not get block height, proceeding without a hint")
-                logger.bind(sensitive=True).debug("Block height lookup detail: {}", e)
-                current_height = None
+            if await self._wait_for_broadcast(
+                expected_txid, deadline, via=maker_nick, start_time=start_time
+            ):
+                self.broadcast_method = f"maker:{maker_nick}"
+                return expected_txid
 
-            # Get taker's CJ output index for verification
-            taker_cj_vout = self._get_taker_cj_output_index()
-            if taker_cj_vout is None:
-                logger.warning(
-                    "Could not find taker CJ output index; chain-output fallback is unavailable"
-                )
-
-            # Also get change output for additional verification
-            taker_change_vout = self._get_taker_change_output_index()
-
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-
-                try:
-                    async with asyncio.timeout(remaining):
-                        try:
-                            tx = await self.backend.get_transaction(expected_txid)
-                        except Exception as e:
-                            logger.debug(
-                                "Exact transaction lookup failed, trying output verification"
-                            )
-                            logger.bind(sensitive=True).debug(
-                                "Exact transaction lookup failed for {}: {}", expected_txid, e
-                            )
-                            tx = None
-                        if tx is not None and tx.txid == expected_txid:
-                            self.broadcast_method = f"maker:{maker_nick}"
-                            total_time = time.monotonic() - start_time
-                            logger.info("Transaction broadcast via maker detected in mempool")
-                            logger.bind(sensitive=True).info(
-                                "Transaction broadcast via {} detected in mempool: {} "
-                                "(total: {:.2f}s)",
-                                maker_nick,
-                                expected_txid,
-                                total_time,
-                            )
-                            return expected_txid
-
-                        # Neutrino removes transactions from its watched-mempool endpoint
-                        # after confirmation. Preserve address-based chain verification for
-                        # that race and for backends without arbitrary txid lookup.
-                        cj_verified = False
-                        if taker_cj_vout is not None and self.cj_destination:
-                            cj_verified = await self.backend.verify_tx_output(
-                                txid=expected_txid,
-                                vout=taker_cj_vout,
-                                address=self.cj_destination,
-                                start_height=current_height,
-                            )
-                        change_verified = True
-                        if taker_change_vout is not None and self.taker_change_address:
-                            change_verified = await self.backend.verify_tx_output(
-                                txid=expected_txid,
-                                vout=taker_change_vout,
-                                address=self.taker_change_address,
-                                start_height=current_height,
-                            )
-
-                        if cj_verified and change_verified:
-                            self.broadcast_method = f"maker:{maker_nick}"
-                            total_time = time.monotonic() - start_time
-                            logger.info("Transaction broadcast via maker confirmed on chain")
-                            logger.bind(sensitive=True).info(
-                                "Transaction broadcast via {} confirmed on chain: {} "
-                                "(total: {:.2f}s)",
-                                maker_nick,
-                                expected_txid,
-                                total_time,
-                            )
-                            return expected_txid
-                except TimeoutError:
-                    break
-
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                await asyncio.sleep(min(2.0, remaining))
-
-            # Could not verify broadcast
             total_time = time.monotonic() - start_time
             logger.debug("Could not confirm broadcast via maker within the timeout")
             logger.bind(sensitive=True).debug(

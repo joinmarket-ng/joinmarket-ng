@@ -1097,6 +1097,18 @@ class TestNeutrinoBroadcast:
         taker._session.cj_destination = "bcrt1qtest123"
         taker._session.taker_change_address = "bcrt1qchange456"
 
+    def _make_tx_visible(self, taker) -> str:
+        """Make the backend report the signed transaction as visible by txid."""
+        expected_txid = CoinJoinTxBuilder(taker.config.network).get_txid(taker._session.final_tx)
+        taker.backend.get_transaction = AsyncMock(
+            return_value=Transaction(
+                txid=expected_txid,
+                raw=taker._session.final_tx.hex(),
+                confirmations=0,
+            )
+        )
+        return expected_txid
+
     @pytest.mark.asyncio
     async def test_multiple_peers_broadcasts_to_n_makers(self, neutrino_taker) -> None:
         """MULTIPLE_PEERS on Neutrino broadcasts to ALL makers, ignoring peer_count cap.
@@ -1159,11 +1171,12 @@ class TestNeutrinoBroadcast:
         fullnode_taker.config.tx_broadcast = BroadcastPolicy.MULTIPLE_PEERS
         fullnode_taker.config.broadcast_peer_count = 2
         self._setup_makers(fullnode_taker, ["J5maker1", "J5maker2", "J5maker3"])
+        expected_txid = self._make_tx_visible(fullnode_taker)
 
         txid = await fullnode_taker._session._phase_broadcast()
 
-        # Should succeed
-        assert txid != ""
+        assert txid == expected_txid
+        assert fullnode_taker.last_broadcast_method == "makers:2"
 
         # Should send to exactly 2 makers
         calls = fullnode_taker.directory_client.send_privmsg.call_args_list
@@ -1221,6 +1234,47 @@ class TestNeutrinoBroadcast:
 
         # Should have attempted to send to 2 makers
         assert neutrino_taker.directory_client.send_privmsg.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_multiple_peers_unseen_transaction_falls_back_to_self(
+        self, fullnode_taker
+    ) -> None:
+        """Accepted !push sends are not success until the transaction is observed."""
+        fullnode_taker.config.tx_broadcast = BroadcastPolicy.MULTIPLE_PEERS
+        fullnode_taker.config.broadcast_peer_count = 2
+        fullnode_taker.config.broadcast_timeout_sec = 0.01
+        self._setup_makers(fullnode_taker, ["J5maker1", "J5maker2", "J5maker3"])
+        fullnode_taker.backend.verify_tx_output = AsyncMock(return_value=False)
+        expected_txid = CoinJoinTxBuilder(fullnode_taker.config.network).get_txid(
+            fullnode_taker._session.final_tx
+        )
+        fullnode_taker.backend.broadcast_transaction = AsyncMock(return_value=expected_txid)
+
+        with patch("taker.coinjoin_session.asyncio.sleep", new=AsyncMock()):
+            txid = await fullnode_taker._session._phase_broadcast()
+
+        assert txid == expected_txid
+        assert fullnode_taker.directory_client.send_privmsg.call_count == 2
+        fullnode_taker.backend.broadcast_transaction.assert_awaited_once()
+        assert fullnode_taker.last_broadcast_method == "self-fallback"
+        assert fullnode_taker.last_broadcast_fallback_reason == "maker_broadcast_unverified"
+
+    @pytest.mark.asyncio
+    async def test_multiple_peers_visible_transaction_skips_self_broadcast(
+        self, fullnode_taker
+    ) -> None:
+        """An observed transaction completes the broadcast without local broadcast."""
+        fullnode_taker.config.tx_broadcast = BroadcastPolicy.MULTIPLE_PEERS
+        fullnode_taker.config.broadcast_peer_count = 3
+        self._setup_makers(fullnode_taker, ["J5maker1", "J5maker2", "J5maker3"])
+        expected_txid = self._make_tx_visible(fullnode_taker)
+
+        txid = await fullnode_taker._session._phase_broadcast()
+
+        assert txid == expected_txid
+        assert fullnode_taker.last_broadcast_method == "makers:3"
+        assert fullnode_taker.last_broadcast_fallback_reason == ""
+        fullnode_taker.backend.broadcast_transaction.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_fullnode_random_peer_sequential(self, fullnode_taker) -> None:
@@ -1315,10 +1369,11 @@ class TestNeutrinoBroadcast:
         neutrino_taker.config.broadcast_peer_count = 2
         neutrino_taker.backend.has_mempool_access = MagicMock(return_value=True)
         self._setup_makers(neutrino_taker, ["J5maker1", "J5maker2", "J5maker3", "J5maker4"])
+        expected_txid = self._make_tx_visible(neutrino_taker)
 
         txid = await neutrino_taker._session._phase_broadcast()
 
-        assert txid != ""
+        assert txid == expected_txid
         # Exactly 2 (broadcast_peer_count) makers contacted, not all 4.
         calls = neutrino_taker.directory_client.send_privmsg.call_args_list
         assert len(calls) == 2
