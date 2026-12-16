@@ -388,7 +388,40 @@ async def test_nick_auth_message_after_handshake_is_not_routed(
     connection = ScriptedConnection([_handshake_envelope(line)], create_proof)
     peer_key = await server._perform_handshake(connection, "late-auth")  # type: ignore[arg-type]
     assert peer_key == identity.nick
+    following = MessageEnvelope(message_type=MessageType.PUBMSG, payload="a!PUBLIC!x").to_bytes()
     connection.received.append(MessageEnvelope(message_type=message_type, payload="{}").to_bytes())
+    connection.received.append(following)
+
+    with (
+        patch.object(
+            server.rate_limiter,
+            "check",
+            return_value=(RateLimitAction.ALLOW, 0.0),
+        ) as check_rate_limit,
+        patch.object(server.message_router, "route_message", new_callable=AsyncMock) as route,
+    ):
+        await server._handle_peer_messages(connection, "late-auth", peer_key)
+
+    check_rate_limit.assert_called_once_with("late-auth")
+    route.assert_not_awaited()
+    assert connection.received == [following]
+
+
+@pytest.mark.anyio
+async def test_rate_limited_nick_auth_message_after_handshake_is_dropped() -> None:
+    server = _server()
+    identity = NickIdentity()
+    line = _handshake_line(identity, advertise_auth=True)
+
+    def create_proof(challenge: NickAuthChallenge) -> NickAuthProof:
+        return create_nick_auth_proof(identity, challenge.challenge, DIRECTORY_ID, line)
+
+    connection = ScriptedConnection([_handshake_envelope(line)], create_proof)
+    peer_key = await server._perform_handshake(connection, "late-auth-limited")  # type: ignore[arg-type]
+    assert peer_key == identity.nick
+    connection.received.append(
+        MessageEnvelope(message_type=MessageType.NICK_AUTH_PROOF, payload="{}").to_bytes()
+    )
 
     with (
         patch.object(
@@ -398,10 +431,45 @@ async def test_nick_auth_message_after_handshake_is_not_routed(
         ) as check_rate_limit,
         patch.object(server.message_router, "route_message", new_callable=AsyncMock) as route,
     ):
-        await server._handle_peer_messages(connection, "late-auth", peer_key)
+        await server._handle_peer_messages(connection, "late-auth-limited", peer_key)
 
-    check_rate_limit.assert_not_called()
+    check_rate_limit.assert_called_once_with("late-auth-limited")
     route.assert_not_awaited()
+    assert connection.received == []
+
+
+@pytest.mark.anyio
+async def test_rate_limited_lines_are_dropped_without_parsing() -> None:
+    server = _server()
+    identity = NickIdentity()
+    line = _handshake_line(identity, advertise_auth=False)
+    connection = ScriptedConnection([_handshake_envelope(line)])
+    peer_key = await server._perform_handshake(connection, "limited-lines")  # type: ignore[arg-type]
+    assert peer_key == identity.nick
+    valid = MessageEnvelope(message_type=MessageType.PUBMSG, payload="a!PUBLIC!x").to_bytes()
+    connection.received.extend([valid, b"{not json", b"{not json", b"{not json"])
+    actions = [
+        (RateLimitAction.ALLOW, 0.0),
+        (RateLimitAction.DELAY, 1.0),
+        (RateLimitAction.DELAY, 1.0),
+        (RateLimitAction.DELAY, 1.0),
+    ]
+
+    with (
+        patch.object(server.rate_limiter, "check", side_effect=actions) as check_rate_limit,
+        patch.object(server.message_router, "route_message", new_callable=AsyncMock) as route,
+        patch(
+            "directory_server.server.MessageEnvelope.from_bytes",
+            wraps=MessageEnvelope.from_bytes,
+        ) as parse,
+    ):
+        await server._handle_peer_messages(connection, "limited-lines", peer_key)
+
+    assert check_rate_limit.call_count == 4
+    assert parse.call_count == 1
+    assert route.await_count == 1
+    assert connection.received == []
+    assert not connection.closed
 
 
 @pytest.mark.anyio
