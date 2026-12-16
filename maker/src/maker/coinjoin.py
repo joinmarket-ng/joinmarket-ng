@@ -68,8 +68,8 @@ BIP68_DELAY_MASK = 0xFFFF
 P2WPKH_WITNESS_SIZE = 1 + (1 + 72) + (1 + 33)
 P2PKH_SCRIPTSIG_SIZE = (1 + 72) + (1 + 33)
 P2SH_P2WPKH_SCRIPTSIG_SIZE = 1 + 22
-# Earlier joinmarket-ng takers size every output as P2WPKH. Accept that for
-# address outputs up to P2TR and P2WSH size; larger scripts are measured in full.
+# Earlier joinmarket-ng takers size their destination as P2WPKH. Accept that for
+# one address output up to P2TR and P2WSH size; other outputs are measured in full.
 MAX_ADDRESS_OUTPUT_EXTRA_VSIZE = 12
 
 
@@ -120,9 +120,11 @@ def estimate_signed_vsize(tx: ParsedTransaction, prevout_scripts: list[bytes | N
 
 
 def _address_output_allowance(tx: ParsedTransaction) -> int:
-    """Return the vbytes of address outputs that earlier takers sized as P2WPKH."""
+    """Return the vbytes an earlier taker omitted by sizing its destination as P2WPKH."""
     extras = (output_script_extra_vsize(output.script) for output in tx.outputs)
-    return sum(extra for extra in extras if 0 < extra <= MAX_ADDRESS_OUTPUT_EXTRA_VSIZE)
+    return max(
+        (extra for extra in extras if 0 < extra <= MAX_ADDRESS_OUTPUT_EXTRA_VSIZE), default=0
+    )
 
 
 def _prevout_script(utxo: object) -> bytes | None:

@@ -106,6 +106,8 @@ their real witness is unknown before the owner signs. Inputs of such types
 are not rejected, but a witness larger than this assumption can still lower
 the final rate.
 
+For compatibility with earlier takers, which sized every output as P2WPKH, one output up to 12 vB larger (such as a P2TR or P2WSH destination) is counted at P2WPKH size. All other outputs are measured in full.
+
 Explicit configured floors are preserved; omitted floors follow the current
 configuration default on restart. DEBUG logs identify the resolved floor and its source.
 

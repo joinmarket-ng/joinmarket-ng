@@ -192,6 +192,23 @@ async def test_fee_sized_for_p2wpkh_outputs_is_accepted_for_address_outputs(
 
 
 @pytest.mark.asyncio
+async def test_only_one_address_output_gets_the_allowance() -> None:
+    rate = 2.0
+    session = _session(P2WPKH, rate)
+    minimum_fee = int(rate * (2 * 68 + 2 * 31 + 11 + 12))
+
+    def tx(fee: int) -> str:
+        inputs = [TxInput.from_hex("aa" * 32, 0), TxInput.from_hex("bb" * 32, 1)]
+        outputs = [TxOutput(value=1_000, script=P2TR), TxOutput(value=19_000 - fee, script=P2WSH)]
+        return serialize_transaction(2, inputs, outputs, 0).hex()
+
+    assert await session._verify_minimum_miner_fee(tx(minimum_fee), None) is None
+    assert "below required" in (
+        await session._verify_minimum_miner_fee(tx(minimum_fee - 1), None) or ""
+    )
+
+
+@pytest.mark.asyncio
 async def test_scripts_larger_than_address_outputs_get_no_allowance() -> None:
     rate = 2.0
     script = b"\x6a" * 35
