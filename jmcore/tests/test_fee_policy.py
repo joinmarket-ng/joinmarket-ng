@@ -4,10 +4,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from jmcore.bitcoin import TxInput, TxOutput, serialize_transaction
 from jmcore.fee_policy import (
     MinimumFeeRateExceedsCapError,
     fee_rate_meets_minimum,
     format_low_fee_error,
+    output_script_extra_vsize,
     parse_low_fee_error,
     resolve_min_fee_rate,
 )
@@ -224,3 +226,24 @@ async def test_resolve_min_fee_rate_rejects_invalid_block_targets(block_target: 
         await resolve_min_fee_rate(
             MagicMock(), static_floor=0.0, block_target=block_target, max_fee_rate=1_000.0
         )
+
+
+@pytest.mark.parametrize(
+    "script,extra",
+    [
+        (bytes.fromhex("0014" + "11" * 20), 0),
+        (bytes.fromhex("a914" + "22" * 20 + "87"), 1),
+        (bytes.fromhex("76a914" + "33" * 20 + "88ac"), 3),
+        (bytes.fromhex("0020" + "44" * 32), 12),
+        (bytes.fromhex("5120" + "55" * 32), 12),
+        (b"\x6a" * 300, 280),
+    ],
+    ids=["p2wpkh", "p2sh", "p2pkh", "p2wsh", "p2tr", "large"],
+)
+def test_output_script_extra_vsize_matches_serialized_size(script: bytes, extra: int) -> None:
+    def size(output_script: bytes) -> int:
+        tx_input = TxInput.from_hex("aa" * 32, 0)
+        return len(serialize_transaction(2, [tx_input], [TxOutput(1, output_script)], 0))
+
+    assert output_script_extra_vsize(script) == extra
+    assert size(script) - size(bytes.fromhex("0014" + "11" * 20)) == extra

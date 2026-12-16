@@ -20,6 +20,7 @@ P2WPKH = bytes.fromhex("0014" + "11" * 20)
 P2PKH = bytes.fromhex("76a914" + "22" * 20 + "88ac")
 P2SH = bytes.fromhex("a914" + "33" * 20 + "87")
 P2WSH = bytes.fromhex("0020" + "44" * 32)
+P2TR = bytes.fromhex("5120" + "66" * 32)
 P2WPKH_WITNESS = [b"\x30" * 72, b"\x02" * 33]
 P2PKH_SCRIPTSIG = bytes([72]) + b"\x30" * 72 + bytes([33]) + b"\x02" * 33
 NESTED_SCRIPTSIG = bytes([22]) + bytes.fromhex("0014" + "55" * 20)
@@ -170,4 +171,34 @@ async def test_ordinary_p2wpkh_boundary_is_unchanged() -> None:
     assert await session._verify_minimum_miner_fee(_two_input_tx(P2WPKH, minimum_fee), None) is None
     assert "below required" in (
         await session._verify_minimum_miner_fee(_two_input_tx(P2WPKH, minimum_fee - 1), None) or ""
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "script", [P2SH, P2PKH, P2WSH, P2TR], ids=["p2sh", "p2pkh", "p2wsh", "p2tr"]
+)
+async def test_fee_sized_for_p2wpkh_outputs_is_accepted_for_address_outputs(
+    script: bytes,
+) -> None:
+    rate = 2.0
+    session = _session(P2WPKH, rate)
+    minimum_fee = int(rate * (2 * 68 + 31 + 11))
+
+    assert await session._verify_minimum_miner_fee(_two_input_tx(script, minimum_fee), None) is None
+    assert "below required" in (
+        await session._verify_minimum_miner_fee(_two_input_tx(script, minimum_fee - 1), None) or ""
+    )
+
+
+@pytest.mark.asyncio
+async def test_scripts_larger_than_address_outputs_get_no_allowance() -> None:
+    rate = 2.0
+    script = b"\x6a" * 35
+    session = _session(P2WPKH, rate)
+    minimum_fee = int(rate * (2 * 68 + 31 + 11 + 13))
+
+    assert await session._verify_minimum_miner_fee(_two_input_tx(script, minimum_fee), None) is None
+    assert "below required" in (
+        await session._verify_minimum_miner_fee(_two_input_tx(script, minimum_fee - 1), None) or ""
     )
