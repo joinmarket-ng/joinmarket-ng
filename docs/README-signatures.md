@@ -51,9 +51,12 @@ pending pre-release and promotes those that reach the quorum (manifest and
 installer signatures, installer asset matching the release commit, registry
 digests) to the published latest release.
 
-Promotion is publication automation, not a security boundary: `install.sh`
-enforces the same signature quorum on every user machine regardless of the
-release state on GitHub.
+Promotion also publishes the stable Docker tags (`X.Y.Z`, `X.Y`, `latest`).
+The release workflow only pushes the scanned `release-candidate-<sha>` image;
+`promote-release` creates the stable tags by digest from the verified manifest
+and only then publishes the release, so Docker users never see a stable tag
+before the signature quorum exists. `install.sh` enforces the same quorum on
+every user machine regardless of the release state on GitHub.
 
 ## Installer Signatures
 

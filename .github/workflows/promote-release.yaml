@@ -5,13 +5,17 @@ name: Promote Release
 # update check) until the trusted signature quorum lands on main. This
 # workflow runs on every signature push, verifies each pending pre-release
 # with scripts/verify-release.sh (manifest signature quorum, local-manifest
-# layer cross-check, registry digests, installer and Flatpak signature quorums, and the
-# installer asset matching the release commit), and promotes releases that
-# pass to the published latest release.
+# layer cross-check, registry digests, installer and Flatpak signature quorums,
+# and the installer asset matching the release commit), and promotes releases
+# that pass to the published latest release.
 #
-# This is publication automation, not a security boundary: install.sh
-# enforces the same signature quorum on every user machine regardless of the
-# release state here.
+# This workflow is the publication point for stable Docker tags. release.yaml
+# only pushes the scanned release-candidate image; the version, major.minor and
+# latest tags are created here, by digest, from the manifest that
+# verify-release.sh just verified, and only after the quorum passed. The GitHub
+# release flips from pre-release to published only after the tags exist.
+# install.sh enforces the same signature quorum on every user machine
+# independently of the release state here.
 
 on:
   push:
@@ -38,6 +42,7 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  REGISTRY: ghcr.io
 
 concurrency:
   group: promote-release
@@ -52,6 +57,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -60,12 +66,87 @@ jobs:
           # with install.sh at the release commit.
           fetch-depth: 0
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Promote signed pre-releases
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+
+          images=(directory-server directory-server-debug orderbook-watcher maker taker jmwalletd)
+          image_base="${REGISTRY}/${GH_REPO,,}"
+
+          manifest_digest() {
+            local image="$1" file="$2" line
+            local re="^${image}-manifest: (sha256:[0-9a-f]{64})\$"
+            local matches=()
+            while IFS= read -r line || [ -n "$line" ]; do
+              if [[ "$line" =~ $re ]]; then
+                matches+=("${BASH_REMATCH[1]}")
+              fi
+            done < "$file"
+            [ "${#matches[@]}" -eq 1 ] || return 1
+            printf '%s\n' "${matches[0]}"
+          }
+
+          has_newer_published_patch() {
+            local version="$1" minor patch tag published
+            minor="${version%.*}"
+            patch="${version##*.}"
+            published=$(gh release list --limit 200 \
+              --json tagName,isPrerelease,isDraft \
+              --jq '.[] | select((.isPrerelease or .isDraft) | not) | .tagName') || return 0
+            for tag in $published; do
+              if [[ "$tag" =~ ^[0-9]+\.[0-9]+\.([0-9]+)$ && "${tag%.*}" == "$minor" ]] && \
+                [ "$((10#${BASH_REMATCH[1]}))" -gt "$((10#$patch))" ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          retag_images() {
+            local version="$1" latest_flag="$2" verified="$3"
+            local image digest
+            local -A digests=()
+
+            for image in "${images[@]}"; do
+              if ! digest=$(manifest_digest "$image" "$verified"); then
+                echo "::error::$version: no valid digest for $image in the verified manifest"
+                return 1
+              fi
+              digests["$image"]="$digest"
+            done
+
+            local extra_tags=()
+            if [ "$latest_flag" = "--latest" ]; then
+              extra_tags+=(latest)
+            fi
+            if ! has_newer_published_patch "$version"; then
+              extra_tags+=("${version%.*}")
+            fi
+
+            for image in "${images[@]}"; do
+              local tag_args=(--tag "${image_base}/${image}:${version}")
+              local extra
+              for extra in "${extra_tags[@]}"; do
+                tag_args+=(--tag "${image_base}/${image}:${extra}")
+              done
+              echo "Publishing ${image} ${digests[$image]} as ${version} ${extra_tags[*]}"
+              docker buildx imagetools create "${tag_args[@]}" "${image_base}/${image}@${digests[$image]}" \
+                || return 1
+            done
+          }
 
           candidates=$(gh release list --limit 50 \
             --json tagName,isPrerelease,isDraft \
@@ -76,6 +157,7 @@ jobs:
             exit 0
           fi
 
+          failed=0
           for version in $candidates; do
             if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "Skipping non-release tag: $version"
@@ -88,7 +170,10 @@ jobs:
             fi
 
             echo "=== Verifying signature quorum for $version ==="
-            if ! ./scripts/verify-release.sh "$version" --require-installer --require-flatpak; then
+            verified="${RUNNER_TEMP}/verified-${version}.txt"
+            rm -f "$verified"
+            if ! ./scripts/verify-release.sh "$version" --require-installer --require-flatpak \
+              --write-verified-manifest "$verified"; then
               echo "$version: verification incomplete; leaving as pre-release."
               continue
             fi
@@ -101,6 +186,13 @@ jobs:
               latest_flag="--latest=false"
             fi
 
+            echo "=== Publishing Docker tags for $version ==="
+            if ! retag_images "$version" "$latest_flag" "$verified"; then
+              echo "::error::$version: Docker tag publication failed; leaving as pre-release."
+              failed=1
+              continue
+            fi
+
             echo "=== Promoting $version ==="
             body=$(gh release view "$version" --json body --jq .body | \
               sed '/Awaiting signature quorum/d')
@@ -110,3 +202,5 @@ jobs:
               --notes "$body"
             echo "$version promoted to published release ($latest_flag)."
           done
+
+          exit "$failed"

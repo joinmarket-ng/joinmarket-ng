@@ -156,13 +156,16 @@ jobs:
       platforms: >-
         [{"name":"linux/amd64","slug":"linux-amd64"},{"name":"linux/arm64","slug":"linux-arm64"},{"name":"linux/arm/v7","slug":"linux-arm-v7"}]
 
-  promote-docker-images:
+  # Candidate images are only read here. Stable tags (X.Y.Z, X.Y, latest) are
+  # published by promote-release.yaml after the signature quorum verifies the
+  # digests recorded in the release manifest.
+  export-image-digests:
     needs: [prepare, scan-candidate-images]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -191,43 +194,34 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Promote scanned candidate and export reproducibility digests
+      - name: Export scanned candidate digests
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
           IMAGE_NAME: ${{ matrix.image }}
           IMAGE: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.image }}
           CANDIDATE_TAG: release-candidate-${{ github.sha }}
         run: |
           set -euo pipefail
-          MAJOR_MINOR_VERSION=${VERSION%.*}
           CANDIDATE_IMAGE=${IMAGE}:${CANDIDATE_TAG}
-          VERSION_IMAGE=${IMAGE}:${VERSION}
-
-          # Retag the already-scanned multi-platform candidate without rebuilding it.
-          docker buildx imagetools create \
-            --tag "${VERSION_IMAGE}" \
-            --tag "${IMAGE}:${MAJOR_MINOR_VERSION}" \
-            --tag "${IMAGE}:latest" \
-            "${CANDIDATE_IMAGE}"
 
           mkdir -p /tmp/digests
-          manifest_digest=$(docker buildx imagetools inspect "${VERSION_IMAGE}" --format '{{.Manifest.Digest}}')
+          manifest_digest=$(docker buildx imagetools inspect "${CANDIDATE_IMAGE}" --format '{{.Manifest.Digest}}')
           if [[ ! ${manifest_digest} =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::Could not determine promoted manifest digest for ${VERSION_IMAGE}"
+            echo "::error::Could not determine candidate manifest digest for ${CANDIDATE_IMAGE}"
             exit 1
           fi
           echo "${manifest_digest}" > "/tmp/digests/${IMAGE_NAME}-manifest.txt"
+          DIGEST_IMAGE=${IMAGE}@${manifest_digest}
 
           # Layer digests are content-addressable and enable local reproducibility checks.
           for platform in linux/amd64 linux/arm64 linux/arm/v7; do
             arch=$(echo "$platform" | sed 's|linux/||; s|/|-|')
 
             echo "Extracting layer digests for $platform..."
-            layers=$(docker buildx imagetools inspect "${VERSION_IMAGE}" --raw | \
+            layers=$(docker buildx imagetools inspect "${DIGEST_IMAGE}" --raw | \
               jq -r --arg os "linux" --arg arch "${arch%-*}" --arg variant "${arch#*-}" \
                 '.manifests[] | select(.platform.os == $os and .platform.architecture == $arch and (.platform.variant // "") == (if $variant == $arch then "" else $variant end)) | .digest' | \
               head -1 | \
-              xargs -I{} docker buildx imagetools inspect "${VERSION_IMAGE}@{}" --raw | \
+              xargs -I{} docker buildx imagetools inspect "${IMAGE}@{}" --raw | \
               jq -r '.layers[].digest' | sort)
 
             echo "${layers}" > "/tmp/digests/${IMAGE_NAME}-${arch}-layers.txt"
@@ -241,7 +235,7 @@ jobs:
           retention-days: 1
 
   create-release:
-    needs: [prepare, promote-docker-images]
+    needs: [prepare, export-image-digests]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -302,7 +296,7 @@ jobs:
   # Generate release manifest with image digests for reproducible verification
   # ==========================================================================
   generate-manifest:
-    needs: [create-release, promote-docker-images]
+    needs: [create-release, export-image-digests]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

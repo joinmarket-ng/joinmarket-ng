@@ -11,6 +11,7 @@
 #   ./scripts/verify-release.sh <version>
 #   ./scripts/verify-release.sh <version> --reproduce
 #   ./scripts/verify-release.sh <version> --flatpak <bundle>
+#   ./scripts/verify-release.sh <version> --write-verified-manifest <file>
 #
 # Requirements:
 #   - gpg (GnuPG)
@@ -145,7 +146,17 @@ Options:
                       release asset when --flatpak is not given
                       (default: Flatpak is reported as NOT verified)
   --skip-signatures   Skip GPG signature verification (for testing reproducibility)
+  --write-verified-manifest FILE
+                      After every requested check passes, write the exact manifest
+                      bytes that were verified to FILE (used by the promotion
+                      workflow to publish Docker tags by digest). Cannot be
+                      combined with --skip-signatures
   --help              Show this help message
+
+Docker images are checked by digest (IMAGE@sha256:...) against the signed
+manifest. A version tag that already exists must resolve to the same digest;
+a missing version tag is fine because stable tags are only published after the
+signature quorum. Unreachable registries only produce warnings.
 
 The --reproduce flag builds images for your current architecture only and
 compares layer digests against the release manifest. Layer digests are
@@ -171,6 +182,7 @@ SKIP_SIGNATURES=false
 REQUIRE_INSTALLER=false
 FLATPAK_FILE=""
 REQUIRE_FLATPAK=false
+VERIFIED_MANIFEST_OUT=""
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -202,6 +214,15 @@ while [[ $# -gt 0 ]]; do
             SKIP_SIGNATURES=true
             shift
             ;;
+        --write-verified-manifest)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                log_error "--write-verified-manifest requires a file path"
+                usage
+            fi
+            VERIFIED_MANIFEST_OUT="$2"
+            [[ "$VERIFIED_MANIFEST_OUT" == /* ]] || VERIFIED_MANIFEST_OUT="$PWD/$VERIFIED_MANIFEST_OUT"
+            shift 2
+            ;;
         --help|-h)
             usage
             ;;
@@ -230,6 +251,11 @@ fi
 
 if [[ "$FLATPAK_REQUESTED" == true && "$SKIP_SIGNATURES" == true ]]; then
     log_error "Flatpak verification cannot be combined with --skip-signatures"
+    exit 1
+fi
+
+if [[ -n "$VERIFIED_MANIFEST_OUT" && "$SKIP_SIGNATURES" == true ]]; then
+    log_error "--write-verified-manifest cannot be combined with --skip-signatures"
     exit 1
 fi
 
@@ -578,23 +604,38 @@ for key in "${!EXPECTED_MANIFEST_DIGESTS[@]}"; do
     # Extract image name from key (remove -manifest suffix)
     image="${key%-manifest}"
 
-    full_image="${REGISTRY}/${REPO}/${image}:${VERSION}"
+    image_ref="${REGISTRY}/${REPO}/${image}"
     log_info "Checking $image..."
 
-    # Get actual manifest list digest from registry
-    if actual=$(docker buildx imagetools inspect "$full_image" --raw 2>/dev/null | \
-                sha256sum | cut -d' ' -f1 | sed 's/^/sha256:/'); then
+    # Stable tags only exist after the signature quorum, so the signed digest
+    # is the primary reference and the version tag is checked when present.
+    if actual=$(docker buildx imagetools inspect "${image_ref}@${expected}" --raw 2>/dev/null | \
+                sha256sum | cut -d' ' -f1 | sed 's/^/sha256:/') && [[ -n "$actual" ]]; then
         if [[ "$actual" == "$expected" ]]; then
             log_info "  Manifest digest matches: $expected"
         else
-            log_error "  Manifest digest mismatch!"
+            log_error "  Manifest digest mismatch for ${image_ref}@${expected}!"
             log_error "    Expected: $expected"
             log_error "    Actual:   $actual"
             DIGEST_ERRORS=$((DIGEST_ERRORS + 1))
         fi
     else
-        log_warn "  Could not fetch digest from registry"
+        log_warn "  Could not fetch ${image_ref}@${expected} from registry"
         log_warn "  Image may not exist or you may need to authenticate"
+    fi
+
+    if tag_actual=$(docker buildx imagetools inspect "${image_ref}:${VERSION}" --raw 2>/dev/null | \
+                    sha256sum | cut -d' ' -f1 | sed 's/^/sha256:/') && [[ -n "$tag_actual" ]]; then
+        if [[ "$tag_actual" == "$expected" ]]; then
+            log_info "  Tag ${VERSION} matches signed digest"
+        else
+            log_error "  Tag ${image_ref}:${VERSION} does not match the signed digest!"
+            log_error "    Expected: $expected"
+            log_error "    Actual:   $tag_actual"
+            DIGEST_ERRORS=$((DIGEST_ERRORS + 1))
+        fi
+    else
+        log_info "  Tag ${VERSION} not published (yet); checked by digest only"
     fi
 done
 
@@ -830,6 +871,11 @@ if [[ "$REPRODUCE" == true && $REPRODUCE_ERRORS -gt 0 ]]; then
     log_error "  - Platform differences"
     log_error "  - Non-deterministic build steps in Dockerfiles"
     exit 1
+fi
+
+if [[ -n "$VERIFIED_MANIFEST_OUT" ]]; then
+    cp "$MANIFEST_FILE" "$VERIFIED_MANIFEST_OUT"
+    log_info "Wrote verified manifest to $VERIFIED_MANIFEST_OUT"
 fi
 
 log_info "Release verification completed successfully!"

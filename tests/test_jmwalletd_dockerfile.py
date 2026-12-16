@@ -127,7 +127,7 @@ def test_release_and_ci_matrices_publish_jmwalletd_but_not_jam_ng() -> None:
     ]
     matrices.extend(
         release_jobs[job]["strategy"]["matrix"]["include"]
-        for job in ("build-candidate-images", "promote-docker-images")
+        for job in ("build-candidate-images", "export-image-digests")
     )
 
     for matrix in matrices:

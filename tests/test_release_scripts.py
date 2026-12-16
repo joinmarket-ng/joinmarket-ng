@@ -963,3 +963,93 @@ def test_verify_release_flatpak_rejects_skip_signatures(tmp_path: Path) -> None:
         result = _run_verify_release(repo_dir, bin_dir, *args)
         assert result.returncode != 0
         assert "cannot be combined with --skip-signatures" in result.stdout
+
+
+def _verify_release_with_registry(
+    tmp_path: Path, *, tag_bytes: str | None, digest_bytes: str = "raw-manifest"
+) -> tuple[Path, Path]:
+    repo_dir, bin_dir = _setup_verify_release(
+        tmp_path,
+        installer_asset=None,
+        installer_sig_contents={},
+        committed_installer=None,
+    )
+    tag_branch = (
+        f"printf '%s' {tag_bytes!r}; exit 0" if tag_bytes is not None else "exit 1"
+    )
+    write_executable(
+        bin_dir / "docker",
+        textwrap.dedent(
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "buildx" && "$2" == "imagetools" && "$3" == "inspect" ]]; then
+    case "$4" in
+        *@sha256:*) printf '%s' {digest_bytes!r}; exit 0 ;;
+        *:1.2.3) {tag_branch} ;;
+    esac
+fi
+exit 1
+"""
+        ),
+    )
+    return repo_dir, bin_dir
+
+
+def test_verify_release_accepts_unpublished_version_tag_and_writes_manifest(
+    tmp_path: Path,
+) -> None:
+    repo_dir, bin_dir = _verify_release_with_registry(tmp_path, tag_bytes=None)
+    out = tmp_path / "verified.txt"
+
+    result = _run_verify_release(
+        repo_dir, bin_dir, "--write-verified-manifest", str(out)
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "not published (yet)" in result.stdout
+    assert out.read_text() == (tmp_path / "data" / "manifest.txt").read_text()
+
+
+def test_verify_release_rejects_version_tag_with_unsigned_digest(
+    tmp_path: Path,
+) -> None:
+    repo_dir, bin_dir = _verify_release_with_registry(tmp_path, tag_bytes="other")
+    out = tmp_path / "verified.txt"
+
+    result = _run_verify_release(
+        repo_dir, bin_dir, "--write-verified-manifest", str(out)
+    )
+
+    assert result.returncode != 0
+    assert "does not match the signed digest" in result.stdout
+    assert not out.exists()
+
+
+def test_verify_release_rejects_digest_reference_with_wrong_content(
+    tmp_path: Path,
+) -> None:
+    repo_dir, bin_dir = _verify_release_with_registry(
+        tmp_path, tag_bytes=None, digest_bytes="tampered"
+    )
+
+    result = _run_verify_release(repo_dir, bin_dir)
+
+    assert result.returncode != 0
+    assert "Manifest digest mismatch" in result.stdout
+
+
+def test_verify_release_writes_no_manifest_when_signatures_fail(
+    tmp_path: Path,
+) -> None:
+    repo_dir, bin_dir = _verify_release_with_registry(tmp_path, tag_bytes=None)
+    (repo_dir / "signatures" / "1.2.3" / f"{SECOND_FINGERPRINT}.sig").write_text(
+        "BADSIG\n"
+    )
+    out = tmp_path / "verified.txt"
+
+    result = _run_verify_release(
+        repo_dir, bin_dir, "--write-verified-manifest", str(out)
+    )
+
+    assert result.returncode != 0
+    assert not out.exists()

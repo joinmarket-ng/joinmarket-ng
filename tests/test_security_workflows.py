@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -213,19 +215,19 @@ def test_main_and_release_promotions_depend_on_image_scans() -> None:
         set(ci_jobs["publish-images"]["needs"])
     )
     assert release_jobs["scan-candidate-images"]["needs"] == "build-candidate-images"
-    assert set(release_jobs["promote-docker-images"]["needs"]) == {
+    assert set(release_jobs["export-image-digests"]["needs"]) == {
         "prepare",
         "scan-candidate-images",
     }
     assert set(release_jobs["create-release"]["needs"]) == {
         "prepare",
-        "promote-docker-images",
+        "export-image-digests",
     }
 
     candidate_matrix = release_jobs["build-candidate-images"]["strategy"]["matrix"][
         "include"
     ]
-    promotion_matrix = release_jobs["promote-docker-images"]["strategy"]["matrix"][
+    promotion_matrix = release_jobs["export-image-digests"]["strategy"]["matrix"][
         "include"
     ]
     assert {entry["image"] for entry in candidate_matrix} == IMAGES
@@ -308,7 +310,7 @@ def test_promote_release_gates_publication_on_signature_quorum() -> None:
     assert workflow["permissions"] == {"contents": "read"}
 
     job = workflow["jobs"]["promote"]
-    assert job["permissions"] == {"contents": "write"}
+    assert job["permissions"] == {"contents": "write", "packages": "write"}
     assert job["if"] == (
         "github.event_name != 'workflow_run' "
         "|| github.event.workflow_run.conclusion == 'success'"
@@ -329,8 +331,220 @@ def test_promote_release_gates_publication_on_signature_quorum() -> None:
     run = promote["run"]
     # Full verification (signatures, installer quorum, digests) gates the flip.
     assert './scripts/verify-release.sh "$version" --require-installer' in run
+    assert "--write-verified-manifest" in run
     assert "--prerelease=false" in run
     # Insufficient signatures leave the pre-release untouched without failing.
     assert "leaving as pre-release" in run
     # Promoting an old patch release must not steal `latest` from a newer one.
     assert "sort -V" in run
+    # Stable Docker tags are created only after the quorum verified the
+    # manifest, and before the release becomes visible.
+    verify_at = run.index("./scripts/verify-release.sh")
+    retag_at = run.index('retag_images "$version"')
+    flip_at = run.index("gh release edit")
+    assert "docker buildx imagetools create" in run
+    assert verify_at < retag_at < flip_at
+
+
+def test_release_workflow_never_publishes_stable_image_tags() -> None:
+    """Stable tags are published only by promote-release.yaml after the
+    signature quorum; release.yaml may push the scanned candidate only."""
+    release = _workflow("release.yaml")
+    for job_name, job in release["jobs"].items():
+        for step in job.get("steps", []):
+            run = step.get("run", "")
+            assert "imagetools create" not in run, (job_name, step.get("name"))
+            assert not re.search(r"--tag(?!s)", run), (job_name, step.get("name"))
+
+    export = release["jobs"]["export-image-digests"]
+    assert export["permissions"] == {"contents": "read", "packages": "read"}
+
+    candidate_tags = next(
+        step
+        for step in release["jobs"]["build-candidate-images"]["steps"]
+        if step.get("id") == "meta"
+    )["with"]["tags"]
+    assert candidate_tags.strip() == (
+        "type=raw,value=release-candidate-${{ github.sha }}"
+    )
+
+
+PROMOTE_IMAGES = [
+    "directory-server",
+    "directory-server-debug",
+    "orderbook-watcher",
+    "maker",
+    "taker",
+    "jmwalletd",
+]
+
+
+def _digest(image: str) -> str:
+    return "sha256:" + format(PROMOTE_IMAGES.index(image) + 1, "x") * 64
+
+
+def _manifest(skip: str | None = None, bad: str | None = None) -> str:
+    lines = ["# JoinMarket NG Release Manifest", "## Docker Images"]
+    for image in PROMOTE_IMAGES:
+        if image == skip:
+            continue
+        digest = "sha256:short" if image == bad else _digest(image)
+        lines.append(f"{image}-manifest: {digest}")
+    return "\n".join(lines) + "\n"
+
+
+def _run_promotion(
+    tmp_path: Path,
+    *,
+    candidates: list[str],
+    published: list[str],
+    current_latest: str,
+    manifest: str,
+    docker_fail_on: str = "",
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    workflow = _workflow("promote-release.yaml")
+    step = next(
+        step
+        for step in workflow["jobs"]["promote"]["steps"]
+        if step.get("name") == "Promote signed pre-releases"
+    )
+    work = tmp_path / "work"
+    bin_dir = tmp_path / "bin"
+    (work / "scripts").mkdir(parents=True)
+    bin_dir.mkdir()
+    for version in candidates:
+        (work / "signatures" / version).mkdir(parents=True)
+    log = tmp_path / "calls.log"
+    log.touch()
+    (tmp_path / "manifest.txt").write_text(manifest)
+
+    def stub(path: Path, body: str) -> None:
+        path.write_text("#!/usr/bin/env bash\n" + body)
+        path.chmod(0o755)
+
+    stub(
+        work / "scripts" / "verify-release.sh",
+        'echo "verify $*" >> "$CALLS_LOG"\n'
+        "while [ $# -gt 0 ]; do\n"
+        '  [ "$1" = --write-verified-manifest ] && cp "$MANIFEST_SRC" "$2"\n'
+        "  shift\n"
+        "done\n",
+    )
+    stub(
+        bin_dir / "gh",
+        'args="$*"\n'
+        'case "$args" in\n'
+        '  *"isPrerelease and"*) printf "%s\\n" $GH_CANDIDATES ;;\n'
+        '  *"isPrerelease or"*) printf "%s\\n" $GH_PUBLISHED ;;\n'
+        '  *"--json tagName"*) printf "%s\\n" "$GH_CURRENT_LATEST" ;;\n'
+        '  *"--json body"*) echo "notes" ;;\n'
+        '  "release edit"*) echo "gh $args" >> "$CALLS_LOG" ;;\n'
+        "esac\n",
+    )
+    stub(
+        bin_dir / "docker",
+        'echo "docker $*" >> "$CALLS_LOG"\n'
+        '[ -n "$DOCKER_FAIL_ON" ] && [[ "$*" == *"$DOCKER_FAIL_ON"* ]] && exit 1\n'
+        "exit 0\n",
+    )
+
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "CALLS_LOG": str(log),
+        "MANIFEST_SRC": str(tmp_path / "manifest.txt"),
+        "GH_CANDIDATES": " ".join(candidates),
+        "GH_PUBLISHED": " ".join(published),
+        "GH_CURRENT_LATEST": current_latest,
+        "DOCKER_FAIL_ON": docker_fail_on,
+        "RUNNER_TEMP": str(tmp_path),
+        "REGISTRY": "ghcr.io",
+        "GH_REPO": "Example-Org/Joinmarket-NG",
+    }
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=work,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    return result, log.read_text().splitlines()
+
+
+def _docker_calls(calls: list[str]) -> list[str]:
+    return [call for call in calls if call.startswith("docker ")]
+
+
+def test_promotion_publishes_digest_tags_before_flipping_latest(tmp_path: Path) -> None:
+    result, calls = _run_promotion(
+        tmp_path,
+        candidates=["0.44.1"],
+        published=["0.44.0", "0.43.9"],
+        current_latest="0.44.0",
+        manifest=_manifest(),
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    docker = _docker_calls(calls)
+    assert len(docker) == len(PROMOTE_IMAGES)
+    for image, call in zip(PROMOTE_IMAGES, docker, strict=True):
+        base = f"ghcr.io/example-org/joinmarket-ng/{image}"
+        assert call == (
+            f"docker buildx imagetools create --tag {base}:0.44.1 "
+            f"--tag {base}:latest --tag {base}:0.44 {base}@{_digest(image)}"
+        )
+    assert "--write-verified-manifest" in calls[0]
+    flips = [call for call in calls if call.startswith("gh release edit")]
+    assert len(flips) == 1 and "--latest" in flips[0]
+    assert calls.index(flips[0]) > calls.index(docker[-1])
+
+
+def test_promotion_of_older_patch_keeps_latest_and_minor_tags(tmp_path: Path) -> None:
+    result, calls = _run_promotion(
+        tmp_path,
+        candidates=["0.44.1"],
+        published=["0.44.2", "0.43.9"],
+        current_latest="0.44.2",
+        manifest=_manifest(),
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    docker = _docker_calls(calls)
+    assert len(docker) == len(PROMOTE_IMAGES)
+    for call in docker:
+        assert ":0.44.1 " in call
+        assert ":latest" not in call
+        assert ":0.44 " not in call
+    assert any("--latest=false" in call for call in calls)
+
+
+def test_promotion_requires_a_valid_digest_for_every_image(tmp_path: Path) -> None:
+    for index, manifest in enumerate((_manifest(skip="maker"), _manifest(bad="taker"))):
+        result, calls = _run_promotion(
+            tmp_path / str(index),
+            candidates=["0.44.1"],
+            published=[],
+            current_latest="0.44.0",
+            manifest=manifest,
+        )
+
+        assert result.returncode != 0
+        assert _docker_calls(calls) == []
+        assert not any(call.startswith("gh release edit") for call in calls)
+
+
+def test_promotion_retag_failure_blocks_only_that_release(tmp_path: Path) -> None:
+    result, calls = _run_promotion(
+        tmp_path,
+        candidates=["0.44.2", "0.44.1"],
+        published=["0.44.0"],
+        current_latest="0.44.0",
+        manifest=_manifest(),
+        docker_fail_on="joinmarket-ng/taker:0.44.2",
+    )
+
+    assert result.returncode != 0
+    flips = [call for call in calls if call.startswith("gh release edit")]
+    assert len(flips) == 1
+    assert flips[0].startswith("gh release edit 0.44.1")

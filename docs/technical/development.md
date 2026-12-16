@@ -301,7 +301,10 @@ manager: once the remaining signatures land on `main`,
 `promote-release.yaml` runs `verify-release.sh` (manifest signature quorum
 with local-manifest layer cross-check, installer signature quorum, installer
 asset vs release commit, registry digests) and automatically promotes the
-release to the published latest release.
+release to the published latest release. The same workflow publishes the stable
+Docker tags (`X.Y.Z`, `X.Y`, `latest`) by digest from the verified manifest;
+the release workflow itself only pushes the scanned `release-candidate-<sha>`
+images.
 
 The version bump also compares the bundled `config.toml.template` with the
 previous release. It adds the complete commented diff to the changelog, or an

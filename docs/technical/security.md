@@ -52,6 +52,11 @@ version in a trailing comment, so a moved or compromised tag cannot change the
 code a workflow runs. Maintainers advance the pins deliberately, as with other
 dependencies.
 
+The release workflow pushes only the scanned `release-candidate-<sha>` images.
+Stable Docker tags (`X.Y.Z`, `X.Y`, `latest`) are created only by
+`promote-release.yaml`, by digest, after the trusted signature quorum has
+verified the release manifest that records those digests.
+
 All high and critical image findings are retained in the workflow artifacts.
 Findings with a published fix block image promotion; findings without a fix
 produce warnings for maintainer review. Scanner matches identify affected
