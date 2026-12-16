@@ -1617,6 +1617,12 @@ class OrderbookAggregator:
             )
             self._record_bond_retry(bond, None)
             return
+        if not result.valid and not result.conclusive:
+            logger.bind(sensitive=True).debug(
+                f"Bond {bond.utxo_txid}:{bond.utxo_vout} unresolved: {result.error}"
+            )
+            self._record_bond_retry(bond, None)
+            return
         if not result.valid:
             logger.bind(sensitive=True).debug(
                 f"Bond {bond.utxo_txid}:{bond.utxo_vout} invalid: {result.error}"

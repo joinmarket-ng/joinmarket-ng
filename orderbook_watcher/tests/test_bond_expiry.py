@@ -229,6 +229,60 @@ async def test_stale_value_survives_backend_outage() -> None:
     backend.verify_bonds.assert_awaited_once()
 
 
+def _unresolved_result(bond: FidelityBond) -> BondVerificationResult:
+    return BondVerificationResult(
+        txid=bond.utxo_txid,
+        vout=bond.utxo_vout,
+        value=0,
+        confirmations=0,
+        block_time=0,
+        valid=False,
+        error="UTXO not found at or after height 875000",
+        conclusive=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_unresolved_bond_is_unknown_not_invalid() -> None:
+    backend = AsyncMock()
+    backend.get_block_height.return_value = CURRENT_BLOCK_HEIGHT
+    bond = _bond()
+    backend.verify_bonds.return_value = [_unresolved_result(bond)]
+    aggregator = _aggregator(backend)
+    orderbook = OrderBook(fidelity_bonds=[bond])
+
+    await aggregator._calculate_bond_values(orderbook)
+
+    assert bond.verification_valid is None
+    assert bond.bond_value is None
+    assert aggregator._bond_retry_cache[aggregator._bond_claim_key(bond)][0] is None
+
+
+@pytest.mark.asyncio
+async def test_stale_value_survives_unresolved_reverification() -> None:
+    backend = AsyncMock()
+    backend.get_block_height.return_value = CURRENT_BLOCK_HEIGHT
+    cached_bond = _bond(bond_value=123)
+    cached_bond.amount = 1_000_000_000
+    cached_bond.utxo_confirmation_timestamp = int(time.time()) - 600
+    cached_bond.verification_valid = True
+    backend.verify_bonds.return_value = [_unresolved_result(cached_bond)]
+    aggregator = _aggregator(backend)
+    cache_key = aggregator._bond_claim_key(cached_bond)
+    aggregator._bond_cache[cache_key] = (cached_bond, time.monotonic() - BOND_CACHE_TTL_SECONDS)
+    current = _bond()
+    orderbook = OrderBook(fidelity_bonds=[current])
+
+    aggregator._apply_bond_cache(orderbook)
+    await aggregator._calculate_bond_values(orderbook)
+    aggregator._update_bond_cache(orderbook)
+
+    assert current.bond_value is not None and current.bond_value > 0
+    assert current.verification_valid is True
+    assert current.verification_stale is True
+    assert cache_key in aggregator._bond_cache
+
+
 @pytest.mark.asyncio
 async def test_expired_value_cache_is_reused_across_certificate_renewal() -> None:
     backend = AsyncMock()
