@@ -1534,6 +1534,16 @@ class Taker(TakerMonitoringMixin):
                 # so we MUST use this same value at build time to avoid residual fees.
                 self._session._sweep_tx_fee_budget = estimated_tx_fee
 
+                if self.config.select_makers:
+                    chosen_makers = self._select_makers_interactively(
+                        cj_amount=total_input_value - estimated_tx_fee,
+                        n=n_makers,
+                        required_features=required_features,
+                        is_sweep=True,
+                    )
+                    if chosen_makers is None:
+                        return None
+
                 # Use sweep order selection - this calculates exact cj_amount for zero change
                 selected_offers, self._session.cj_amount, total_fee = (
                     self.orderbook_manager.select_makers_for_sweep(
@@ -1565,6 +1575,15 @@ class Taker(TakerMonitoringMixin):
                 logger.bind(sensitive=True).info(
                     "Selecting {} makers for {:,} sats...", n_makers, self._session.cj_amount
                 )
+
+                if self.config.select_makers:
+                    chosen_makers = self._select_makers_interactively(
+                        cj_amount=self._session.cj_amount,
+                        n=n_makers,
+                        required_features=required_features,
+                    )
+                    if chosen_makers is None:
+                        return None
 
                 selected_offers, total_fee = self.orderbook_manager.select_makers(
                     cj_amount=self._session.cj_amount,
@@ -1895,6 +1914,49 @@ class Taker(TakerMonitoringMixin):
             if self.state != TakerState.COMPLETE:
                 self.release_input_locks()
             self._clear_coinjoin_log_context()
+
+    def _select_makers_interactively(
+        self,
+        cj_amount: int,
+        n: int,
+        required_features: set[str] | None,
+        is_sweep: bool = False,
+    ) -> set[str] | None:
+        """Let the user pick the makers (``--select-makers``).
+
+        Returns the picked nicks, which the round then uses like ``--maker``,
+        or ``None`` when the round cannot go on (state set to FAILED or
+        CANCELLED).
+        """
+        from taker.maker_selector import select_makers_interactive
+
+        choices = self.orderbook_manager.selectable_makers(cj_amount, required_features)
+        if len(choices) < n:
+            reason = (
+                f"Not enough makers to choose from: need {n}, {len(choices)} can join this CoinJoin"
+            )
+            logger.error(reason)
+            self._session.last_failure_reason = reason
+            self.state = TakerState.FAILED
+            return None
+
+        logger.info(f"Launching interactive maker selector ({len(choices)} makers, need {n})...")
+        try:
+            picked = select_makers_interactive(choices, n, cj_amount, is_sweep=is_sweep)
+        except RuntimeError as e:
+            reason = str(e)
+            logger.error(reason)
+            self._session.last_failure_reason = reason
+            self.state = TakerState.FAILED
+            return None
+
+        if not picked:
+            logger.info("Maker selection cancelled by user")
+            self.state = TakerState.CANCELLED
+            return None
+
+        logger.info(f"Manually selected makers: {', '.join(picked)}")
+        return set(picked)
 
     async def _maybe_select_utxos_interactively(
         self, amount: int, mixdepth: int | None

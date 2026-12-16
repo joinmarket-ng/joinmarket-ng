@@ -129,6 +129,15 @@ def coinjoin(
             "and be at least minimum_makers.",
         ),
     ] = None,
+    select_makers: Annotated[
+        bool,
+        typer.Option(
+            "--select-makers",
+            help="Pick the makers in a TUI after the orderbook is fetched, sorted by bond "
+            "value and fee. Exactly the counterparty count must be selected; the picked "
+            "makers are then used like --maker. Mutually exclusive with --maker.",
+        ),
+    ] = False,
     max_maker_replacement_attempts: Annotated[
         int | None,
         typer.Option(
@@ -310,6 +319,10 @@ def coinjoin(
         logger.error("Cannot specify both --select-utxos and --input-utxo")
         raise typer.Exit(1)
 
+    if select_makers and maker:
+        logger.error("Cannot specify both --select-makers and --maker")
+        raise typer.Exit(1)
+
     chosen_makers: set[str] | None = None
     if maker:
         chosen_makers = set(maker)
@@ -372,6 +385,7 @@ def coinjoin(
             mixdepth=mixdepth if mixdepth is not None else 0,
             counterparties=counterparties,
             select_utxos=select_utxos,
+            select_makers=select_makers,
             network=network,
             bitcoin_network=bitcoin_network,
             backend_type=backend_type,

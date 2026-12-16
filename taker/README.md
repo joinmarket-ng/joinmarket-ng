@@ -300,6 +300,21 @@ For full documentation, see [taker Documentation](https://joinmarket-ng.github.i
 │                                                             node RPC URL     │
 │                                                             [env var:        │
 │                                                             BITCOIN_RPC_URL] │
+│ --select-makers                           <bool>            Pick the makers  │
+│                                                             in a TUI after   │
+│                                                             the orderbook is │
+│                                                             fetched, sorted  │
+│                                                             by bond value    │
+│                                                             and fee. Exactly │
+│                                                             the counterparty │
+│                                                             count must be    │
+│                                                             selected; the    │
+│                                                             picked makers    │
+│                                                             are then used    │
+│                                                             like --maker.    │
+│                                                             Mutually         │
+│                                                             exclusive with   │
+│                                                             --maker.         │
 │ --select-utxos     -s                     <bool>            Interactively    │
 │                                                             select UTXOs     │
 │                                                             (fzf-like TUI)   │

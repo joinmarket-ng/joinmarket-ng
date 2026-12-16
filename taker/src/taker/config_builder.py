@@ -40,6 +40,7 @@ def build_taker_config_kwargs(
     mixdepth: int = 0,
     counterparties: int | None = None,
     select_utxos: bool = False,
+    select_makers: bool = False,
     # CLI overrides (None means use settings value)
     network: NetworkType | None = None,
     bitcoin_network: NetworkType | None = None,
@@ -300,6 +301,7 @@ def build_taker_config_kwargs(
         "rescan_interval_sec": settings.taker.rescan_interval_sec,
         "pending_tx_abandon_hours": settings.taker.pending_tx_abandon_hours,
         "select_utxos": select_utxos,
+        "select_makers": select_makers,
         "taker_utxo_age": settings.taker.taker_utxo_age,
         "taker_utxo_retries": settings.taker.taker_utxo_retries,
         "taker_utxo_amtpercent": settings.taker.taker_utxo_amtpercent,
@@ -318,6 +320,7 @@ def build_taker_config(
     mixdepth: int = 0,
     counterparties: int | None = None,
     select_utxos: bool = False,
+    select_makers: bool = False,
     # CLI overrides (None means use settings value)
     network: NetworkType | None = None,
     bitcoin_network: NetworkType | None = None,
@@ -361,6 +364,7 @@ def build_taker_config(
             mixdepth=mixdepth,
             counterparties=counterparties,
             select_utxos=select_utxos,
+            select_makers=select_makers,
             network=network,
             bitcoin_network=bitcoin_network,
             data_dir=data_dir,

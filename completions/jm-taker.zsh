@@ -35,6 +35,7 @@ _jm_taker() {
             '--mixdepth=[Source mixdepth (default 0; with --select-utxos, derived from the selection unless set explicitly; --input-utxo entries must belong to this mixdepth)]: :' \
             '--counterparties=[Number of makers]: :' \
             '--maker=[Maker nick to use as a counterparty (repeatable). Only the given makers are used and failed ones are not replaced. Their number must match -n, or the configured counterparty count (its default range when it is not set), and be at least minimum_makers.]: :' \
+            '--select-makers[Pick the makers in a TUI after the orderbook is fetched, sorted by bond value and fee. Exactly the counterparty count must be selected; the picked makers are then used like --maker. Mutually exclusive with --maker.]' \
             '--max-maker-replacement-attempts=[Attempts to replace failed makers per phase (0 disables replacement)]: :' \
             '--mnemonic-file=[Path to mnemonic file]:file:_files' \
             '--prompt-bip39-passphrase[Prompt for BIP39 passphrase interactively]' \

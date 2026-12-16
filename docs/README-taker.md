@@ -51,6 +51,13 @@ menu; repeat it for each input and specify the source mixdepth. Fidelity bonds
 are shown but never selectable as CoinJoin inputs, even after expiry; redeem them
 with `jm-wallet send --select-utxos` instead.
 
+Makers are normally chosen automatically, weighted by fidelity bond. To choose
+them yourself, add `--select-makers`: after the orderbook is fetched, a menu
+lists the makers that can join this CoinJoin, sorted by bond value and then by
+fee, and you select exactly the counterparty count. `--maker NICK` names them
+directly instead; repeat it for each maker. Either way, only the chosen makers
+are used, and a maker that fails is not replaced, so the round stops instead.
+
 ## Configuration Notes
 
 Set fee limits in `[taker]` in your configuration. Consult the installed
