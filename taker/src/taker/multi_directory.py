@@ -629,6 +629,9 @@ class MultiDirectoryClient(DirectoryClientPool):
         in the directory, they are considered online. This avoids incorrectly filtering
         offers as "stale" based on slow peerlist responses.
 
+        A directory whose fetch fails is disconnected and dropped from ``clients``,
+        whatever the state of its transport, so later messages cannot be routed to it.
+
         Args:
             max_wait: Hard ceiling in seconds (default: 120s).
             min_wait: Minimum seconds before early exit is allowed (default: 30s).
@@ -649,15 +652,12 @@ class MultiDirectoryClient(DirectoryClientPool):
                 return (server, offers)
             except Exception as e:
                 logger.warning(f"Failed to fetch orderbook from {server}: {e}")
-                # A failed fetch can tear the client's transport down (e.g.
-                # resource-limit aborts close the connection), leaving a dead
-                # client routable. Evict it so bind_session() cannot pin
-                # makers to a directory we can no longer send through.
-                if client.connection is None or not client.running:
-                    # A reconnect may have replaced this client already;
-                    # only evict the object that actually failed.
-                    if self.clients.get(server) is client:
-                        self.clients.pop(server)
+                # Left routable, bind_session() could pin makers to this
+                # directory and the first !fill would abort the whole round.
+                if self.clients.get(server) is client:
+                    self.clients.pop(server)
+                # Graceful close can wait on the blocked writer that failed the fetch.
+                client.abort()
                 return (server, [])
 
         # Fetch from all directories in parallel
