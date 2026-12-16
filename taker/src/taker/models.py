@@ -80,6 +80,9 @@ class PhaseResult:
     # authenticate to in this round. Excluded for the round, never blacklisted:
     # a relay can provoke this, so persisting it would let it ban honest makers.
     unroutable_makers: list[str] = Field(default_factory=list)
+    # Subset of failed_makers that never answered in this phase. A relay can
+    # provoke silence, so these are excluded in-process but never persisted.
+    silent_makers: list[str] = Field(default_factory=list)
     blacklist_error: bool = False  # True if any maker rejected due to blacklisted commitment
     # Subset of failed_makers that specifically rejected with a "blacklist" error.
     # Used so the taker can tell "minority blacklist rejection" (probably a lying

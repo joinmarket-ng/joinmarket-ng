@@ -918,6 +918,7 @@ class TestPhaseCollectSignaturesCompleteness:
         )
         assert taker.directory_client.send_privmsg.await_count == expected_tx_deliveries
         assert taker.failed_signer_nicks == {"maker1", "maker2"}
+        assert taker._session.silent_signer_nicks == {"maker1", "maker2"}
         assert taker._session.signing_boundary_crossed is False
         assert taker.wallet.renew_coinjoin_inputs.call_count >= 1
         taker.wallet.renew_coinjoin_inputs.reset_mock()
@@ -1027,6 +1028,7 @@ class TestPhaseCollectSignaturesCompleteness:
         )
         assert taker.directory_client.send_privmsg.await_count == expected_tx_deliveries
         assert taker.failed_signer_nicks == {"maker1", "maker2"}
+        assert taker._session.silent_signer_nicks == set()
         assert taker._session.signing_boundary_crossed is False
 
     @pytest.mark.asyncio

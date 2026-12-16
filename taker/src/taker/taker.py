@@ -1858,7 +1858,9 @@ class Taker(TakerMonitoringMixin):
                         ", ".join(sorted(incompatible_nicks)),
                     )
                 for nick in self._session.failed_signer_nicks:
-                    self.orderbook_manager.add_ignored_maker(nick)
+                    self.orderbook_manager.add_ignored_maker(
+                        nick, persist=nick not in self._session.silent_signer_nicks
+                    )
                 logger.error("Signature collection failed")
                 self.state = TakerState.FAILED
                 return None
@@ -2018,8 +2020,11 @@ class Taker(TakerMonitoringMixin):
             if auth_result.success and current_makers >= target_makers:
                 return True
 
+            silent_nicks = set(auth_result.silent_makers)
             for failed_nick in auth_result.failed_makers:
-                self.orderbook_manager.add_ignored_maker(failed_nick)
+                self.orderbook_manager.add_ignored_maker(
+                    failed_nick, persist=failed_nick not in silent_nicks
+                )
                 failed_nicks.add(failed_nick)
                 logger.debug(f"Added {failed_nick} to ignored makers (failed auth)")
             for unavailable_nick in auth_result.unavailable_makers:
@@ -2219,6 +2224,7 @@ class Taker(TakerMonitoringMixin):
 
         for nick in new_maker_nicks:
             ready = False
+            silent = nick not in responses
             if nick in responses and not responses[nick].get("error"):
                 try:
                     response_data = responses[nick]["data"].strip()
@@ -2237,7 +2243,7 @@ class Taker(TakerMonitoringMixin):
             if not ready:
                 self._session.maker_sessions.pop(nick, None)
                 failed_nicks.add(nick)
-                self.orderbook_manager.add_ignored_maker(nick)
+                self.orderbook_manager.add_ignored_maker(nick, persist=not silent)
         return True
 
     async def _run_fill_with_replacements(
@@ -2303,6 +2309,7 @@ class Taker(TakerMonitoringMixin):
                         f"Could not persist majority-reported blacklisted commitment: {exc}"
                     )
 
+            silent_nicks = set(fill_result.silent_makers)
             if fill_result.blacklist_error and not majority_blacklist:
                 logger.warning(
                     f"Minority blacklist rejection from {fill_result.blacklist_makers} "
@@ -2310,7 +2317,9 @@ class Taker(TakerMonitoringMixin):
                     "and trying replacement with the same commitment."
                 )
                 for failed_nick in fill_result.failed_makers:
-                    self.orderbook_manager.add_ignored_maker(failed_nick)
+                    self.orderbook_manager.add_ignored_maker(
+                        failed_nick, persist=failed_nick not in silent_nicks
+                    )
                     failed_nicks.add(failed_nick)
                     logger.debug(f"Added {failed_nick} to ignored makers (minority blacklist)")
             elif fill_result.blacklist_error:
@@ -2320,12 +2329,16 @@ class Taker(TakerMonitoringMixin):
                 )
                 blacklist_nicks = set(fill_result.blacklist_makers)
                 for failed_nick in set(fill_result.failed_makers) - blacklist_nicks:
-                    self.orderbook_manager.add_ignored_maker(failed_nick)
+                    self.orderbook_manager.add_ignored_maker(
+                        failed_nick, persist=failed_nick not in silent_nicks
+                    )
                     failed_nicks.add(failed_nick)
                     logger.debug(f"Added {failed_nick} to ignored makers (failed fill)")
             elif fill_result.failed_makers:
                 for failed_nick in fill_result.failed_makers:
-                    self.orderbook_manager.add_ignored_maker(failed_nick)
+                    self.orderbook_manager.add_ignored_maker(
+                        failed_nick, persist=failed_nick not in silent_nicks
+                    )
                     failed_nicks.add(failed_nick)
                     logger.debug(f"Added {failed_nick} to ignored makers (failed fill)")
 

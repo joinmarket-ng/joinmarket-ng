@@ -1148,6 +1148,7 @@ class OrderbookManager:
         self.offers: list[Offer] = []
         self.bonds: dict[str, Any] = {}  # maker -> bond info
         self.ignored_makers: set[str] = set()
+        self._unpersisted_ignored: set[str] = set()
         self.honest_makers: set[str] = set()
 
         # Own wallet nicks to exclude from peer selection (e.g., same wallet's maker nick)
@@ -1197,12 +1198,13 @@ class OrderbookManager:
             self.ignored_makers_path.parent.mkdir(parents=True, exist_ok=True)
 
             with open(self.ignored_makers_path, "w", encoding="utf-8") as f:
-                for maker in sorted(self.ignored_makers):
+                persisted = sorted(self.ignored_makers - self._unpersisted_ignored)
+                for maker in persisted:
                     f.write(maker + "\n")
                 f.flush()
-            logger.debug(f"Saved {len(self.ignored_makers)} ignored makers")
+            logger.debug(f"Saved {len(persisted)} ignored makers")
             logger.bind(sensitive=True).debug(
-                f"Saved {len(self.ignored_makers)} ignored makers to {self.ignored_makers_path}"
+                f"Saved {len(persisted)} ignored makers to {self.ignored_makers_path}"
             )
         except Exception as e:
             logger.error("Failed to save ignored makers")
@@ -1215,16 +1217,28 @@ class OrderbookManager:
         self.offers = offers
         logger.info(f"Updated orderbook with {len(offers)} offers")
 
-    def add_ignored_maker(self, maker: str) -> None:
-        """Add a maker to the ignored list and persist to disk."""
+    def add_ignored_maker(self, maker: str, *, persist: bool = True) -> None:
+        """Exclude a maker from selection, persisting it to disk unless ``persist`` is False.
+
+        Non-persisted entries (makers that merely went silent, which a relay can
+        provoke) are excluded for the rest of the process and never written to the
+        ignored makers file. A later persisted add of the same nick persists it.
+        """
+        already_ignored = maker in self.ignored_makers
         self.ignored_makers.add(maker)
-        logger.info(f"Added {maker} to ignored makers list")
-        self._save_ignored_makers()
+        if persist:
+            self._unpersisted_ignored.discard(maker)
+            logger.info(f"Added {maker} to ignored makers list")
+            self._save_ignored_makers()
+        elif not already_ignored:
+            self._unpersisted_ignored.add(maker)
+            logger.info(f"Added {maker} to ignored makers list for this session only")
 
     def clear_ignored_makers(self) -> None:
         """Clear all ignored makers and delete the persistence file."""
         count = len(self.ignored_makers)
         self.ignored_makers.clear()
+        self._unpersisted_ignored.clear()
         logger.info(f"Cleared {count} ignored makers")
 
         # Delete the file if it exists

@@ -2566,6 +2566,8 @@ async def test_phase_fill_promotes_silent_makers_to_blacklist(
     # are promoted because at least one explicit blacklist hit was seen.
     assert result.blacklist_error is True
     assert set(result.blacklist_makers) == {"J5Explicit", "J5Silent1", "J5Silent2"}
+    # Only the makers that never answered are silent; the explicit rejection is not.
+    assert set(result.silent_makers) == {"J5Silent1", "J5Silent2"}
 
 
 @pytest.mark.asyncio
@@ -2632,6 +2634,7 @@ async def test_phase_fill_does_not_promote_silent_makers_without_blacklist_hit(
     result = await taker._session._phase_fill()
 
     assert set(result.failed_makers) == {"J5Silent1", "J5Silent2"}
+    assert set(result.silent_makers) == {"J5Silent1", "J5Silent2"}
     # No explicit blacklist hit -> blacklist_error stays False, no promotion.
     assert result.blacklist_error is False
     assert result.blacklist_makers == []
@@ -3465,7 +3468,7 @@ class TestNeutrinoIncompatibleMakerReplacement:
 
         assert ok is True
         # The incompatible maker was ignored and hard-excluded from re-selection.
-        taker.orderbook_manager.add_ignored_maker.assert_any_call("J5legacy")
+        taker.orderbook_manager.add_ignored_maker.assert_any_call("J5legacy", persist=True)
         _, kwargs = taker.orderbook_manager.select_makers.call_args
         assert "J5legacy" in kwargs["hard_exclude_nicks"]
         assert kwargs["required_features"] == {"neutrino_compat"}
@@ -3538,7 +3541,7 @@ class TestNeutrinoIncompatibleMakerReplacement:
 
         assert ok is True
         # The silent replacement was ignored and hard-excluded from the retry.
-        taker.orderbook_manager.add_ignored_maker.assert_any_call("J5silent")
+        taker.orderbook_manager.add_ignored_maker.assert_any_call("J5silent", persist=False)
         _, kwargs = taker.orderbook_manager.select_makers.call_args
         assert "J5silent" in kwargs["hard_exclude_nicks"]
         assert "J5silent" not in taker._session.maker_sessions

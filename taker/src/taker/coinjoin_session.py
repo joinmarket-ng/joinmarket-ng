@@ -199,6 +199,9 @@ class CoinJoinSession:
         # The owner adds these nicks to the persistent ignored-maker set after
         # the round fails; replacing them here would invalidate the transaction.
         self.failed_signer_nicks: set[str] = set()
+        # Subset of failed_signer_nicks that sent no (or too few, all valid) !sig
+        # messages. A relay can provoke silence, so the owner must not persist them.
+        self.silent_signer_nicks: set[str] = set()
         # Makers that answered !tx with an explicit protocol error, such as a
         # minimum miner fee policy rejection. Declining is honest behaviour, so
         # these nicks are kept out of the persistent ignored-maker set.
@@ -273,6 +276,7 @@ class CoinJoinSession:
         self.last_used_maker_keys = set()
         self.last_failure_reason = None
         self.failed_signer_nicks = set()
+        self.silent_signer_nicks = set()
         self.declined_signer_nicks = set()
         self.conflicting_input_nicks = set()
         self.cj_destination = ""
@@ -736,6 +740,7 @@ class CoinJoinSession:
             return PhaseResult(
                 success=False,
                 failed_makers=failed_makers,
+                silent_makers=silent_makers,
                 blacklist_error=blacklist_error,
                 blacklist_makers=blacklist_makers,
             )
@@ -743,6 +748,7 @@ class CoinJoinSession:
         return PhaseResult(
             success=True,
             failed_makers=failed_makers,
+            silent_makers=silent_makers,
             blacklist_error=blacklist_error,
             blacklist_makers=blacklist_makers,
         )
@@ -884,6 +890,7 @@ class CoinJoinSession:
         # already dropped for incompatibility so they are ignored going forward.
         failed_makers: list[str] = list(incompatible_makers)
         unavailable_makers: list[str] = []
+        silent_makers: list[str] = []
 
         # Process responses
         # Maker sends !ioauth as ENCRYPTED space-separated:
@@ -1107,6 +1114,7 @@ class CoinJoinSession:
             else:
                 logger.warning(f"No !ioauth response from {nick}")
                 failed_makers.append(nick)
+                silent_makers.append(nick)
                 del self.maker_sessions[nick]
 
         # The sweep fee budget was fixed at order selection for typical maker
@@ -1122,6 +1130,7 @@ class CoinJoinSession:
             return PhaseResult(
                 success=False,
                 failed_makers=failed_makers,
+                silent_makers=silent_makers,
                 unavailable_makers=unavailable_makers,
                 over_budget_makers=over_budget_makers,
                 unroutable_makers=unroutable_makers,
@@ -1131,6 +1140,7 @@ class CoinJoinSession:
         return PhaseResult(
             success=True,
             failed_makers=failed_makers,
+            silent_makers=silent_makers,
             unavailable_makers=unavailable_makers,
             over_budget_makers=over_budget_makers,
             unroutable_makers=unroutable_makers,
@@ -2245,6 +2255,7 @@ class CoinJoinSession:
 
         # Process responses
         low_fee_decline: tuple[float, float] | None = None
+        silent_signers: set[str] = set()
         for nick in list(self.maker_sessions.keys()):
             if nick in responses:
                 if responses[nick].get("error"):
@@ -2259,6 +2270,7 @@ class CoinJoinSession:
                     session = self.maker_sessions[nick]
                     if session.crypto is None:
                         logger.warning(f"No encryption session for {nick}")
+                        silent_signers.add(nick)
                         del self.maker_sessions[nick]
                         continue
 
@@ -2269,6 +2281,7 @@ class CoinJoinSession:
 
                     if not response_data_list:
                         logger.warning(f"Empty !sig response from {nick}")
+                        silent_signers.add(nick)
                         del self.maker_sessions[nick]
                         continue
 
@@ -2364,6 +2377,8 @@ class CoinJoinSession:
                             f"Signature count mismatch for {nick}: "
                             f"verified {len(sig_infos)}, expected {len(session.utxos)}"
                         )
+                        if len(sig_infos) == len(response_data_list) < len(session.utxos):
+                            silent_signers.add(nick)
                         del self.maker_sessions[nick]
                         continue
 
@@ -2380,6 +2395,7 @@ class CoinJoinSession:
                     del self.maker_sessions[nick]
             else:
                 logger.warning(f"No !sig response from {nick}")
+                silent_signers.add(nick)
                 del self.maker_sessions[nick]
 
         # Every maker whose inputs are in the transaction MUST provide valid
@@ -2393,7 +2409,9 @@ class CoinJoinSession:
         missing_makers = required_makers - signed_makers
 
         if missing_makers:
-            self.failed_signer_nicks.update(missing_makers - self.declined_signer_nicks)
+            failed_signers = missing_makers - self.declined_signer_nicks
+            self.failed_signer_nicks.update(failed_signers)
+            self.silent_signer_nicks.update(failed_signers & silent_signers)
             missing_signature_reason = (
                 f"Missing or invalid signatures from maker(s): {', '.join(sorted(missing_makers))}"
             )
