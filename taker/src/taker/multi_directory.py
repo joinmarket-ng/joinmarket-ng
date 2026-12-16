@@ -649,6 +649,15 @@ class MultiDirectoryClient(DirectoryClientPool):
                 return (server, offers)
             except Exception as e:
                 logger.warning(f"Failed to fetch orderbook from {server}: {e}")
+                # A failed fetch can tear the client's transport down (e.g.
+                # resource-limit aborts close the connection), leaving a dead
+                # client routable. Evict it so bind_session() cannot pin
+                # makers to a directory we can no longer send through.
+                if client.connection is None or not client.running:
+                    # A reconnect may have replaced this client already;
+                    # only evict the object that actually failed.
+                    if self.clients.get(server) is client:
+                        self.clients.pop(server)
                 return (server, [])
 
         # Fetch from all directories in parallel

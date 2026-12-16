@@ -150,6 +150,38 @@ async def test_fetch_orderbook_merges_positive_feature_evidence(
     assert renewed.features == {"neutrino_compat": False, "peerlist_features": False}
 
 
+@pytest.mark.asyncio
+async def test_fetch_orderbook_evicts_directory_client_whose_transport_died() -> None:
+    """A fetch failure that tore the transport down must not stay routable."""
+    dead = MagicMock()
+    dead.connection = None
+    dead.running = False
+    dead.fetch_orderbooks = AsyncMock(side_effect=ConnectionError("message limit exceeded"))
+    alive = MagicMock()
+    alive.fetch_orderbooks = AsyncMock(return_value=([], []))
+    mdc = _make_client(clients={"dead": dead, "alive": alive})
+
+    offers = await mdc.fetch_orderbook(max_wait=0, min_wait=0, quiet_period=0)
+
+    assert offers == []
+    assert list(mdc.clients) == ["alive"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_orderbook_keeps_directory_client_whose_transport_survived() -> None:
+    """A transient fetch failure with a live transport must not evict the client."""
+    flaky = MagicMock()
+    flaky.connection = MagicMock()
+    flaky.running = True
+    flaky.fetch_orderbooks = AsyncMock(side_effect=ConnectionError("connection lost"))
+    mdc = _make_client(clients={"flaky": flaky})
+
+    offers = await mdc.fetch_orderbook(max_wait=0, min_wait=0, quiet_period=0)
+
+    assert offers == []
+    assert list(mdc.clients) == ["flaky"]
+
+
 def test_bind_session_returns_none_when_no_directories():
     mdc = _make_client()
     assert mdc.bind_session("J5x") is None
