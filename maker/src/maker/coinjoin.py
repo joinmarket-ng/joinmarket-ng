@@ -27,7 +27,11 @@ from jmcore.bitcoin import (
     serialize_transaction,
 )
 from jmcore.encryption import CryptoSession
-from jmcore.fee_policy import fee_rate_meets_minimum, format_low_fee_error
+from jmcore.fee_policy import (
+    fee_rate_meets_minimum,
+    format_low_fee_error,
+    output_script_extra_vsize,
+)
 from jmcore.models import NetworkType, Offer
 from jmcore.podle import parse_podle_revelation, verify_podle, verify_podle_binding
 from jmcore.protocol import (
@@ -64,6 +68,9 @@ BIP68_DELAY_MASK = 0xFFFF
 P2WPKH_WITNESS_SIZE = 1 + (1 + 72) + (1 + 33)
 P2PKH_SCRIPTSIG_SIZE = (1 + 72) + (1 + 33)
 P2SH_P2WPKH_SCRIPTSIG_SIZE = 1 + 22
+# Earlier joinmarket-ng takers size every output as P2WPKH. Accept that for
+# address outputs up to P2TR and P2WSH size; larger scripts are measured in full.
+MAX_ADDRESS_OUTPUT_EXTRA_VSIZE = 12
 
 
 def _missing_signature_sizes(prevout_script: bytes | None) -> tuple[int, int]:
@@ -110,6 +117,12 @@ def estimate_signed_vsize(tx: ParsedTransaction, prevout_scripts: list[bytes | N
         # Marker and flag, plus a one-byte empty stack for inputs without a witness.
         witness_total = 2 + sum(size or 1 for size in witness_sizes)
     return (4 * non_witness_size + witness_total + 3) // 4
+
+
+def _address_output_allowance(tx: ParsedTransaction) -> int:
+    """Return the vbytes of address outputs that earlier takers sized as P2WPKH."""
+    extras = (output_script_extra_vsize(output.script) for output in tx.outputs)
+    return sum(extra for extra in extras if 0 < extra <= MAX_ADDRESS_OUTPUT_EXTRA_VSIZE)
 
 
 def _prevout_script(utxo: object) -> bytes | None:
@@ -906,6 +919,7 @@ class CoinJoinSession:
                 for tx_input in tx.inputs
             ],
         )
+        vsize -= _address_output_allowance(tx)
         if fee < 0:
             return "CoinJoin has a negative miner fee"
         minimum_fee_rate = self.minimum_fee_rate_sat_vb

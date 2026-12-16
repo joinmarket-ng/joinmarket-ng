@@ -32,7 +32,7 @@ from jmcore.btc_script import derive_bond_address
 from jmcore.commitment_blacklist import set_blacklist_path
 from jmcore.constants import BITCOIN_DUST_THRESHOLD
 from jmcore.crypto import NickIdentity
-from jmcore.fee_policy import estimate_p2wpkh_vsize, fee_rate_meets_minimum
+from jmcore.fee_policy import fee_rate_meets_minimum, output_script_extra_vsize
 from jmcore.logging_context import coinjoin_id_from_commitment, coinjoin_log_context
 from jmcore.models import Offer
 from jmcore.notifications import get_notifier
@@ -1056,7 +1056,7 @@ class Taker(TakerMonitoringMixin):
         else:
             minimum_inputs = len(session.preselected_utxos) + len(offers)
             minimum_outputs = 1 + 2 * len(offers)
-            minimum_vsize = estimate_p2wpkh_vsize(minimum_inputs, minimum_outputs)
+            minimum_vsize = session.estimate_vsize(minimum_inputs, minimum_outputs)
             maker_contributions = sum(offer.txfee for offer in offers.values())
             if session.is_sweep:
                 fee_plan = calculate_cj_fee_plan(
@@ -1078,7 +1078,7 @@ class Taker(TakerMonitoringMixin):
                     )
                 complete_fee = session._sweep_tx_fee_budget + maker_contributions
                 if residual > BITCOIN_DUST_THRESHOLD:
-                    minimum_vsize = estimate_p2wpkh_vsize(minimum_inputs, minimum_outputs + 1)
+                    minimum_vsize = session.estimate_vsize(minimum_inputs, minimum_outputs + 1)
                 else:
                     complete_fee += residual
             else:
@@ -1326,7 +1326,7 @@ class Taker(TakerMonitoringMixin):
                 # wallet's native script type (#113).
                 warn_if_destination_script_mismatch(destination)
                 try:
-                    address_to_scriptpubkey_for_network(
+                    destination_script = address_to_scriptpubkey_for_network(
                         destination,
                         (self.config.bitcoin_network or self.config.network).value,
                     )
@@ -1338,6 +1338,9 @@ class Taker(TakerMonitoringMixin):
                     )
                     self.state = TakerState.FAILED
                     return None
+                self._session.destination_extra_vsize = output_script_extra_vsize(
+                    destination_script
+                )
 
             # Resolve fee rate early (before any fee estimation calls)
             try:
@@ -2545,7 +2548,7 @@ class Taker(TakerMonitoringMixin):
         # Keep the ceiling on the same size model as the pre-sign check.
         # Witness-size variation must not reject an otherwise approved round
         # near the cap; exact signed size still governs the floor and reporting.
-        policy_vsize = estimate_p2wpkh_vsize(len(tx.inputs), total_outputs)
+        policy_vsize = self._session.estimate_vsize(len(tx.inputs), total_outputs)
         policy_fee_rate = actual_mining_fee / policy_vsize
         if actual_mining_fee > self.config.max_fee_rate_sat_vb * policy_vsize:
             reason = (

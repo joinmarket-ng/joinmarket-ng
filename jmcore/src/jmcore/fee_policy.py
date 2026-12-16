@@ -9,7 +9,10 @@ from typing import Any
 
 from loguru import logger
 
+from jmcore.bitcoin import encode_varint
+
 DEFAULT_MAX_FEE_RATE_SAT_VB = 100.0
+P2WPKH_OUTPUT_SCRIPT_SIZE = 22
 
 _LOW_FEE_ERROR = re.compile(
     r"CoinJoin miner fee rate ([0-9]{1,16}\.[0-9]{1,8}) sat/vB is below required "
@@ -54,6 +57,11 @@ class MinimumFeeRateExceedsCapError(ValueError):
 def estimate_p2wpkh_vsize(num_inputs: int, num_outputs: int) -> int:
     """Return the conservative P2WPKH virtual-size estimate used by CoinJoin."""
     return num_inputs * 68 + num_outputs * 31 + 11
+
+
+def output_script_extra_vsize(script: bytes) -> int:
+    """Return the vbytes an output with ``script`` adds over a P2WPKH output."""
+    return len(encode_varint(len(script))) + len(script) - (1 + P2WPKH_OUTPUT_SCRIPT_SIZE)
 
 
 def fee_rate_meets_minimum(fee: int, vsize: int, minimum_fee_rate: float) -> bool:

@@ -220,6 +220,9 @@ class CoinJoinSession:
         # with what was budgeted (avoids residual fee issues).
         self._sweep_tx_fee_budget: int = 0
 
+        # Extra vbytes of the CoinJoin destination over a P2WPKH output.
+        self.destination_extra_vsize: int = 0
+
         # E2E encryption session used for maker communication.
         self.crypto_session: CryptoSession | None = None
 
@@ -248,6 +251,10 @@ class CoinJoinSession:
             round_up_cj_fees=self.config.round_up_cj_fees,
             equalize_cj_fees=self.config.equalize_cj_fees,
         )
+
+    def estimate_vsize(self, num_inputs: int, num_outputs: int) -> int:
+        """Estimate a P2WPKH CoinJoin with the destination output at its real size."""
+        return estimate_p2wpkh_vsize(num_inputs, num_outputs) + self.destination_extra_vsize
 
     def reset(self) -> None:
         """Reset transient session state to a fresh state."""
@@ -283,6 +290,7 @@ class CoinJoinSession:
         self.cj_destination_is_internal = False
         self.taker_change_address = ""
         self._sweep_tx_fee_budget = 0
+        self.destination_extra_vsize = 0
         self.crypto_session = None
         self._fee_rate = None
         self._randomized_fee_rate = None
@@ -1278,7 +1286,7 @@ class CoinJoinSession:
                 mining_fee += residual
             base_fee = self._estimate_tx_fee(num_inputs, num_outputs, use_base_rate=True)
             if (tolerance is None or base_fee / budget <= 1 + tolerance) and fee_rate_meets_minimum(
-                mining_fee, estimate_p2wpkh_vsize(num_inputs, num_outputs), fee_rate_floor
+                mining_fee, self.estimate_vsize(num_inputs, num_outputs), fee_rate_floor
             ):
                 break
             dropped.append(kept.pop())
@@ -1517,7 +1525,7 @@ class CoinJoinSession:
                 # taker's approved total outflow.
                 #
                 # Calculate actual vsize for fee rate logging
-                actual_tx_vsize = estimate_p2wpkh_vsize(num_inputs, num_outputs)
+                actual_tx_vsize = self.estimate_vsize(num_inputs, num_outputs)
 
                 # Use the budget as the tx_fee
                 tx_fee = self._sweep_tx_fee_budget
@@ -1867,8 +1875,7 @@ class CoinJoinSession:
         """
         import math
 
-        # P2WPKH: ~68 vbytes per input, 31 vbytes per output, ~11 overhead
-        vsize = estimate_p2wpkh_vsize(num_inputs, num_outputs)
+        vsize = self.estimate_vsize(num_inputs, num_outputs)
 
         # Use base rate for deterministic calculations (sweeps),
         # otherwise use the session's randomized rate for privacy
@@ -2000,7 +2007,7 @@ class CoinJoinSession:
             utxo["value"] for session in self.maker_sessions.values() for utxo in session.utxos
         )
         fee = total_input - sum(output.value for output in tx.outputs)
-        vsize = estimate_p2wpkh_vsize(len(tx.inputs), len(tx.outputs))
+        vsize = self.estimate_vsize(len(tx.inputs), len(tx.outputs))
         if fee < 0:
             return "CoinJoin has a negative miner fee"
         if fee > self.config.max_fee_rate_sat_vb * vsize:
