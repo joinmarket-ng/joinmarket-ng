@@ -408,3 +408,37 @@ def test_strict_inputs_do_not_expand_for_podle_retry(tmp_path: Path) -> None:
 
     assert taker._session._expand_preselected_utxos_same_mixdepth(0) == 0
     wallet.get_all_utxos.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_neutrino_taker_skips_bond_lookups_for_known_incompatible_makers(
+    tmp_path: Path,
+) -> None:
+    selected = make_utxo(txid_char="a", value=25_000_000, confirmations=10)
+    backend = _backend()
+    backend.requires_neutrino_metadata = Mock(return_value=True)
+    taker = Taker(_wallet([selected]), backend, _config(tmp_path))
+    compatible = _offer().model_copy(
+        update={"counterparty": "compatible", "features": {"neutrino_compat": True}}
+    )
+    flagged = _offer().model_copy(update={"counterparty": "flagged", "neutrino_compat": True})
+    unknown = _offer().model_copy(update={"counterparty": "unknown"})
+    incompatible = _offer().model_copy(
+        update={"counterparty": "incompatible", "features": {"peerlist_features": True}}
+    )
+    taker.directory_client.fetch_orderbook = AsyncMock(
+        return_value=[compatible, flagged, unknown, incompatible]
+    )
+    taker._update_offers_with_bond_values = AsyncMock()  # type: ignore[method-assign]
+    taker.orderbook_manager.select_makers = Mock(  # type: ignore[method-assign]
+        return_value=({}, 0)
+    )
+
+    await taker.do_coinjoin(
+        amount=5_000_000,
+        destination="INTERNAL",
+        mixdepth=0,
+        input_utxos=[f"{selected.txid}:{selected.vout}"],
+    )
+
+    taker._update_offers_with_bond_values.assert_awaited_once_with([compatible, flagged, unknown])

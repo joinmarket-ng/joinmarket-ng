@@ -5,7 +5,7 @@ Unit tests for fidelity bond verification in Taker.
 from __future__ import annotations
 
 import time
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from jmcore.models import NetworkType, Offer, OfferType
@@ -223,6 +223,53 @@ async def test_update_offers_bond_unconfirmed_utxo(mock_wallet, mock_backend, mo
     await taker._update_offers_with_bond_values([offer])
 
     assert offer.fidelity_bond_value == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("conclusive", "warned"), [(False, True), (True, False)])
+async def test_unresolved_bonds_stay_bondless_and_warn(
+    mock_wallet, mock_backend, mock_config, conclusive: bool, warned: bool
+):
+    """A bond the backend could not resolve gets no weight, and the user is told."""
+    taker = Taker(mock_wallet, mock_backend, mock_config)
+    txid = "d" * 64
+    offer = Offer(
+        ordertype=OfferType.SW0_RELATIVE,
+        oid=0,
+        minsize=10000,
+        maxsize=1000000,
+        txfee=1000,
+        cjfee="0.001",
+        counterparty="Maker1",
+        fidelity_bond_data={
+            "utxo_txid": txid,
+            "utxo_vout": 0,
+            "locktime": int(time.time()) + 10000,
+            "utxo_pub": TEST_PUBKEY_HEX,
+            "cert_expiry": VALID_CERT_EXPIRY,
+        },
+    )
+    mock_backend.verify_bonds = AsyncMock(
+        return_value=[
+            BondVerificationResult(
+                txid=txid,
+                vout=0,
+                value=0,
+                confirmations=0,
+                block_time=0,
+                valid=False,
+                error="HTTP 504",
+                conclusive=conclusive,
+            )
+        ]
+    )
+
+    with patch("taker.taker.logger") as logger:
+        await taker._update_offers_with_bond_values([offer])
+
+    assert offer.fidelity_bond_value == 0
+    warnings = [str(call.args[0]) for call in logger.warning.call_args_list]
+    assert any("Could not verify 1 of 1 fidelity bonds" in w for w in warnings) is warned
 
 
 @pytest.mark.asyncio

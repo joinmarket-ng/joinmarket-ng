@@ -966,6 +966,13 @@ class Taker(TakerMonitoringMixin):
         current_time = int(time.time())
         claim_values: dict[tuple[str, int, str], int] = {}
 
+        unresolved = sum(1 for result in results if not result.valid and not result.conclusive)
+        if unresolved:
+            logger.warning(
+                f"Could not verify {unresolved} of {len(requests)} fidelity bonds with this "
+                f"backend; their makers are treated as bondless for this CoinJoin"
+            )
+
         for request, result in zip(requests, results, strict=True):
             if (result.txid, result.vout) != (request.txid, request.vout):
                 logger.warning(
@@ -1432,8 +1439,18 @@ class Taker(TakerMonitoringMixin):
                         f"support peerlist_features."
                     )
 
-            # Verify and calculate fidelity bond values
-            await self._update_offers_with_bond_values(offers)
+            # Verify and calculate fidelity bond values. Offers known to lack a
+            # required feature are never selected, so skip their bond lookups.
+            bond_offers = offers
+            if required_features:
+                bond_offers = [
+                    o
+                    for o in offers
+                    if not o.features
+                    or o.features.get(FEATURE_NEUTRINO_COMPAT)
+                    or o.neutrino_compat
+                ]
+            await self._update_offers_with_bond_values(bond_offers)
 
             self.orderbook_manager.update_offers(offers)
 
