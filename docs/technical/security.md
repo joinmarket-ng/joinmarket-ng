@@ -272,6 +272,7 @@ the daemon to untrusted clients without an appropriate access-control boundary.
 - run neutrino infrastructure you trust and route traffic with Tor where possible
 - neutrino-api supports TLS with certificate pinning and bearer-token authentication, enabled by default; see [Neutrino TLS](neutrino-tls.md) for setup details
 - the TLS certificate is self-signed and pinned on first use (TOFU model), so only the specific neutrino-api instance that generated it is trusted
+- a Neutrino taker verifies counterparty fidelity bonds by scanning compact filters forward from a start height, so it only sees bonds confirmed inside that window. The window is at least the last ~2 years (105120 blocks) and is never narrowed by the wallet's own creation height; an earlier `scan_start_height` widens it down to the bond epoch. Bonds that cannot be verified (older than the window, or lookups that time out) give their makers no selection weight, and the taker logs a warning with the count. A full-node backend has no such limit, so large and old bonds weigh less against Sybil makers for Neutrino takers
 
 ## Operational Advice
 

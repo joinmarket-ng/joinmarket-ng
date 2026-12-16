@@ -1140,6 +1140,78 @@ class TestNeutrinoFidelityBonds:
             f"value={bond_utxo.value} locktime={bond_utxo.locktime}"
         )
 
+    async def test_peer_bond_older_than_wallet_creation_is_verified(
+        self,
+        neutrino_backend,
+        neutrino_url,
+        neutrino_tls_cert,
+        neutrino_auth_token,
+        ensure_blockchain_ready,
+    ):
+        """A taker created after a counterparty's bond confirmed still sees it.
+
+        neutrino-api scans forward from ``start_height``; peer bond lookups used
+        to start at the taker's own wallet creation height and miss older bonds.
+        """
+        import asyncio
+        import secrets
+
+        from jmcore.btc_script import derive_bond_address
+        from jmwallet.backends.base import BondVerificationRequest
+
+        from tests.e2e.rpc_utils import TEST_FUNDER_WALLET, rpc_call
+
+        utxo_pub = bytes.fromhex(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        )
+        locktime = 1_893_456_000 + secrets.randbelow(10_000) * 86_400
+        bond = derive_bond_address(utxo_pub, locktime, "regtest")
+        try:
+            txid = await rpc_call(
+                "sendtoaddress", [bond.address, 0.01], wallet=TEST_FUNDER_WALLET
+            )
+        except Exception as exc:
+            pytest.skip(f"test-funder wallet unavailable: {exc}")
+        tx = await rpc_call("gettransaction", [txid], wallet=TEST_FUNDER_WALLET)
+        vout = next(d["vout"] for d in tx["details"] if d["address"] == bond.address)
+        miner = await rpc_call(
+            "getnewaddress", ["", "bech32"], wallet=TEST_FUNDER_WALLET
+        )
+        await rpc_call("generatetoaddress", [6, miner])
+        tip = await rpc_call("getblockcount")
+
+        for _ in range(60):
+            if await neutrino_backend.get_block_height() >= tip:
+                break
+            await asyncio.sleep(1)
+
+        taker_backend = NeutrinoBackend(
+            neutrino_url=neutrino_url,
+            network="regtest",
+            tls_cert_path=neutrino_tls_cert,
+            auth_token=neutrino_auth_token,
+        )
+        taker_backend.set_wallet_creation_height(tip)
+        try:
+            [result] = await taker_backend.verify_bonds(
+                [
+                    BondVerificationRequest(
+                        txid=txid,
+                        vout=vout,
+                        utxo_pub=utxo_pub,
+                        locktime=locktime,
+                        address=bond.address,
+                        scriptpubkey=bond.scriptpubkey.hex(),
+                    )
+                ]
+            )
+        finally:
+            await taker_backend.close()
+
+        assert result.valid, result.error
+        assert result.value == 1_000_000
+        assert result.confirmations >= 6
+
     async def test_mnemonic_recovery_discovers_and_persists_bond(
         self,
         neutrino_backend,

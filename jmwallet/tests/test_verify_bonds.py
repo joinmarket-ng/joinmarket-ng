@@ -96,6 +96,7 @@ class TestBaseVerifyBonds:
 
         assert len(results) == 1
         assert results[0].valid is False
+        assert results[0].conclusive is True
         assert "not found" in results[0].error.lower()
 
     @pytest.mark.asyncio()
@@ -131,6 +132,7 @@ class TestBaseVerifyBonds:
 
         assert len(results) == 1
         assert results[0].valid is False
+        assert results[0].conclusive is False
         assert "RPC down" in results[0].error
         assert bonds[0].txid not in caplog.text
         assert "RPC down" not in caplog.text

@@ -104,6 +104,8 @@
 
 # Number of blocks to look back from tip for neutrino wallet rescans.
 # Default: 105120 (~2 years). Only used when scan_start_height is not set.
+# Counterparty fidelity bonds are always looked up from at least ~2 years back,
+# so bonds older than that window are not seen by Neutrino takers.
 # neutrino_scan_lookback_blocks = 105120
 
 # Neutrino-api security settings (auto-TLS + API token authentication).

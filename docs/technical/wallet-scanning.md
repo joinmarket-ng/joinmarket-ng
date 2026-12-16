@@ -298,3 +298,5 @@ recovery may scan from genesis and can take a long time. The configured
 `scan_start_height` and `scan_lookback_blocks` control the initial smart import,
 not an explicit full recovery or repair rescan. Incomplete bond recovery requires
 an explicit retry rather than restarting during the next balance query.
+
+The creation height only bounds scans for the wallet's own coins. Counterparty fidelity bonds checked by a Neutrino taker or orderbook watcher are looked up from at least ~2 years before the tip, or from an earlier `scan_start_height` or scan floor, never from the creation height (see [Security](security.md#neutrino-notes)).

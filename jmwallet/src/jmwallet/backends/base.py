@@ -141,6 +141,9 @@ class BondVerificationResult:
     """Whether the bond UTXO exists, is unspent, and has positive confirmations"""
     error: str | None = None
     """Error description if verification failed"""
+    conclusive: bool = True
+    """False when the backend could not reach a chain conclusion (lookup failed,
+    timed out, or did not cover the whole range where the bond could exist)."""
 
 
 class BlockchainBackend(ABC):
@@ -697,6 +700,7 @@ class BlockchainBackend(ABC):
                         block_time=0,
                         valid=False,
                         error=str(e),
+                        conclusive=False,
                     )
 
         results = await asyncio.gather(*[_verify_one(b) for b in bonds])

@@ -62,6 +62,11 @@ _HASH_TO_NETWORK: dict[str, str] = {h: n for n, h in GENESIS_BLOCK_HASHES.items(
 # 610000 was mined in late December 2019, so no bond can be funded before it.
 FIDELITY_BOND_EPOCH_HEIGHT_MAINNET = 610_000
 
+# Counterparty fidelity bonds are looked up at least this far back from the
+# tip, whatever the wallet's own scan settings. It matches the neutrino-api
+# default compact filter prefetch window (about two years).
+PEER_BOND_LOOKBACK_BLOCKS = 105_120
+
 
 class NeutrinoNetworkMismatchError(Exception):
     """Raised when the neutrino server is serving a different network."""
@@ -1156,6 +1161,21 @@ class NeutrinoBackend(BlockchainBackend):
         )
         return start
 
+    def _peer_bond_scan_start(self, tip_height: int) -> int:
+        """Lowest height to look up counterparty fidelity bonds from.
+
+        A peer's bond can be older than this wallet, so the wallet creation
+        height never narrows the window. An explicit ``scan_start_height`` or a
+        completed scan floor can only widen it, down to the bond epoch.
+        """
+        lookback = max(self._scan_lookback_blocks, PEER_BOND_LOOKBACK_BLOCKS)
+        start = tip_height - lookback
+        if self._explicit_scan_start_height is not None:
+            start = min(start, self._explicit_scan_start_height)
+        if self._wallet_scan_floor is not None:
+            start = min(start, self._wallet_scan_floor)
+        return max(start, self._bond_epoch_height, 0)
+
     async def get_utxos(self, addresses: list[str]) -> list[UTXO]:
         """
         Get UTXOs for given addresses using neutrino's rescan capability.
@@ -1765,43 +1785,64 @@ class NeutrinoBackend(BlockchainBackend):
 
         For each bond:
         1. Use the pre-computed P2WSH address (derived from utxo_pub + locktime)
-        2. Query ``v1/utxo/{txid}/{vout}?address={addr}&start_height={scan_start_height}``
+        2. Query ``v1/utxo/{txid}/{vout}?address={addr}&start_height={start}``
         3. Parse the response to determine value, confirmations, and block time
 
-        Uses scan_start_height (defaulting to the network's minimum valid blockheight)
-        instead of scanning from genesis. This is safe because fidelity bonds can only
-        exist after SegWit activation, and dramatically faster on long chains.
+        neutrino-api scans forward from ``start``, so a bond confirmed before it
+        is not found. ``start`` comes from :meth:`_peer_bond_scan_start`, never
+        from this wallet's creation height. A miss is conclusive only when the
+        scan covered every height where a bond can exist.
         """
         if not bonds:
             return []
 
         current_height = await self.get_block_height()
+        scan_start = self._peer_bond_scan_start(current_height)
+        not_found_conclusive = scan_start <= self._bond_epoch_height
+        not_found_error = (
+            "UTXO not found"
+            if not_found_conclusive
+            else f"UTXO not found at or after height {scan_start}"
+        )
 
-        # ``verify_bonds()`` can be called before the first wallet sync has run
-        # on this backend instance (e.g. jmwalletd taker flow where wallet sync
-        # may use a different backend object). In that case ``_scan_start_height``
-        # is still the constructor default (often 0 on signet/regtest), which can
-        # trigger very deep scans and slow responses. Resolve it lazily from tip.
-        resolved_scan_start = await self._resolve_scan_start_height(current_height)
-        self._scan_start_height = resolved_scan_start
+        # Releases before the peer bond window looked up from the wallet's own
+        # scan start. When that is later (a shorter, cheaper scan) and the wide
+        # lookup times out, retry from it so no bond visible before is lost.
+        previous_start = await self._resolve_scan_start_height(current_height)
+        fallback_start = previous_start if previous_start > scan_start else None
 
         semaphore = asyncio.Semaphore(10)
+
+        async def _lookup(bond: BondVerificationRequest) -> Any:
+            endpoint = f"v1/utxo/{bond.txid}/{bond.vout}"
+            try:
+                return await self._api_call(
+                    "GET", endpoint, params={"address": bond.address, "start_height": scan_start}
+                )
+            except (httpx.HTTPStatusError, httpx.TimeoutException) as exc:
+                timed_out = isinstance(exc, httpx.TimeoutException) or (
+                    exc.response.status_code in (503, 504)
+                )
+                if fallback_start is None or not timed_out:
+                    raise
+                try:
+                    response = await self._api_call(
+                        "GET",
+                        endpoint,
+                        params={"address": bond.address, "start_height": fallback_start},
+                    )
+                except httpx.HTTPStatusError as retry_exc:
+                    if retry_exc.response.status_code == 404:
+                        raise exc from retry_exc
+                    raise
+                if response is None:
+                    raise exc
+                return response
 
         async def _verify_one(bond: BondVerificationRequest) -> BondVerificationResult:
             async with semaphore:
                 try:
-                    # Use the neutrino-api single-UTXO endpoint with address hint
-                    # Start from _scan_start_height instead of genesis for performance.
-                    # Bonds require SegWit (P2WSH) so they cannot exist before
-                    # the network's minimum valid blockheight.
-                    response = await self._api_call(
-                        "GET",
-                        f"v1/utxo/{bond.txid}/{bond.vout}",
-                        params={
-                            "address": bond.address,
-                            "start_height": resolved_scan_start,
-                        },
-                    )
+                    response = await _lookup(bond)
 
                     if response is None:
                         return BondVerificationResult(
@@ -1811,7 +1852,8 @@ class NeutrinoBackend(BlockchainBackend):
                             confirmations=0,
                             block_time=0,
                             valid=False,
-                            error="UTXO not found",
+                            error=not_found_error,
+                            conclusive=not_found_conclusive,
                         )
 
                     if not response.get("unspent", False):
@@ -1908,13 +1950,11 @@ class NeutrinoBackend(BlockchainBackend):
                             confirmations=0,
                             block_time=0,
                             valid=False,
-                            error="UTXO not found",
+                            error=not_found_error,
+                            conclusive=not_found_conclusive,
                         )
-                    logger.warning(
-                        "Bond verification failed for {}:{}: {}",
-                        bond.txid,
-                        bond.vout,
-                        e,
+                    logger.bind(sensitive=True).debug(
+                        "Bond verification failed for {}:{}: {}", bond.txid, bond.vout, e
                     )
                     return BondVerificationResult(
                         txid=bond.txid,
@@ -1923,14 +1963,12 @@ class NeutrinoBackend(BlockchainBackend):
                         confirmations=0,
                         block_time=0,
                         valid=False,
-                        error=str(e),
+                        error=f"HTTP {e.response.status_code}",
+                        conclusive=False,
                     )
                 except Exception as e:
-                    logger.warning(
-                        "Bond verification failed for {}:{}: {}",
-                        bond.txid,
-                        bond.vout,
-                        e,
+                    logger.bind(sensitive=True).debug(
+                        "Bond verification failed for {}:{}: {}", bond.txid, bond.vout, e
                     )
                     return BondVerificationResult(
                         txid=bond.txid,
@@ -1939,15 +1977,19 @@ class NeutrinoBackend(BlockchainBackend):
                         confirmations=0,
                         block_time=0,
                         valid=False,
-                        error=str(e),
+                        error=str(e) or type(e).__name__,
+                        conclusive=False,
                     )
 
         results = await asyncio.gather(*[_verify_one(b) for b in bonds])
-        logger.debug(
-            "Verified {} bonds via neutrino: {} valid, {} invalid",
+        logger.info(
+            "Verified {} bonds via neutrino from height {}: {} valid, {} invalid, "
+            "{} without a conclusion",
             len(bonds),
+            scan_start,
             sum(1 for r in results if r.valid),
-            sum(1 for r in results if not r.valid),
+            sum(1 for r in results if not r.valid and r.conclusive),
+            sum(1 for r in results if not r.conclusive),
         )
         return list(results)
 
