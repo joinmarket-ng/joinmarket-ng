@@ -86,16 +86,206 @@ async def test_socket_limit_counts_generation_states_not_nick_hints(bot: MakerBo
                 nick="J5Duplicate", verified=True
             )
 
-    incoming = _connection()
-    await bot._on_direct_connection(incoming, "peer:1", generation_id=1)
+    victims = [
+        connection
+        for generation in bot.generations.values()
+        for connection in generation.direct_connection_states
+    ]
+    bot.running = True
+    incoming = _hanging_connection()
+    task = asyncio.create_task(bot._on_direct_connection(incoming, "peer:1", generation_id=1))
+    await asyncio.sleep(0)
 
     assert (
         sum(len(generation.direct_connection_states) for generation in bot.generations.values())
         == 256
     )
-    assert incoming not in replacement.direct_connection_states
+    assert incoming in replacement.direct_connection_states
     assert replacement.direct_connections["J5Duplicate"] is newer_hint
+    assert sum(1 for victim in victims if victim.close.await_count == 1) == 1
+    incoming.close.assert_not_awaited()
+    await _finish(task, incoming)
+
+
+def _hanging_connection() -> MagicMock:
+    """Connection whose receive blocks until it is closed."""
+    connection = _connection()
+    connection.is_connected.return_value = True
+    closed = asyncio.Event()
+
+    async def close() -> None:
+        closed.set()
+
+    async def receive() -> bytes:
+        await closed.wait()
+        return b"x"
+
+    connection.close = AsyncMock(side_effect=close)
+    connection.receive = receive
+    return connection
+
+
+async def _finish(task: asyncio.Task[None], connection: MagicMock) -> None:
+    await connection.close()
+    await asyncio.wait_for(task, timeout=1)
+
+
+def _fill(
+    bot: MakerBot, generation_id: int, count: int, start: float, **state: Any
+) -> list[MagicMock]:
+    generation = bot.generations[generation_id]
+    connections = []
+    for index in range(count):
+        connection = _connection()
+        generation.direct_connection_states[connection] = DirectConnectionState(
+            accepted_at=start + index, **state
+        )
+        connections.append(connection)
+    return connections
+
+
+def _protect(bot: MakerBot, generation_id: int, connection: MagicMock, nick: str) -> None:
+    generation = bot.generations[generation_id]
+    state = generation.direct_connection_states[connection]
+    state.nick = nick
+    state.verified = True
+    generation.direct_connections[nick] = connection
+    bot.active_sessions[(generation_id, nick)] = MagicMock()
+
+
+def _total(bot: MakerBot) -> int:
+    return sum(len(generation.direct_connection_states) for generation in bot.generations.values())
+
+
+@pytest.mark.asyncio
+async def test_cap_evicts_oldest_unprotected_socket_across_generations(
+    bot: MakerBot, monkeypatch
+) -> None:
+    monkeypatch.setattr(direct_connection, "_MAX_DIRECT_CONNECTIONS", 4)
+    bot.generations[1] = _generation(bot, 1)
+    old_gen0 = _fill(bot, 0, 2, start=100.0)
+    old_gen1 = _fill(bot, 1, 2, start=50.0)
+    bot.generations[1].direct_connections["J5Hint"] = old_gen1[0]
+    bot.generations[1].direct_connection_states[old_gen1[0]].nick = "J5Hint"
+
+    bot.running = True
+    incoming = _hanging_connection()
+    task = asyncio.create_task(bot._on_direct_connection(incoming, "peer:1"))
+    await asyncio.sleep(0)
+
+    assert old_gen1[0] not in bot.generations[1].direct_connection_states
+    assert "J5Hint" not in bot.generations[1].direct_connections
+    old_gen1[0].close.assert_awaited_once_with()
+    assert old_gen1[1] in bot.generations[1].direct_connection_states
+    assert all(connection in bot.generations[0].direct_connection_states for connection in old_gen0)
+    assert incoming in bot.generations[0].direct_connection_states
+    assert _total(bot) == 4
+    await _finish(task, incoming)
+
+
+@pytest.mark.asyncio
+async def test_cap_never_evicts_socket_backing_an_active_session(
+    bot: MakerBot, monkeypatch
+) -> None:
+    monkeypatch.setattr(direct_connection, "_MAX_DIRECT_CONNECTIONS", 3)
+    oldest, middle, newest = _fill(bot, 0, 3, start=10.0)
+    _protect(bot, 0, oldest, "J5Active")
+
+    bot.running = True
+    incoming = _hanging_connection()
+    task = asyncio.create_task(bot._on_direct_connection(incoming, "peer:1"))
+    await asyncio.sleep(0)
+
+    generation = bot.generations[0]
+    assert oldest in generation.direct_connection_states
+    assert generation.direct_connections["J5Active"] is oldest
+    assert middle not in generation.direct_connection_states
+    assert newest in generation.direct_connection_states
+    oldest.close.assert_not_awaited()
+    middle.close.assert_awaited_once_with()
+    await _finish(task, incoming)
+
+
+@pytest.mark.asyncio
+async def test_cap_evicts_verified_duplicate_that_is_not_the_routing_hint(
+    bot: MakerBot, monkeypatch
+) -> None:
+    monkeypatch.setattr(direct_connection, "_MAX_DIRECT_CONNECTIONS", 2)
+    stale_duplicate, current = _fill(bot, 0, 2, start=10.0)
+    _protect(bot, 0, stale_duplicate, "J5Dup")
+    _protect(bot, 0, current, "J5Dup")
+
+    bot.running = True
+    incoming = _hanging_connection()
+    task = asyncio.create_task(bot._on_direct_connection(incoming, "peer:1"))
+    await asyncio.sleep(0)
+
+    generation = bot.generations[0]
+    assert stale_duplicate not in generation.direct_connection_states
+    assert generation.direct_connections["J5Dup"] is current
+    stale_duplicate.close.assert_awaited_once_with()
+    await _finish(task, incoming)
+
+
+@pytest.mark.asyncio
+async def test_cap_does_not_protect_verified_socket_without_active_session(
+    bot: MakerBot, monkeypatch
+) -> None:
+    monkeypatch.setattr(direct_connection, "_MAX_DIRECT_CONNECTIONS", 2)
+    first, second = _fill(bot, 0, 2, start=10.0)
+    _protect(bot, 0, first, "J5Idle")
+    del bot.active_sessions[(0, "J5Idle")]
+    _protect(bot, 0, second, "J5Busy")
+
+    bot.running = True
+    incoming = _hanging_connection()
+    task = asyncio.create_task(bot._on_direct_connection(incoming, "peer:1"))
+    await asyncio.sleep(0)
+
+    assert first not in bot.generations[0].direct_connection_states
+    assert second in bot.generations[0].direct_connection_states
+    await _finish(task, incoming)
+
+
+@pytest.mark.asyncio
+async def test_cap_rejects_newcomer_when_every_socket_is_protected(
+    bot: MakerBot, monkeypatch
+) -> None:
+    monkeypatch.setattr(direct_connection, "_MAX_DIRECT_CONNECTIONS", 2)
+    protected = _fill(bot, 0, 2, start=10.0)
+    for index, connection in enumerate(protected):
+        _protect(bot, 0, connection, f"J5Active{index}")
+
+    incoming = _connection()
+    await bot._on_direct_connection(incoming, "peer:1")
+
+    assert incoming not in bot.generations[0].direct_connection_states
     incoming.close.assert_awaited_once_with()
+    assert all(connection.close.await_count == 0 for connection in protected)
+    assert _total(bot) == 2
+
+
+@pytest.mark.asyncio
+async def test_evicted_handler_exits_without_freeing_the_newcomer_slot(
+    bot: MakerBot, monkeypatch
+) -> None:
+    monkeypatch.setattr(direct_connection, "_MAX_DIRECT_CONNECTIONS", 1)
+    bot.running = True
+    victim = _hanging_connection()
+    victim_task = asyncio.create_task(bot._on_direct_connection(victim, "victim:1"))
+    await asyncio.sleep(0)
+    assert victim in bot.generations[0].direct_connection_states
+
+    incoming = _hanging_connection()
+    incoming_task = asyncio.create_task(bot._on_direct_connection(incoming, "incoming:1"))
+    await asyncio.wait_for(victim_task, timeout=1)
+
+    assert victim not in bot.generations[0].direct_connection_states
+    assert incoming in bot.generations[0].direct_connection_states
+    assert _total(bot) == 1
+    assert victim.close.await_count >= 1
+    await _finish(incoming_task, incoming)
+    assert _total(bot) == 0
 
 
 @pytest.mark.asyncio

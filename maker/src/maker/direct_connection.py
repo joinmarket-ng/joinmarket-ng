@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from jmcore.crypto import NickIdentity, verify_signed_privmsg
 from jmcore.directory_client import DirectoryClient
@@ -72,6 +72,32 @@ class DirectConnectionState:
     verified: bool = False
     prehandshake_drops: int = 0
     rate_limited_drops: int = 0
+    accepted_at: float = field(default_factory=time.monotonic, compare=False)
+
+
+def _select_eviction_victim(bot: MakerBotProtocol) -> tuple[TCPConnection, int] | None:
+    """Return the oldest socket not backing a live CoinJoin session, with its generation.
+
+    A socket is protected only while it is verified, is the current routing hint
+    for its nick, and that nick has an active session in the same generation.
+    Protected sockets are therefore bounded by the active session cap, so
+    self-generated identities cannot pin every slot.
+    """
+    victim: tuple[TCPConnection, int] | None = None
+    victim_accepted_at = 0.0
+    for generation_id, generation in bot.generations.items():
+        for connection, state in generation.direct_connection_states.items():
+            if (
+                state.verified
+                and state.nick is not None
+                and generation.direct_connections.get(state.nick) is connection
+                and (generation_id, state.nick) in bot.active_sessions
+            ):
+                continue
+            if victim is None or state.accepted_at < victim_accepted_at:
+                victim = (connection, generation_id)
+                victim_accepted_at = state.accepted_at
+    return victim
 
 
 async def _handle_direct_public_message(
@@ -605,25 +631,50 @@ class DirectConnectionMixin:
         # Generation state is authoritative. The compatibility aliases point
         # at the current generation, but counting only a nick routing hint or
         # the current generation would let duplicate nicks and rotations evade
-        # this process-wide socket bound. This check and insertion deliberately
-        # have no await between them.
+        # this process-wide socket bound. At the bound the oldest socket that
+        # does not back an active session is evicted, so self-generated
+        # identities cannot starve real takers. The count, eviction and
+        # insertion deliberately have no await between them.
+        evicted: TCPConnection | None = None
         if connection not in states:
             direct_connection_count = sum(
                 len(generation.direct_connection_states) for generation in self.generations.values()
             )
             if direct_connection_count >= _MAX_DIRECT_CONNECTIONS:
-                logger.warning("Rejecting direct connection because the socket limit is reached")
-                logger.bind(sensitive=True).warning(
-                    f"Rejecting direct connection from {peer_str}: "
-                    f"{direct_connection_count}/{_MAX_DIRECT_CONNECTIONS} sockets in use"
+                victim = _select_eviction_victim(self)
+                if victim is None:
+                    self._log_rate_limited(
+                        "direct_socket_limit",
+                        "Rejecting direct connection because the socket limit is reached",
+                        interval=_FLOOD_LOG_INTERVAL_SEC,
+                    )
+                    self._log_rate_limited(
+                        "direct_socket_limit_sensitive",
+                        f"Rejecting direct connection from {peer_str}: "
+                        f"{direct_connection_count}/{_MAX_DIRECT_CONNECTIONS} sockets in use",
+                        interval=_FLOOD_LOG_INTERVAL_SEC,
+                        sensitive=True,
+                    )
+                    await connection.close()
+                    return
+                evicted, evicted_generation_id = victim
+                self._remove_direct_connection(evicted, evicted_generation_id)
+                self._log_rate_limited(
+                    "direct_socket_evicted",
+                    "Direct socket limit reached, evicting the oldest socket without a session",
+                    level="info",
+                    interval=_FLOOD_LOG_INTERVAL_SEC,
                 )
-                await connection.close()
-                return
             states[connection] = DirectConnectionState()
 
         unauthenticated_deadline = time.monotonic() + _DIRECT_CONNECTION_UNAUTHENTICATED_TIMEOUT_SEC
 
         try:
+            if evicted is not None:
+                try:
+                    await evicted.close()
+                except Exception as e:
+                    logger.bind(sensitive=True).trace(f"Failed to close evicted direct socket: {e}")
             # Keep connection open and process messages
             while self.running and connection.is_connected():
                 state = states.get(connection)
