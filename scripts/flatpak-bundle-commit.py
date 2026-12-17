@@ -113,7 +113,9 @@ def bundle_commit(data: bytes) -> str:
         else:
             raise BundleRejected(f"unexpected header key {key!r}")
 
-    missing = ({"flatpak", "ostree.endianness"} | set(expected_strings) | expected_parts) - seen
+    missing = (
+        {"flatpak", "ostree.endianness"} | set(expected_strings) | expected_parts
+    ) - seen
     if missing:
         raise BundleRejected(f"missing header keys: {', '.join(sorted(missing))}")
 
@@ -130,7 +132,10 @@ def main(argv: list[str]) -> int:
         gi.require_version("GLib", "2.0")
         from gi.repository import GLib  # noqa: F401
     except (ImportError, ValueError):
-        print("PyGObject (python3-gi) is required to read Flatpak bundles", file=sys.stderr)
+        print(
+            "PyGObject (python3-gi) is required to read Flatpak bundles",
+            file=sys.stderr,
+        )
         return EXIT_MISSING_GI
     try:
         print(bundle_commit(Path(argv[1]).read_bytes()))
