@@ -63,6 +63,7 @@ from taker.models import MakerSession, PhaseResult, TakerState
 from taker.monitoring import TakerMonitoringMixin
 from taker.multi_directory import MultiDirectoryClient
 from taker.orderbook import (
+    MakerChoice,
     OrderbookManager,
     calculate_cj_fee,
     calculate_cj_fee_plan,
@@ -1946,12 +1947,22 @@ class Taker(TakerMonitoringMixin):
             return None
 
         logger.info(f"Launching interactive maker selector ({len(choices)} makers, need {n})...")
+
+        def fee_total(makers: list[MakerChoice]) -> int:
+            return self.orderbook_manager.selection_fee(makers, cj_amount)
+
         picked: list[str] = []
         notice = ""
         while True:
             try:
                 picked = select_makers_interactive(
-                    choices, n, cj_amount, is_sweep=is_sweep, selected=picked, notice=notice
+                    choices,
+                    n,
+                    cj_amount,
+                    is_sweep=is_sweep,
+                    selected=picked,
+                    notice=notice,
+                    fee_total=fee_total,
                 )
             except RuntimeError as e:
                 reason = str(e)

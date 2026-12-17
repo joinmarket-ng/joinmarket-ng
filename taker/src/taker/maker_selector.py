@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import curses
 import sys
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 
 from jmcore.models import OfferType
 from jmwallet.utxo_tui import adjust_scroll, draw_resize_prompt
 
 from taker.orderbook import MakerChoice
+
+FeeTotal = Callable[[list[MakerChoice]], int]
 
 _CONTROLS_HINT = (
     "Space/Tab: toggle | j/k: navigate | d: deselect all | Enter: confirm | q/Esc: cancel"
@@ -102,6 +104,7 @@ def _draw(
     required: int,
     amount_line: str,
     notice: str,
+    fee_total: FeeTotal | None,
 ) -> int:
     """Draw one frame and return the scroll offset that keeps the cursor visible."""
     height, width = stdscr.getmaxyx()
@@ -132,7 +135,11 @@ def _draw(
             attr = curses.color_pair(1)
         stdscr.addnstr(_HEADER_ROWS + row, 0, line, usable, attr)
 
-    status = notice or f"Selected {len(selected)} / {required}"
+    status = notice
+    if not status:
+        picked = [choices[i] for i in sorted(selected)]
+        fees = f", maker fees: {fee_total(picked):,} sats" if fee_total else ""
+        status = f"Selected {len(selected)} / {required}{fees}"
     status_attr = curses.color_pair(4) if notice else curses.A_NORMAL
     stdscr.addnstr(height - 2, 0, status, usable, status_attr)
     stdscr.addnstr(height - 1, 0, _CONTROLS_HINT, usable)
@@ -146,6 +153,7 @@ def _run_maker_selector(
     amount_line: str,
     preselected: Collection[str] = (),
     notice: str = "",
+    fee_total: FeeTotal | None = None,
 ) -> list[str]:
     """Run the curses maker picker and return the selected nicks (empty if cancelled)."""
     curses.curs_set(0)
@@ -180,6 +188,7 @@ def _run_maker_selector(
                 required,
                 amount_line,
                 notice,
+                fee_total,
             )
         except curses.error:
             draw_resize_prompt(stdscr, width)
@@ -240,6 +249,7 @@ def select_makers_interactive(
     is_sweep: bool = False,
     selected: Collection[str] = (),
     notice: str = "",
+    fee_total: FeeTotal | None = None,
 ) -> list[str]:
     """Let the user pick exactly ``required`` makers from ``choices``.
 
@@ -261,6 +271,8 @@ def select_makers_interactive(
         selected: Nicks to start with selected, e.g. a pick being corrected
         notice: Message shown until the first key press, e.g. why the
             previous pick cannot be used
+        fee_total: Total maker fee for the selected makers, shown with
+            the selection count (it knows rounding and equalization)
 
     Returns:
         The selected nicks, or an empty list if cancelled
@@ -278,4 +290,6 @@ def select_makers_interactive(
         if is_sweep
         else f"CoinJoin amount: {cj_amount:,} sats"
     )
-    return curses.wrapper(_run_maker_selector, choices, required, amount_line, selected, notice)
+    return curses.wrapper(
+        _run_maker_selector, choices, required, amount_line, selected, notice, fee_total
+    )

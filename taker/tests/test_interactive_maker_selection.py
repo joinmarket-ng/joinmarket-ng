@@ -117,6 +117,16 @@ class TestSelectableMakers:
         assert "maker3" in {c.nick for c in relaxed.selectable_makers(CJ_AMOUNT)}
 
 
+@pytest.mark.parametrize(("equalize", "expected"), [(False, 400), (True, 600)])
+def test_selection_fee_follows_the_fee_plan(tmp_path: Path, equalize: bool, expected: int) -> None:
+    manager = OrderbookManager(
+        MaxCjFee(abs_fee=50_000, rel_fee="0.1"), data_dir=tmp_path, equalize_cj_fees=equalize
+    )
+    manager.update_offers([_offer("cheap"), _offer("dear").model_copy(update={"cjfee": 300})])
+
+    assert manager.selection_fee(manager.selectable_makers(CJ_AMOUNT), CJ_AMOUNT) == expected
+
+
 SWEEP_MAX = 10_000_000
 
 
@@ -281,6 +291,15 @@ class TestPicker:
 
         assert result == ["a", "c"]
         assert "b cannot join" in screen.frames[0]
+
+    def test_shows_the_maker_fees_of_the_selection(self) -> None:
+        choices = _choices(_offer("a"), _offer("b").model_copy(update={"cjfee": 300}))
+        screen = FakeScreen([SPACE, SPACE, ord("q")])
+
+        _run(screen, choices, 2, fee_total=lambda picked: sum(c.fee for c in picked))
+
+        assert "Selected 0 / 2, maker fees: 0 sats" in screen.frames[0]
+        assert "Selected 2 / 2, maker fees: 400 sats" in screen.frames[-1]
 
     def test_quit_cancels(self) -> None:
         choices = _choices(_offer("a"), _offer("b"))

@@ -1348,6 +1348,20 @@ class OrderbookManager:
         choices.sort(key=lambda c: (-c.offer.fidelity_bond_value, c.fee, c.nick))
         return choices
 
+    def selection_fee(self, choices: list[MakerChoice], cj_amount: int) -> int:
+        """Return what the picked makers would be paid in total for ``cj_amount``.
+
+        Uses the CoinJoin's fee plan, so with ``equalize_cj_fees`` every maker
+        is paid the highest picked fee.
+        """
+        plan = calculate_cj_fee_plan(
+            [choice.offer for choice in choices],
+            cj_amount,
+            round_up_cj_fees=self.round_up_cj_fees,
+            equalize_cj_fees=self.equalize_cj_fees,
+        )
+        return sum(plan.values())
+
     def sweep_selection_problem(
         self,
         choices: list[MakerChoice],
