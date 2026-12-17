@@ -1348,6 +1348,43 @@ class OrderbookManager:
         choices.sort(key=lambda c: (-c.offer.fidelity_bond_value, c.fee, c.nick))
         return choices
 
+    def sweep_selection_problem(
+        self,
+        choices: list[MakerChoice],
+        available_sats: int,
+        required_features: set[str] | None = None,
+    ) -> str | None:
+        """Explain why the picked makers cannot sweep together, or return None.
+
+        The picker lists makers at the most a sweep can be, ``available_sats``,
+        but the real amount is lower by the picked makers' fees, so a listed
+        maker may not accept it. The sweep selection decides; the listed
+        offers only name the makers whose size range misses the amount.
+        """
+        nicks = {choice.nick for choice in choices}
+        selected, _, _ = self.select_makers_for_sweep(
+            total_input_value=available_sats,
+            my_txfee=0,
+            n=len(nicks),
+            required_features=required_features,
+            only_nicks=nicks,
+        )
+        if nicks <= selected.keys():
+            return None
+        try:
+            amount = _solve_sweep_amount(
+                [choice.offer for choice in choices],
+                available_sats,
+                self.round_up_cj_fees,
+                self.equalize_cj_fees,
+            )
+        except ValueError:
+            return "The fees of these makers exceed the sweep amount"
+        misfits = [c.nick for c in choices if not c.offer.minsize <= amount <= c.offer.maxsize]
+        if not misfits:
+            return "These makers cannot sweep together, pick others"
+        return f"These makers sweep {amount:,} sats, outside the size range of {', '.join(misfits)}"
+
     def select_makers(
         self,
         cj_amount: int,

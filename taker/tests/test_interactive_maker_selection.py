@@ -117,6 +117,41 @@ class TestSelectableMakers:
         assert "maker3" in {c.nick for c in relaxed.selectable_makers(CJ_AMOUNT)}
 
 
+SWEEP_MAX = 10_000_000
+
+
+def _sweep_manager(tmp_path: Path, *offers: Offer) -> OrderbookManager:
+    manager = OrderbookManager(
+        MaxCjFee(abs_fee=50_000, rel_fee="0.1"), bondless_require_zero_fee=False, data_dir=tmp_path
+    )
+    manager.update_offers(list(offers))
+    return manager
+
+
+class TestSweepSelectionProblem:
+    def test_names_the_maker_whose_range_misses_the_sweep_amount(self, tmp_path: Path) -> None:
+        # Two fees of 100 sats put the sweep at 9,999,800, below b's minimum,
+        # although b is listed for the 10,000,000 upper bound.
+        manager = _sweep_manager(tmp_path, _offer("a"), _offer("b", minsize=9_999_900), _offer("c"))
+        by_nick = {c.nick: c for c in manager.selectable_makers(SWEEP_MAX)}
+
+        problem = manager.sweep_selection_problem([by_nick["a"], by_nick["b"]], SWEEP_MAX)
+
+        assert problem == "These makers sweep 9,999,800 sats, outside the size range of b"
+        assert manager.sweep_selection_problem([by_nick["a"], by_nick["c"]], SWEEP_MAX) is None
+
+    def test_accepts_a_pick_that_sweeps_with_another_offer(self, tmp_path: Path) -> None:
+        # b's cheapest offer is the listed one but misses the sweep amount;
+        # its other offer fits, so the sweep selection can still use b.
+        listed = _offer("b", minsize=9_999_900).model_copy(update={"cjfee": 50})
+        other = _offer("b").model_copy(update={"oid": 1})
+        manager = _sweep_manager(tmp_path, _offer("a"), listed, other)
+        choices = manager.selectable_makers(SWEEP_MAX)
+        assert {c.nick: c.offer.oid for c in choices} == {"a": 0, "b": 0}
+
+        assert manager.sweep_selection_problem(choices, SWEEP_MAX) is None
+
+
 class TestRowHelpers:
     def test_formats_fee_policies(self) -> None:
         relative = _offer("rel").model_copy(
@@ -192,9 +227,15 @@ def no_curses_setup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(maker_selector.curses, "color_pair", lambda _n: 0)
 
 
-def _run(screen: FakeScreen, choices: list[MakerChoice], required: int) -> list[str]:
+def _run(
+    screen: FakeScreen, choices: list[MakerChoice], required: int, **kwargs: object
+) -> list[str]:
     result = maker_selector._run_maker_selector(
-        cast(curses.window, screen), choices, required, "CoinJoin amount: 1,000,000 sats"
+        cast(curses.window, screen),
+        choices,
+        required,
+        "CoinJoin amount: 1,000,000 sats",
+        **kwargs,  # type: ignore[arg-type]
     )
     assert not screen._keys, "picker returned before using every scripted key"
     return result
@@ -231,6 +272,15 @@ class TestPicker:
 
         assert _run(screen, choices, required=2) == ["alice", "bob"]
         assert any("sybil shares a fidelity bond with alice" in f for f in screen.frames)
+
+    def test_starts_with_the_given_selection_and_notice(self) -> None:
+        choices = _choices(_offer("a"), _offer("b"), _offer("c"))
+        screen = FakeScreen([ENTER])
+
+        result = _run(screen, choices, 2, preselected=["a", "c"], notice="b cannot join")
+
+        assert result == ["a", "c"]
+        assert "b cannot join" in screen.frames[0]
 
     def test_quit_cancels(self) -> None:
         choices = _choices(_offer("a"), _offer("b"))
@@ -297,7 +347,7 @@ async def test_coinjoin_uses_the_picked_makers_without_replacement(tmp_path: Pat
     choices, required, cj_amount = picker.call_args.args
     assert required == 2
     assert cj_amount == CJ_AMOUNT
-    assert picker.call_args.kwargs == {"is_sweep": False}
+    assert picker.call_args.kwargs["is_sweep"] is False
     # bigonly's minimum is above the amount, so it is not offered.
     assert "bigonly" not in {c.nick for c in choices}
     kwargs = taker._run_fill_with_replacements.await_args.kwargs  # type: ignore[attr-defined]
@@ -322,12 +372,32 @@ async def test_sweep_picks_makers_for_the_sweep_amount(tmp_path: Path) -> None:
 
     _, required, cj_amount = picker.call_args.args
     assert required == 2
-    assert picker.call_args.kwargs == {"is_sweep": True}
+    assert picker.call_args.kwargs["is_sweep"] is True
     # Upper bound: the inputs minus the transaction fee budget.
     assert 0 < cj_amount < 25_000_000
     kwargs = taker._run_fill_with_replacements.await_args.kwargs  # type: ignore[attr-defined]
     assert set(kwargs["selected_offers"]) == {"maker1", "maker2"}
     assert kwargs["max_replacement_attempts"] == 0
+
+
+def test_sweep_pick_that_cannot_sweep_reopens_the_picker(tmp_path: Path) -> None:
+    taker = _picking_taker(tmp_path)
+    taker.orderbook_manager.update_offers(  # type: ignore[attr-defined]
+        [_offer("a", bond_value=3), _offer("b", minsize=9_999_900, bond_value=2), _offer("c")]
+    )
+
+    with patch(
+        "taker.maker_selector.select_makers_interactive", side_effect=[["a", "b"], ["a", "c"]]
+    ) as picker:
+        picked = taker._select_makers_interactively(  # type: ignore[attr-defined]
+            cj_amount=SWEEP_MAX, n=2, required_features=None, is_sweep=True
+        )
+
+    assert picked == {"a", "c"}
+    first, second = picker.call_args_list
+    assert first.kwargs["selected"] == [] and first.kwargs["notice"] == ""
+    assert second.kwargs["selected"] == ["a", "b"]
+    assert second.kwargs["notice"].endswith("outside the size range of b")
 
 
 @pytest.mark.asyncio

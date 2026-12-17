@@ -1927,6 +1927,11 @@ class Taker(TakerMonitoringMixin):
         Returns the picked nicks, which the round then uses like ``--maker``,
         or ``None`` when the round cannot go on (state set to FAILED or
         CANCELLED).
+
+        For a sweep, ``cj_amount`` is the most the inputs allow and makers are
+        listed for it, so a maker whose maxsize is just below it is not shown.
+        The real amount is lower by the picked makers' fees; when a picked
+        maker does not accept it, the picker reopens with the reason.
         """
         from taker.maker_selector import select_makers_interactive
 
@@ -1941,19 +1946,37 @@ class Taker(TakerMonitoringMixin):
             return None
 
         logger.info(f"Launching interactive maker selector ({len(choices)} makers, need {n})...")
-        try:
-            picked = select_makers_interactive(choices, n, cj_amount, is_sweep=is_sweep)
-        except RuntimeError as e:
-            reason = str(e)
-            logger.error(reason)
-            self._session.last_failure_reason = reason
-            self.state = TakerState.FAILED
-            return None
+        picked: list[str] = []
+        notice = ""
+        while True:
+            try:
+                picked = select_makers_interactive(
+                    choices, n, cj_amount, is_sweep=is_sweep, selected=picked, notice=notice
+                )
+            except RuntimeError as e:
+                reason = str(e)
+                logger.error(reason)
+                self._session.last_failure_reason = reason
+                self.state = TakerState.FAILED
+                return None
 
-        if not picked:
-            logger.info("Maker selection cancelled by user")
-            self.state = TakerState.CANCELLED
-            return None
+            if not picked:
+                logger.info("Maker selection cancelled by user")
+                self.state = TakerState.CANCELLED
+                return None
+
+            problem = (
+                self.orderbook_manager.sweep_selection_problem(
+                    [c for c in choices if c.nick in picked], cj_amount, required_features
+                )
+                if is_sweep
+                else None
+            )
+            if problem is None:
+                break
+            logger.warning("The picked makers cannot join this sweep, reopening the maker picker")
+            logger.bind(sensitive=True).warning(problem)
+            notice = problem
 
         logger.info(f"Manually selected makers: {', '.join(picked)}")
         return set(picked)

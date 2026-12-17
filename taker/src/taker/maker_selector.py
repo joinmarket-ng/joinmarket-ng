@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import curses
 import sys
+from collections.abc import Collection
 
 from jmcore.models import OfferType
 from jmwallet.utxo_tui import adjust_scroll, draw_resize_prompt
@@ -143,6 +144,8 @@ def _run_maker_selector(
     choices: list[MakerChoice],
     required: int,
     amount_line: str,
+    preselected: Collection[str] = (),
+    notice: str = "",
 ) -> list[str]:
     """Run the curses maker picker and return the selected nicks (empty if cancelled)."""
     curses.curs_set(0)
@@ -152,10 +155,9 @@ def _run_maker_selector(
     curses.init_pair(3, curses.COLOR_CYAN, -1)  # Title
     curses.init_pair(4, curses.COLOR_RED, -1)  # Notices
 
-    selected: set[int] = set()
+    selected = {i for i, choice in enumerate(choices) if choice.nick in preselected}
     cursor_pos = 0
     scroll_offset = 0
-    notice = ""
     last = len(choices) - 1
 
     while True:
@@ -236,6 +238,8 @@ def select_makers_interactive(
     cj_amount: int,
     *,
     is_sweep: bool = False,
+    selected: Collection[str] = (),
+    notice: str = "",
 ) -> list[str]:
     """Let the user pick exactly ``required`` makers from ``choices``.
 
@@ -254,6 +258,9 @@ def select_makers_interactive(
         cj_amount: CoinJoin amount the fees are shown for
         is_sweep: The amount is an upper bound: a sweep's exact amount
             depends on the fees of the makers picked
+        selected: Nicks to start with selected, e.g. a pick being corrected
+        notice: Message shown until the first key press, e.g. why the
+            previous pick cannot be used
 
     Returns:
         The selected nicks, or an empty list if cancelled
@@ -271,4 +278,4 @@ def select_makers_interactive(
         if is_sweep
         else f"CoinJoin amount: {cj_amount:,} sats"
     )
-    return curses.wrapper(_run_maker_selector, choices, required, amount_line)
+    return curses.wrapper(_run_maker_selector, choices, required, amount_line, selected, notice)
