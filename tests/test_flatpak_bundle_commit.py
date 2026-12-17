@@ -26,7 +26,7 @@ CLEAN_COMMIT = "5c1216656709e3a35fb98be9b7d73d3f90b1c0723bd529ed1dd9c5b2a65f4358
 
 
 @cache
-def _python_with_gi() -> str | None:
+def _python_with_gi() -> str:
     for candidate in (sys.executable, shutil.which("python3"), "/usr/bin/python3"):
         if candidate and Path(candidate).exists():
             probe = subprocess.run(
@@ -36,12 +36,12 @@ def _python_with_gi() -> str | None:
             )
             if probe.returncode == 0:
                 return candidate
-    return None
+    return ""
 
 
 def _run_helper(bundle: Path) -> subprocess.CompletedProcess[str]:
     python = _python_with_gi()
-    if python is None:
+    if not python:
         pytest.skip("needs python3 with PyGObject (python3-gi)")
     return subprocess.run(
         [python, str(HELPER), str(bundle)],
