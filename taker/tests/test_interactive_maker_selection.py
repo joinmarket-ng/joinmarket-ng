@@ -5,6 +5,7 @@ from __future__ import annotations
 import curses
 import sys
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -98,14 +99,14 @@ class TestSelectableMakers:
         assert choices[0].offer.oid == 1
         assert choices[0].fee == 10
 
-    def test_skips_own_nicks_but_keeps_ignored_makers(self, tmp_path: Path) -> None:
+    def test_skips_own_nicks_and_flags_ignored_makers(self, tmp_path: Path) -> None:
         manager = _manager(tmp_path, own_wallet_nicks={"maker4"})
         manager.add_ignored_maker("maker2")
 
-        nicks = {c.nick for c in manager.selectable_makers(CJ_AMOUNT)}
+        ignored = {c.nick: c.ignored for c in manager.selectable_makers(CJ_AMOUNT)}
 
-        assert "maker4" not in nicks
-        assert "maker2" in nicks
+        assert "maker4" not in ignored
+        assert ignored == {"maker1": False, "maker2": True, "maker3": False}
 
     def test_applies_the_bondless_fee_rule(self, tmp_path: Path) -> None:
         strict = OrderbookManager(MaxCjFee(abs_fee=50_000, rel_fee="0.1"), data_dir=tmp_path)
@@ -243,6 +244,20 @@ class TestPicker:
 
         text = frame.frames[0]
         assert text.index("high") < text.index("low")
+        assert "ignored makers list" not in text
+
+    def test_flags_ignored_makers(self) -> None:
+        choices = [
+            replace(c, ignored=c.nick == "failed")
+            for c in _choices(_offer("failed", bond_value=9), _offer("fresh", bond_value=1))
+        ]
+        screen = FakeScreen([ord("q")])
+        _run(screen, choices, required=1)
+
+        lines = screen.frames[0].splitlines()
+        assert "! = on the ignored makers list" in lines[2]
+        assert any(line.startswith("[ ]! failed") for line in lines)
+        assert any(line.startswith("[ ]  fresh") for line in lines)
 
 
 def test_picker_requires_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:

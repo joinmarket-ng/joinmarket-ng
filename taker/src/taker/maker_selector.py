@@ -5,6 +5,7 @@ Lists the makers that can join a CoinJoin, one row per maker with its
 cheapest eligible offer, sorted by fidelity bond value (highest first) and
 then by fee for the CoinJoin amount (lowest first). The user selects exactly
 the counterparty count; the picked nicks are then used like ``--maker``.
+Makers on the ignored makers list stay selectable but are flagged with ``!``.
 
 Two makers that claim the same fidelity bond cannot both be selected: the
 automatic selection would drop one of them as a sybil, so the round would
@@ -25,8 +26,9 @@ _CONTROLS_HINT = (
     "Space/Tab: toggle | j/k: navigate | d: deselect all | Enter: confirm | q/Esc: cancel"
 )
 
-# Rows above the list: title, amount line, blank, column titles.
+# Rows above the list: title, amount line, ignored-maker legend (or blank), column titles.
 _HEADER_ROWS = 4
+_IGNORED_LEGEND = "! = on the ignored makers list (it failed an earlier CoinJoin)"
 # Rows below the list: blank, selection count / notice, controls hint.
 _FOOTER_ROWS = 3
 _MIN_WIDTH = 60
@@ -111,6 +113,8 @@ def _draw(
         0, 0, f"Select exactly {required} makers", usable, curses.color_pair(3) | curses.A_BOLD
     )
     stdscr.addnstr(1, 0, amount_line, usable)
+    if any(choice.ignored for choice in choices):
+        stdscr.addnstr(2, 0, _IGNORED_LEGEND, usable)
     stdscr.addnstr(3, 0, "     " + format_row(_COLUMN_TITLES, widths), usable, curses.A_BOLD)
 
     for row in range(list_height):
@@ -118,7 +122,8 @@ def _draw(
         if index >= len(choices):
             break
         mark = "[x]" if index in selected else "[ ]"
-        line = f"{mark}  {format_row(maker_row_cells(choices[index]), widths)}"
+        flag = "!" if choices[index].ignored else " "
+        line = f"{mark}{flag} {format_row(maker_row_cells(choices[index]), widths)}"
         attr = curses.A_NORMAL
         if index == cursor_pos:
             attr = curses.color_pair(2) | curses.A_REVERSE

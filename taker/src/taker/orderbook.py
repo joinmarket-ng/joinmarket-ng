@@ -1131,13 +1131,15 @@ class MakerChoice:
     """One maker offered by the interactive maker picker.
 
     ``offer`` is the maker's cheapest eligible offer for the CoinJoin amount,
-    and ``fee`` is what that offer would charge for it.
+    and ``fee`` is what that offer would charge for it. ``ignored`` marks a
+    maker on the ignored makers list, which failed an earlier CoinJoin.
     """
 
     nick: str
     offer: Offer
     fee: int
     bond_key: str | None
+    ignored: bool = False
 
 
 class OrderbookManager:
@@ -1315,7 +1317,8 @@ class OrderbookManager:
         Applies the same offer filters as the automatic selection (amount
         range, fee limits, required features, quantized fees, the bondless
         zero-fee rule) and skips this wallet's own nicks. Ignored makers are
-        kept: a manual choice overrides them, as with ``--maker``. Each maker
+        kept but flagged: a manual choice overrides them, as with ``--maker``,
+        and the user should know the maker failed before. Each maker
         appears once, with its cheapest eligible offer. The list is sorted by
         fidelity bond value (highest first), then by fee (lowest first).
         """
@@ -1338,6 +1341,7 @@ class OrderbookManager:
                 offer=offer,
                 fee=calculate_cj_fee(offer, cj_amount, self.round_up_cj_fees),
                 bond_key=_bond_key(offer),
+                ignored=offer.counterparty in self.ignored_makers,
             )
             for offer in dedupe_offers_by_maker(eligible, cj_amount, self.round_up_cj_fees)
         ]
