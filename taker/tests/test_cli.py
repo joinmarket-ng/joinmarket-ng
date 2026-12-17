@@ -480,6 +480,21 @@ class TestBuildTakerConfig:
         )
         assert config.tx_fee_factor == 0.2
 
+    @pytest.mark.parametrize("flag", ["select_utxos", "select_makers"])
+    def test_interactive_selection_flags_reach_runtime(
+        self, sample_mnemonic: str, mock_settings: MagicMock, flag: str
+    ) -> None:
+        config = build_taker_config(
+            settings=mock_settings,
+            mnemonic=sample_mnemonic,
+            passphrase="",
+            destination="bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            amount=100000,
+            mixdepth=0,
+            **{flag: True},  # type: ignore[arg-type]
+        )
+        assert getattr(config, flag) is True
+
     def test_max_sats_freeze_reuse_forwarded(
         self, sample_mnemonic: str, mock_settings: MagicMock
     ) -> None:
