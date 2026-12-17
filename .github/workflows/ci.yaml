@@ -171,6 +171,13 @@ jobs:
             --cov-report=term-missing --cov-report=xml --cov-report=html \
             -v --fail-on-skip
 
+      # Flatpak bundle header tests run scripts/flatpak-bundle-commit.py with
+      # the system python3, which needs PyGObject; --fail-on-skip enforces it.
+      - name: Install PyGObject
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-gi
+
       - name: Run repo-root tests
         # Tests under the top-level tests/ directory (TUI, release scripts,
         # changelog/commit helpers, flatpak, finalize-bond-psbt) cannot be

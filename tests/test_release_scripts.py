@@ -3,10 +3,13 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import stat
 import subprocess
 import textwrap
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -41,27 +44,9 @@ def run_git(repo_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_sign_release_rejects_local_manifest_from_different_commit(
-    tmp_path: Path,
-) -> None:
-    repo_dir = tmp_path / "repo"
-    scripts_dir = repo_dir / "scripts"
-    signatures_dir = repo_dir / "signatures"
-    bin_dir = tmp_path / "bin"
-
-    scripts_dir.mkdir(parents=True)
-    signatures_dir.mkdir(parents=True)
-    bin_dir.mkdir()
-
-    (signatures_dir / "trusted-keys.txt").write_text(f"{TEST_FINGERPRINT} Test User\n")
-    (scripts_dir / "sign-release.sh").write_text(
-        (SCRIPTS_DIR / "sign-release.sh").read_text()
-    )
-
-    write_executable(
-        bin_dir / "gpg",
-        textwrap.dedent(
-            """#!/usr/bin/env bash
+# Signs by writing empty signature files and accepts every verification.
+FAKE_SIGNING_GPG = textwrap.dedent(
+    """#!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "--fingerprint" ]]; then
     cat <<'EOF'
@@ -94,8 +79,27 @@ if [[ "${1:-}" == "--verify" ]]; then
 fi
 exit 0
 """
-        ),
+)
+
+
+def test_sign_release_rejects_local_manifest_from_different_commit(
+    tmp_path: Path,
+) -> None:
+    repo_dir = tmp_path / "repo"
+    scripts_dir = repo_dir / "scripts"
+    signatures_dir = repo_dir / "signatures"
+    bin_dir = tmp_path / "bin"
+
+    scripts_dir.mkdir(parents=True)
+    signatures_dir.mkdir(parents=True)
+    bin_dir.mkdir()
+
+    (signatures_dir / "trusted-keys.txt").write_text(f"{TEST_FINGERPRINT} Test User\n")
+    (scripts_dir / "sign-release.sh").write_text(
+        (SCRIPTS_DIR / "sign-release.sh").read_text()
     )
+
+    write_executable(bin_dir / "gpg", FAKE_SIGNING_GPG)
     write_executable(bin_dir / "jq", "#!/usr/bin/env bash\nexit 0\n")
 
     run_git(repo_dir, "init")
@@ -143,6 +147,71 @@ source_date_epoch: 1234567890
     assert "Local manifest commit does not match tag 1.2.3." in result.stdout
     assert old_commit in result.stdout
     assert expected_commit in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("machine", "attested", "signed", "message"),
+    [
+        ("x86_64", "cd" * 32, True, "Flatpak reproduced successfully!"),
+        ("x86_64", "ef" * 32, False, "Flatpak commit mismatch!"),
+        ("aarch64", "ef" * 32, True, "Flatpak NOT reproduced"),
+    ],
+)
+def test_sign_release_reproduce_checks_flatpak_commit(
+    tmp_path: Path, machine: str, attested: str, signed: bool, message: str
+) -> None:
+    repo_dir = tmp_path / "repo"
+    bin_dir = tmp_path / "bin"
+    (repo_dir / "signatures").mkdir(parents=True)
+    bin_dir.mkdir()
+    (repo_dir / "signatures" / "trusted-keys.txt").write_text(
+        f"{TEST_FINGERPRINT} Test User\n"
+    )
+    (repo_dir / "scripts").mkdir()
+    write_executable(
+        repo_dir / "scripts" / "sign-release.sh",
+        (SCRIPTS_DIR / "sign-release.sh").read_text(),
+    )
+    write_executable(repo_dir / "scripts" / "build-flatpak.sh", STUB_BUILD_FLATPAK)
+    (repo_dir / "install.sh").write_text("#!/bin/sh\n")
+    write_executable(bin_dir / "gpg", FAKE_SIGNING_GPG)
+    _write_fake_oci_docker(bin_dir, tmp_path / "docker-calls.log")
+    write_executable(bin_dir / "uname", f"#!/usr/bin/env bash\necho {machine}\n")
+    run_git(repo_dir, "init")
+    run_git(repo_dir, "add", ".")
+    run_git(repo_dir, "commit", "-m", "test: release")
+    run_git(repo_dir, "tag", "1.2.3")
+    commit = run_git(repo_dir, "rev-parse", "HEAD").stdout.strip()
+    manifest_path = tmp_path / "release-manifest-1.2.3.txt"
+    manifest_path.write_text(
+        f"# JoinMarket NG Release Manifest\n# Version: 1.2.3\n## Git Commit\n"
+        f"commit: {commit}\nsource_date_epoch: 1234567890\n\n"
+        f"## Flatpak\nflatpak-x86_64-commit: {attested}\n"
+    )
+
+    result = subprocess.run(
+        [
+            "bash",
+            str(repo_dir / "scripts" / "sign-release.sh"),
+            "1.2.3",
+            "--manifest",
+            str(manifest_path),
+            "--key",
+            "TESTKEY",
+            "--reproduce",
+            "--no-push",
+        ],
+        cwd=repo_dir,
+        text=True,
+        capture_output=True,
+        env=make_env(bin_dir),
+        check=False,
+    )
+
+    assert message in result.stdout, result.stdout + result.stderr
+    signature = repo_dir / "signatures" / "1.2.3" / f"{TEST_FINGERPRINT}.sig"
+    assert (result.returncode == 0) is signed, result.stdout + result.stderr
+    assert signature.exists() is signed
 
 
 def test_verify_release_reports_manifest_commit_mismatch_for_local_signature(
@@ -284,30 +353,36 @@ exit 1
     )
 
 
-def test_build_release_passes_commit_and_ref_build_args(tmp_path: Path) -> None:
-    """build-release.sh must propagate JOINMARKET_BUILD_COMMIT/REF to docker
-    buildx so wheel metadata stamping in jmcore/setup.py matches CI builds.
-    Without these args, /root/.local layer digests diverge between local and CI
-    (see jmcore/setup.py:_resolve_commit which writes _build_info.py).
-    """
-    repo_dir = tmp_path / "repo"
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    repo_dir.mkdir()
-    (repo_dir / "scripts").mkdir()
-    (repo_dir / "scripts" / "build-release.sh").write_text(
-        (SCRIPTS_DIR / "build-release.sh").read_text()
-    )
-    (repo_dir / "scripts" / "build-release.sh").chmod(0o755)
+FLATPAK_COMMIT = "cd" * 32
 
-    # Minimal source tree expected by build-release.sh
-    (repo_dir / "jmcore" / "src" / "jmcore").mkdir(parents=True)
-    (repo_dir / "jmcore" / "src" / "jmcore" / "version.py").write_text(
-        '__version__ = "9.9.9"\n'
+# Stands in for scripts/build-flatpak.sh: records its arguments in
+# scripts/build-flatpak.args, creates the bundle file and prints the commit.
+STUB_BUILD_FLATPAK = f"""#!/usr/bin/env bash
+printf '%s\\n' "$@" > "$(dirname "$0")/build-flatpak.args"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --output-dir) output_dir="$2"; shift 2 ;;
+        --version) version="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+echo "building flatpak" >&2
+touch "$output_dir/org.joinmarketng.JamNG-$version-x86_64.flatpak"
+echo {FLATPAK_COMMIT}
+"""
+
+
+def _install_build_release(repo_dir: Path) -> None:
+    scripts = repo_dir / "scripts"
+    write_executable(
+        scripts / "build-release.sh", (SCRIPTS_DIR / "build-release.sh").read_text()
     )
+    write_executable(scripts / "build-flatpak.sh", STUB_BUILD_FLATPAK)
+
+
+def _write_fake_oci_docker(bin_dir: Path, capture_log: Path) -> None:
     # Capture every docker invocation to a log file so we can assert on the
     # buildx args that would be passed for the real build.
-    capture_log = tmp_path / "docker-calls.log"
     write_executable(
         bin_dir / "docker",
         textwrap.dedent(
@@ -361,6 +436,28 @@ exit 0
 """
         ),
     )
+
+
+def test_build_release_passes_commit_and_ref_build_args(tmp_path: Path) -> None:
+    """build-release.sh must propagate JOINMARKET_BUILD_COMMIT/REF to docker
+    buildx so wheel metadata stamping in jmcore/setup.py matches CI builds.
+    Without these args, /root/.local layer digests diverge between local and CI
+    (see jmcore/setup.py:_resolve_commit which writes _build_info.py).
+    """
+    repo_dir = tmp_path / "repo"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    repo_dir.mkdir()
+    (repo_dir / "scripts").mkdir()
+    _install_build_release(repo_dir)
+
+    # Minimal source tree expected by build-release.sh
+    (repo_dir / "jmcore" / "src" / "jmcore").mkdir(parents=True)
+    (repo_dir / "jmcore" / "src" / "jmcore" / "version.py").write_text(
+        '__version__ = "9.9.9"\n'
+    )
+    capture_log = tmp_path / "docker-calls.log"
+    _write_fake_oci_docker(bin_dir, capture_log)
     write_executable(bin_dir / "jq", '#!/usr/bin/env bash\nexec /usr/bin/jq "$@"\n')
 
     run_git(repo_dir, "init", "--initial-branch=main")
@@ -397,15 +494,69 @@ exit 0
     assert "--bootstrap" in log, log
 
 
+@pytest.mark.parametrize(
+    ("machine", "extra_args", "builds_flatpak"),
+    [
+        ("x86_64", (), True),
+        ("x86_64", ("--no-flatpak",), False),
+        ("aarch64", (), False),
+    ],
+)
+def test_build_release_records_flatpak_commit_in_manifest(
+    tmp_path: Path, machine: str, extra_args: tuple[str, ...], builds_flatpak: bool
+) -> None:
+    repo_dir = tmp_path / "repo"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (repo_dir / "scripts").mkdir(parents=True)
+    _install_build_release(repo_dir)
+    (repo_dir / "jmcore" / "src" / "jmcore").mkdir(parents=True)
+    (repo_dir / "jmcore" / "src" / "jmcore" / "version.py").write_text(
+        '__version__ = "9.9.9"\n'
+    )
+    _write_fake_oci_docker(bin_dir, tmp_path / "docker-calls.log")
+    write_executable(bin_dir / "jq", '#!/usr/bin/env bash\nexec /usr/bin/jq "$@"\n')
+    write_executable(bin_dir / "uname", f"#!/usr/bin/env bash\necho {machine}\n")
+    run_git(repo_dir, "init", "--initial-branch=main")
+    run_git(repo_dir, "add", ".")
+    run_git(repo_dir, "commit", "-m", "init")
+    commit = run_git(repo_dir, "rev-parse", "HEAD").stdout.strip()
+
+    result = subprocess.run(
+        ["bash", str(repo_dir / "scripts" / "build-release.sh"), "9.9.9", *extra_args],
+        cwd=repo_dir,
+        text=True,
+        capture_output=True,
+        env=make_env(bin_dir),
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    manifest = (repo_dir / "release-manifest-9.9.9.txt").read_text()
+    flatpak_args = repo_dir / "scripts" / "build-flatpak.args"
+    if builds_flatpak:
+        assert (
+            f"source_date_epoch: {run_git(repo_dir, 'log', '-1', '--pretty=%ct').stdout.strip()}"
+            f"\n\n## Flatpak\nflatpak-x86_64-commit: {FLATPAK_COMMIT}\n\n## Docker Images\n"
+            in manifest
+        )
+        args = flatpak_args.read_text().splitlines()
+        assert args[args.index("--commit") + 1] == commit
+        assert args[args.index("--version") + 1] == "9.9.9"
+        log_dir = Path(args[args.index("--output-dir") + 1])
+        assert (log_dir / "org.joinmarketng.JamNG-9.9.9-x86_64.flatpak").is_file()
+        assert "building flatpak" in (log_dir / "flatpak-build.log").read_text()
+    else:
+        assert "flatpak" not in manifest
+        assert not flatpak_args.exists()
+
+
 def test_build_release_retains_postprocessing_failure_logs(tmp_path: Path) -> None:
     repo_dir = tmp_path / "repo"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (repo_dir / "scripts").mkdir(parents=True)
-    (repo_dir / "scripts" / "build-release.sh").write_text(
-        (SCRIPTS_DIR / "build-release.sh").read_text()
-    )
-    (repo_dir / "scripts" / "build-release.sh").chmod(0o755)
+    _install_build_release(repo_dir)
     (repo_dir / "jmcore" / "src" / "jmcore").mkdir(parents=True)
     (repo_dir / "jmcore" / "src" / "jmcore" / "version.py").write_text(
         '__version__ = "9.9.9"\n'
@@ -963,6 +1114,175 @@ def test_verify_release_flatpak_rejects_skip_signatures(tmp_path: Path) -> None:
         result = _run_verify_release(repo_dir, bin_dir, *args)
         assert result.returncode != 0
         assert "cannot be combined with --skip-signatures" in result.stdout
+
+
+ATTESTED_COMMIT = "ab" * 32
+
+# Stands in for scripts/flatpak-bundle-commit.py (tested on real bundles in
+# test_flatpak_bundle_commit.py): the bundle text selects the helper outcome.
+STUB_BUNDLE_HELPER = """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+
+kind, _, value = Path(sys.argv[1]).read_text().partition(":")
+if kind == "commit":
+    print(value.strip())
+    sys.exit(0)
+print(f"stub helper: {kind}", file=sys.stderr)
+sys.exit(3 if kind == "no-gi" else 1)
+"""
+
+
+def _setup_flatpak_attestation(
+    tmp_path: Path,
+    *,
+    bundle_text: str = f"commit:{ATTESTED_COMMIT}",
+    ci_attestation: str | None = ATTESTED_COMMIT,
+    legacy_signers: tuple[str, ...] = (),
+) -> tuple[Path, Path, Path]:
+    """Sandbox whose two trusted signers signed the CI manifest (unbound gpg
+    mock signatures), optionally attesting a Flatpak commit in that manifest."""
+    bundle_bytes = bundle_text.encode()
+    repo_dir, bin_dir, bundle = _setup_flatpak(
+        tmp_path,
+        signers=legacy_signers,
+        signed_statement=_flatpak_statement(bundle_bytes),
+    )
+    bundle.write_bytes(bundle_bytes)
+    (tmp_path / "data" / "flatpak.asset").write_bytes(bundle_bytes)
+    write_executable(
+        repo_dir / "scripts" / "flatpak-bundle-commit.py", STUB_BUNDLE_HELPER
+    )
+    if ci_attestation is not None:
+        manifest = tmp_path / "data" / "manifest.txt"
+        manifest.write_text(
+            manifest.read_text()
+            + f"\n## Flatpak\nflatpak-x86_64-commit: {ci_attestation}\n"
+        )
+    return repo_dir, bin_dir, bundle
+
+
+def test_verify_release_flatpak_accepts_manifest_commit_attestations(
+    tmp_path: Path,
+) -> None:
+    repo_dir, bin_dir, _ = _setup_flatpak_attestation(tmp_path)
+
+    result = _run_verify_release(repo_dir, bin_dir, "--require-flatpak")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Valid Flatpak signatures: 2" in result.stdout
+    assert f"Flatpak bundle installs OSTree commit {ATTESTED_COMMIT}" in result.stdout
+
+
+def test_verify_release_flatpak_counts_each_signer_once(tmp_path: Path) -> None:
+    repo_dir, bin_dir, bundle = _setup_flatpak_attestation(
+        tmp_path, legacy_signers=(TEST_FINGERPRINT,)
+    )
+
+    result = _run_verify_release(repo_dir, bin_dir, "--flatpak", str(bundle))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Valid Flatpak signatures: 2" in result.stdout
+    assert (
+        f"Flatpak commit matches the manifest signed by {SECOND_FINGERPRINT}"
+        in result.stdout
+    )
+    assert (
+        f"Flatpak commit matches the manifest signed by {TEST_FINGERPRINT}"
+        not in result.stdout
+    )
+
+
+def test_verify_release_flatpak_attestation_with_real_bundle(tmp_path: Path) -> None:
+    has_gi = any(
+        subprocess.run([python, "-c", "import gi"], capture_output=True).returncode == 0
+        for python in ("python3", "/usr/bin/python3")
+        if shutil.which(python)
+    )
+    if not has_gi:
+        pytest.skip("needs python3 with PyGObject (python3-gi)")
+    fixture = REPO_ROOT / "tests" / "fixtures" / "flatpak_bundles" / "clean.flatpak"
+    commit = "5c1216656709e3a35fb98be9b7d73d3f90b1c0723bd529ed1dd9c5b2a65f4358"
+    repo_dir, bin_dir, bundle = _setup_flatpak_attestation(
+        tmp_path, ci_attestation=commit
+    )
+    bundle.write_bytes(fixture.read_bytes())
+    (repo_dir / "scripts" / "flatpak-bundle-commit.py").write_text(
+        (SCRIPTS_DIR / "flatpak-bundle-commit.py").read_text()
+    )
+
+    result = _run_verify_release(repo_dir, bin_dir, "--flatpak", str(bundle))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Valid Flatpak signatures: 2" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("bundle_text", "message"),
+    [
+        (f"commit:{'cd' * 32}", "Flatpak commit does not match the manifest"),
+        ("reject:", "Flatpak bundle failed header checks"),
+        ("no-gi:", "python3 with PyGObject (python3-gi) is required"),
+    ],
+)
+def test_verify_release_flatpak_rejects_unverified_bundle_commit(
+    tmp_path: Path, bundle_text: str, message: str
+) -> None:
+    repo_dir, bin_dir, bundle = _setup_flatpak_attestation(
+        tmp_path, bundle_text=bundle_text
+    )
+
+    result = _run_verify_release(repo_dir, bin_dir, "--flatpak", str(bundle))
+
+    assert result.returncode != 0
+    assert message in result.stdout
+    assert (
+        "Insufficient valid Flatpak signatures. Required: 2, Found: 0" in result.stdout
+    )
+
+
+@pytest.mark.parametrize(
+    ("version", "same_commit", "attestations", "counted"),
+    [
+        ("1.2.3", True, 1, True),
+        ("1.2.4", True, 1, False),
+        ("1.2.3", False, 1, False),
+        ("1.2.3", True, 2, False),
+    ],
+)
+def test_verify_release_flatpak_binds_local_manifest_attestation_to_release(
+    tmp_path: Path, version: str, same_commit: bool, attestations: int, counted: bool
+) -> None:
+    repo_dir, bin_dir, bundle = _setup_flatpak_attestation(
+        tmp_path, ci_attestation=None
+    )
+    ci_manifest = (tmp_path / "data" / "manifest.txt").read_text()
+    ci_commit = re.search(r"^commit: (\S+)$", ci_manifest, re.MULTILINE)
+    assert ci_commit is not None
+    commit = ci_commit.group(1) if same_commit else "0" * 40
+    local_manifest = (
+        f"# JoinMarket NG Release Manifest\n# Version: {version}\n## Git Commit\n"
+        f"commit: {commit}\nsource_date_epoch: 1234567890\n\n## Flatpak\n"
+        + f"flatpak-x86_64-commit: {ATTESTED_COMMIT}\n"
+        * attestations
+    )
+    sigs = repo_dir / "signatures" / "1.2.3"
+    (sigs / f"{SECOND_FINGERPRINT}-manifest.txt").write_text(local_manifest)
+    bound = hashlib.sha256(local_manifest.encode()).hexdigest()
+    (sigs / f"{SECOND_FINGERPRINT}.sig").write_text(
+        f"GOODSIG {SECOND_FINGERPRINT} {SECOND_FINGERPRINT} {bound}\n"
+    )
+
+    result = _run_verify_release(
+        repo_dir, bin_dir, "--min-sigs", "1", "--flatpak", str(bundle)
+    )
+
+    if counted:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Valid Flatpak signatures: 1" in result.stdout
+    else:
+        assert result.returncode != 0
+        assert "Required: 1, Found: 0" in result.stdout
 
 
 def _verify_release_with_registry(

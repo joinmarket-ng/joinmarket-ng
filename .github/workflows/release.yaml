@@ -296,7 +296,7 @@ jobs:
   # Generate release manifest with image digests for reproducible verification
   # ==========================================================================
   generate-manifest:
-    needs: [create-release, export-image-digests]
+    needs: [create-release, export-image-digests, publish-flatpak]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -316,7 +316,12 @@ jobs:
         env:
           VERSION: ${{ needs.create-release.outputs.version }}
           COMMIT_SHA: ${{ github.sha }}
+          FLATPAK_COMMIT: ${{ needs.publish-flatpak.outputs.commit }}
         run: |
+          if [[ ! "$FLATPAK_COMMIT" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid Flatpak OSTree commit: '${FLATPAK_COMMIT}'"
+            exit 1
+          fi
           SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
           BUILD_DATE=$(date -u -d @$SOURCE_DATE_EPOCH +"%Y-%m-%dT%H:%M:%SZ")
 
@@ -337,6 +342,9 @@ jobs:
           ## Git Commit
           commit: ${COMMIT_SHA}
           source_date_epoch: ${SOURCE_DATE_EPOCH}
+
+          ## Flatpak
+          flatpak-x86_64-commit: ${FLATPAK_COMMIT}
 
           ## Docker Images
           EOF

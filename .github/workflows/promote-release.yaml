@@ -76,6 +76,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # verify-release.sh reads the OSTree commit of the Flatpak bundle with
+      # PyGObject to count manifest-attested Flatpak signatures.
+      - name: Install PyGObject
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-gi
+
       - name: Promote signed pre-releases
         env:
           GH_TOKEN: ${{ github.token }}

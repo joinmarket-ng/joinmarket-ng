@@ -280,7 +280,8 @@ signed manifest.
 # Select patch/minor/major as appropriate for the release.
 scripts/bump_version.py patch --no-push
 
-# 2. Build release images locally (generates release-manifest-<version>.txt)
+# 2. Build release images and, on x86_64, the Flatpak locally
+#    (generates release-manifest-<version>.txt)
 scripts/build-release.sh
 
 # 3. Sign the locally-built manifest
@@ -300,7 +301,7 @@ signature quorum exists. Nothing further is required from the release
 manager: once the remaining signatures land on `main`,
 `promote-release.yaml` runs `verify-release.sh` (manifest signature quorum
 with local-manifest layer cross-check, installer signature quorum, installer
-asset vs release commit, registry digests) and automatically promotes the
+asset vs release commit, Flatpak signature quorum, registry digests) and automatically promotes the
 release to the published latest release. The same workflow publishes the stable
 Docker tags (`X.Y.Z`, `X.Y`, `latest`) by digest from the verified manifest;
 the release workflow itself only pushes the scanned `release-candidate-<sha>`
@@ -396,6 +397,36 @@ deriving the commit from the manifest and the ref from the tag pointing at
 that commit (falling back to the supplied version). If you invoke
 `docker buildx build` directly you must replicate this manually or
 local/CI digests will diverge.
+
+#### Flatpak reproducibility
+
+`scripts/build-flatpak.sh` builds the x86_64 Flatpak from a clean `git archive`
+of one commit, so the release manifest can attest it as
+`flatpak-x86_64-commit` (the OSTree commit the bundle installs). CI's
+`flatpak.yaml`, `build-release.sh`, and `sign-release.sh --reproduce` all call
+it. The OSTree commit depends on:
+
+- The `flatpak` and `flatpak-builder` versions: they run in
+  `flatpak/builder.Dockerfile`, pinned like the release Dockerfiles and
+  advanced by `scripts/update-base-images.sh`.
+- The Flathub runtime and SDK builds: pinned by commit in
+  `flatpak/runtime-commits.txt` and advanced by `scripts/update-flatpak-deps.py`.
+- The sources and the Python build toolchain: hash-locked in the Flatpak
+  manifest, with our packages built against `requirements-build.txt`.
+- `SOURCE_DATE_EPOCH`, the commit subject, and the commit body: the commit
+  time and fixed values.
+
+The bundle file embeds its creation time, so only the OSTree commit is
+comparable. `verify-release.sh` reads it from the bundle with
+`scripts/flatpak-bundle-commit.py`, which also rejects bundle headers that
+could change installation (remote URLs, GPG keys, another ref). Each trusted
+fingerprint counts once toward the Flatpak quorum, through either its signed
+manifest or a legacy `sign-flatpak.sh` signature.
+
+The build runs unprivileged in the container, but bubblewrap needs user
+namespaces there (Docker runs it with `seccomp=unconfined`). On hosts whose
+AppArmor policy restricts unprivileged user namespaces (Ubuntu 23.10 and
+newer), set `kernel.apparmor_restrict_unprivileged_userns=0` for the build.
 
 ### CI-First Workflow (For Additional Signers)
 

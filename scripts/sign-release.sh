@@ -74,6 +74,10 @@ rather than manifest digests, ensuring reliable comparison regardless of build e
 Builds are verified for the current architecture only (cross-platform builds via QEMU
 produce different layer digests than native builds).
 
+If the manifest has a flatpak-x86_64-commit line, your signature also attests
+the Flatpak. On x86_64 the reproduce check rebuilds it with build-flatpak.sh
+and compares the OSTree commit; on other architectures it only warns.
+
 Reproduction uses Dockerfiles from the release commit to ensure strict historical accuracy.
 
 Workflows:
@@ -550,6 +554,31 @@ if [[ "$REPRODUCE" == true ]]; then
         # Clean up OCI files
         rm -rf "$OCI_TAR" "$OCI_EXTRACT"
     done
+
+    # Signing the manifest attests its Flatpak commit too (verify-release.sh
+    # counts it as a Flatpak signature), so rebuild the Flatpak when possible.
+    EXPECTED_FLATPAK_COMMIT=$(extract_manifest_value "flatpak-x86_64-commit" "$MANIFEST_FILE")
+    if [[ -n "$EXPECTED_FLATPAK_COMMIT" && "$CURRENT_ARCH" != "amd64" ]]; then
+        log_warn "  Flatpak NOT reproduced: it is x86_64 only and this host is $CURRENT_ARCH."
+        log_warn "  Your signature will still attest flatpak-x86_64-commit $EXPECTED_FLATPAK_COMMIT"
+    elif [[ -n "$EXPECTED_FLATPAK_COMMIT" ]]; then
+        log_info "Building the x86_64 Flatpak (scripts/build-flatpak.sh)..."
+        if ! BUILT_FLATPAK_COMMIT=$("$REPO_DIR/scripts/build-flatpak.sh" \
+            --commit "$COMMIT" \
+            --version "$VERSION" \
+            --output-dir "$WORK_DIR/flatpak" 2> >(tee "$WORK_DIR/flatpak-build.log" >&2)); then
+            log_error "  Flatpak build failed"
+            REPRODUCE_ERRORS=$((REPRODUCE_ERRORS + 1))
+        elif [[ "$BUILT_FLATPAK_COMMIT" == "$EXPECTED_FLATPAK_COMMIT" ]]; then
+            log_info "  Flatpak reproduced successfully! (commit $BUILT_FLATPAK_COMMIT)"
+            REPRODUCE_SUCCESS=$((REPRODUCE_SUCCESS + 1))
+        else
+            log_error "  Flatpak commit mismatch!"
+            log_error "  Expected: $EXPECTED_FLATPAK_COMMIT"
+            log_error "  Built:    $BUILT_FLATPAK_COMMIT"
+            REPRODUCE_ERRORS=$((REPRODUCE_ERRORS + 1))
+        fi
+    fi
 
     cd "$PROJECT_ROOT"
 

@@ -19,6 +19,7 @@
 #   - curl or wget
 #   - git
 #   - jq (for digest extraction)
+#   - python3 with PyGObject (python3-gi), for Flatpak commit attestations
 # =============================================================================
 
 set -euo pipefail
@@ -152,6 +153,10 @@ Options:
                       workflow to publish Docker tags by digest). Cannot be
                       combined with --skip-signatures
   --help              Show this help message
+
+A trusted signer's Flatpak vote comes from a legacy <fingerprint>.flatpak.sig
+over the bundle SHA-256, or from their signed manifest's flatpak-x86_64-commit
+matching the OSTree commit the bundle installs (needs python3 with PyGObject).
 
 Docker images are checked by digest (IMAGE@sha256:...) against the signed
 manifest. A version tag that already exists must resolve to the same digest;
@@ -354,6 +359,9 @@ else
     SIG_DIR="$PROJECT_ROOT/signatures/$VERSION"
     VALID_SIGS=0
     SIGNERS=()
+    # Manifest bytes each fingerprint validly signed (CI or local copy), used
+    # for the Flatpak commit attestation independently of the Docker checks.
+    declare -A SIGNED_MANIFESTS=()
 
     TRUSTED_KEYS="$PROJECT_ROOT/signatures/trusted-keys.txt"
     if [[ ! -f "$TRUSTED_KEYS" || ! -r "$TRUSTED_KEYS" ]]; then
@@ -401,11 +409,13 @@ else
                 log_info "Valid signature from $fingerprint (verified against CI manifest)"
                 VALID_SIGS=$((VALID_SIGS + 1))
                 SIGNERS+=("$fingerprint")
+                SIGNED_MANIFESTS["$fingerprint"]="$MANIFEST_FILE"
             else
                 # Check if signer used local-first workflow (signed a local manifest)
                 local_manifest="$SIG_DIR/${fingerprint}-manifest.txt"
                 if [[ -f "$local_manifest" ]] && verify_signer "$fingerprint" "$sig_file" "$local_manifest"; then
                     log_info "Valid signature from $fingerprint (verified against local manifest)"
+                    SIGNED_MANIFESTS["$fingerprint"]="$local_manifest"
 
                     # Cross-check: verify local manifest layer digests match CI manifest
                     local_match=true
@@ -529,12 +539,65 @@ fi
 # =============================================================================
 # Step 2c: Verify Flatpak bundle signatures
 # =============================================================================
-# Signers attest the bundle by signing a canonical text statement binding the
-# bundle SHA-256 to its release asset name. The statement is rebuilt locally;
-# the manifest signatures never count toward this quorum.
+# Each trusted fingerprint gets at most one Flatpak vote, from either:
+# - a signed canonical statement binding the bundle SHA-256 to its release
+#   asset name (<fp>.flatpak.sig, rebuilt locally), or
+# - a manifest it validly signed for this version and release commit whose
+#   flatpak-x86_64-commit equals the OSTree commit the bundle installs. The
+#   bundle header outside that commit must pass strict policy checks.
 FLATPAK_SIGS=0
 FLATPAK_SIGNERS=()
 FLATPAK_CHECKED=false
+BUNDLE_COMMIT=""
+BUNDLE_COMMIT_READ=false
+
+# Prints the Flatpak commit a signed manifest attests, or nothing when it has
+# none. Fails when the attestation is malformed or bound to another release.
+manifest_flatpak_commit() {
+    local manifest="$1" ci_commit
+    if ! grep -q '^flatpak-x86_64-commit:' "$manifest"; then
+        return 0
+    fi
+    ci_commit=$(extract_manifest_value "commit" "$MANIFEST_FILE")
+    if [[ "$(grep -c '^flatpak-x86_64-commit:' "$manifest")" != 1 ]] ||
+        [[ "$(grep -cE '^flatpak-x86_64-commit: [0-9a-f]{64}$' "$manifest")" != 1 ]] ||
+        [[ "$(grep -c '^# Version:' "$manifest")" != 1 ]] ||
+        [[ "$(extract_manifest_value "# Version" "$manifest")" != "$VERSION" ]] ||
+        [[ "$(grep -c '^commit:' "$manifest")" != 1 ]] ||
+        [[ -z "$ci_commit" ]] ||
+        [[ "$(extract_manifest_value "commit" "$manifest")" != "$ci_commit" ]]; then
+        return 1
+    fi
+    extract_manifest_value "flatpak-x86_64-commit" "$manifest"
+}
+
+# Reads the OSTree commit installed by the bundle once, after the header passes
+# scripts/flatpak-bundle-commit.py (needs python3 with PyGObject).
+read_bundle_commit() {
+    local python output status
+    if [[ "$BUNDLE_COMMIT_READ" == true ]]; then
+        [[ -n "$BUNDLE_COMMIT" ]]
+        return
+    fi
+    BUNDLE_COMMIT_READ=true
+    for python in python3 /usr/bin/python3; do
+        command -v "$python" &> /dev/null || continue
+        status=0
+        output=$("$python" "$SCRIPT_DIR/flatpak-bundle-commit.py" "$FLATPAK_FILE") || status=$?
+        if [[ $status -eq 3 ]]; then
+            continue
+        fi
+        if [[ $status -eq 0 && "$output" =~ ^[0-9a-f]{64}$ ]]; then
+            BUNDLE_COMMIT="$output"
+            log_info "Flatpak bundle installs OSTree commit $BUNDLE_COMMIT"
+            return 0
+        fi
+        log_error "Flatpak bundle failed header checks; manifest attestations cannot count"
+        return 1
+    done
+    log_warn "python3 with PyGObject (python3-gi) is required to check manifest Flatpak attestations"
+    return 1
+}
 
 if [[ "$FLATPAK_REQUESTED" == true ]]; then
     if [[ -z "$FLATPAK_FILE" ]]; then
@@ -558,15 +621,33 @@ if [[ "$FLATPAK_REQUESTED" == true ]]; then
 
     for fingerprint in "${TRUSTED_FINGERPRINTS[@]}"; do
         sig_file="$SIG_DIR/$fingerprint.flatpak.sig"
-        [[ -f "$sig_file" ]] || continue
-        log_info "Verifying Flatpak signature from $fingerprint..."
+        if [[ -f "$sig_file" ]]; then
+            log_info "Verifying Flatpak signature from $fingerprint..."
+            if verify_signer "$fingerprint" "$sig_file" "$FLATPAK_STATEMENT"; then
+                log_info "Valid Flatpak signature from $fingerprint"
+                FLATPAK_SIGS=$((FLATPAK_SIGS + 1))
+                FLATPAK_SIGNERS+=("$fingerprint")
+                continue
+            fi
+            log_warn "Invalid Flatpak signature from $fingerprint"
+        fi
 
-        if verify_signer "$fingerprint" "$sig_file" "$FLATPAK_STATEMENT"; then
-            log_info "Valid Flatpak signature from $fingerprint"
+        signed_manifest="${SIGNED_MANIFESTS[$fingerprint]:-}"
+        [[ -n "$signed_manifest" ]] || continue
+        if ! attested_commit=$(manifest_flatpak_commit "$signed_manifest"); then
+            log_warn "Manifest signed by $fingerprint has an invalid Flatpak attestation for $VERSION"
+            continue
+        fi
+        [[ -n "$attested_commit" ]] || continue
+        read_bundle_commit || continue
+
+        if [[ "$attested_commit" == "$BUNDLE_COMMIT" ]]; then
+            log_info "Flatpak commit matches the manifest signed by $fingerprint"
             FLATPAK_SIGS=$((FLATPAK_SIGS + 1))
             FLATPAK_SIGNERS+=("$fingerprint")
         else
-            log_warn "Invalid Flatpak signature from $fingerprint"
+            log_warn "Flatpak commit does not match the manifest signed by $fingerprint"
+            log_warn "  Signed: $attested_commit"
         fi
     done
 

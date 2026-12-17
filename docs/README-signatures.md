@@ -22,8 +22,9 @@ signatures/
    - Git commit hash
    - SOURCE_DATE_EPOCH used for reproducible builds
    - Docker image digests (sha256)
+   - The OSTree commit installed by the x86_64 Flatpak bundle
 3. Trusted parties independently:
-   - Verify they can reproduce the same image digests from source
+   - Verify they can reproduce the same image digests and Flatpak commit from source
    - Sign the release manifest with their GPG key
    - Submit a PR with their signature
 

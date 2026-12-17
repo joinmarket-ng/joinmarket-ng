@@ -21,12 +21,15 @@ Utility scripts for JoinMarket NG development and operations.
 - **run_parallel_tests.sh** - Execute all test suites (including Docker-based e2e tests) in parallel using Docker Compose project isolation
 - **sign-release.sh** - Sign a release manifest (supports local-first and CI-first workflows)
 - **update_readme_help.py** - Update generated CLI help in component READMEs (run manually when CLI changes; user guides link to this reference)
-- **update-base-images.sh** - Update Docker base image digests and the pinned Debian archive snapshot (`DEBIAN_SNAPSHOT`)
+- **update-base-images.sh** - Update Docker base image digests (including the Flatpak builder image) and the pinned Debian archive snapshot (`DEBIAN_SNAPSHOT`)
 - **docker-apt-install.sh** - Bind-mounted into Dockerfile `RUN` steps to install apt packages from `snapshot.debian.org` at `DEBIAN_SNAPSHOT`
 - **update-deps.sh** - Update project dependencies, including the maintained `python-bitcointx` release pin
-- **update-flatpak-deps.py** - Update Flatpak sources and pinned JAM Docker dependencies
+- **update-flatpak-deps.py** - Update Flatpak sources, pinned Flathub runtime commits, and pinned JAM Docker dependencies
 - **verify-release.sh** - Verify release signatures and optionally reproduce builds
-- **build-release.sh** - Build Docker images locally and generate a release manifest for local-first signing
+- **build-release.sh** - Build Docker images (and the x86_64 Flatpak) locally and generate a release manifest for local-first signing
+- **build-flatpak.sh** - Reproducibly build the x86_64 Flatpak bundle of a commit in a pinned container and print its OSTree commit
+- **flatpak-bundle-commit.py** - Check a Flatpak bundle header and print the OSTree commit it installs (needs PyGObject)
+- **sign-flatpak.sh** - Sign a reviewed Flatpak bundle digest (for releases whose manifest has no Flatpak commit)
 
 ### Maker Diagnostics
 

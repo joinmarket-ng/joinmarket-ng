@@ -20,15 +20,23 @@ bundle="$HOME/Downloads/org.joinmarketng.JamNG-${version}-x86_64.flatpak"
     flatpak install --user "$bundle"
 ```
 
-Do not install an unverified bundle. Older bundles without separate Flatpak
-signatures cannot be verified this way. Manifest and installer signatures
-alone do not authenticate the bundle.
+Do not install an unverified bundle. Verification needs `python3` with PyGObject
+(`python3-gi` on Debian and Ubuntu, `python3-gobject` on Fedora). A trusted
+signature counts for the bundle when the release manifest it signed records the
+OSTree commit the bundle installs (`flatpak-x86_64-commit`), or when it is a
+separate Flatpak signature over the bundle's SHA-256 digest. The commit covers
+every installed file and the app metadata; the AppStream data and icons that
+software centers show before installation are not part of it. Older bundles
+without either kind of signature cannot be verified this way.
 
-Release signers: independently check the x86_64 bundle from the tagged CI build
-against the release asset before signing. Docker reproduction does not verify its
-contents. Run `./scripts/sign-flatpak.sh VERSION PRIMARY_FINGERPRINT REVIEWED_BUNDLE`
-and commit the resulting signature. Each signature covers the SHA-256 digest
-and versioned filename. A changed bundle needs a new quorum.
+Release builds are reproducible: `scripts/build-flatpak.sh` builds a commit in a
+pinned container against pinned Flathub runtimes, and independent builds yield
+the same OSTree commit (the bundle file itself embeds its creation time, so its
+digest differs). `build-release.sh` records the commit in the release manifest,
+and `sign-release.sh --reproduce` rebuilds it on x86_64 before signing. For a
+release whose manifest has no Flatpak commit, review the CI bundle and run
+`./scripts/sign-flatpak.sh VERSION PRIMARY_FINGERPRINT REVIEWED_BUNDLE`; that
+signature covers the SHA-256 digest and versioned filename.
 
 Or, from a source checkout with `flatpak-builder` installed:
 
