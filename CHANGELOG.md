@@ -7,6 +7,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-17
+
+Security hardening, new manual maker selection TUI, bug fixes, and other improvements.
+
+### Added
+
+- Add jm-taker coinjoin --max-maker-replacement-attempts to override the maker replacement budget per run ([d5928cf2](../../commit/d5928cf23bc6e78ea2d20bb59674319ecdd09db6))
+- Add jm-taker coinjoin --maker to run a CoinJoin with manually chosen makers ([4b574ff8](../../commit/4b574ff82cd519ac438f73fe2352f3c9044af523))
+- Add jm-taker coinjoin --select-makers to pick the CoinJoin makers in a TUI ([d0b6804b](../../commit/d0b6804bfb1cb0413d107c84c5979a7d237dc510))
+- Flag makers on the ignored list in the jm-taker coinjoin --select-makers picker ([61a838b7](../../commit/61a838b7cb943936466d865cb375b7eae5b69ee8))
+- Show the total maker fee of the current selection in the --select-makers picker ([47b57bb4](../../commit/47b57bb48ea21863a37146b4542795c857de8f7d))
+
+### Fixed
+
+- Retry sweep maker replacements whose fees do not fit the approved sweep instead of aborting the CoinJoin ([1c330316](../../commit/1c3303169c18db2d7ab6e7170b86bd0d48a23cac))
+- Recommend walletbroadcast=0 on dedicated Bitcoin Core nodes so Core's watch-only wallet does not rebroadcast unsolicited payments to tracked addresses and link them to the node ([d8d60045](../../commit/d8d60045316fe1d882f7b12634767fd1bd6a52c2))
+- Stop directory peers from holding large amounts of unparsed input in memory ([6c4880d5](../../commit/6c4880d57dddce8024e5290811a2a0bad35c27cf))
+- Stop concurrent peerlist requests from exhausting directory memory ([bbc2914a](../../commit/bbc2914a71f9d35000c7ffc4137bfed5e66dbd80))
+- Ignore malformed directory MOTD values instead of passing them on ([6707e810](../../commit/6707e810108ef5fde329f25c3ab270c09227f337))
+- Keep the orderbook watcher page working when a directory sends a malformed MOTD ([337f3e17](../../commit/337f3e175898193c2a384fcac17c058e17085ae1))
+- Limit the size and duration of fee estimate requests so a bad provider falls through to the next one ([98a8d28c](../../commit/98a8d28c8d1e146a832acc2efa718a0a9fd82980))
+- Prevent concurrent takers on one data directory from losing or reusing PoDLE commitments ([2ba2a0ed](../../commit/2ba2a0ed7b1d1c7917334c0db34262f7cec8d116))
+- Makers accept a restarted taker's retry with the same PoDLE UTXO instead of rejecting it until the previous unsigned session times out ([71fa8f21](../../commit/71fa8f2104f77bef7e3954507bb31a0744307467))
+- Fix misleading neutrino_compat error when a Neutrino taker runs out of makers for other reasons ([2f269922](../../commit/2f269922102f0ac6e9632cf5e903af2bafb9275c))
+- Neutrino wallets can rescan history from a chosen block height, including fidelity bond discovery ([8f874e07](../../commit/8f874e07e7fa43f4d043822995cef12e2d87f74e))
+- JAM imports on Neutrino now rescan from the chosen rescan height and discover fidelity bonds in the background instead of ignoring the height ([8596ca48](../../commit/8596ca482c9f72c4f49266e6b74dfb3327a3b7dd))
+- Keep the watcher connected when a maker exceeds its offer limit ([e578011f](../../commit/e578011f0858482478e058b7d5e5e28690eb7967))
+- Bound maker memory used to rate limit relayed messages ([15268b58](../../commit/15268b58d66dfdf893b004c98402f200f80d6e70))
+- Limit watcher mempool requests to the configured endpoint and bound response sizes and duration ([9977d9e4](../../commit/9977d9e49b15a5ec948a677cac0de45e922b209c))
+- Check maker fee floors against the estimated signed size of the actual transaction ([da431fe4](../../commit/da431fe4933e22751b43482b2cb49ae54efcf125))
+- Ignore unauthenticated private offers during discovery and watcher updates ([31c80133](../../commit/31c80133963550731c66af890561e9fd8e3e3246))
+- Require independent Flatpak bundle signatures before release promotion ([0868df05](../../commit/0868df05ef48a31f06800bfb7754989657dfd9fe))
+- Keep waiting for maker replies after a provisional error ([8a3fd381](../../commit/8a3fd381af3562460a139c4db8287213c1e08722))
+- Add a strict bare_pubkey_policy for takers requiring a single direct connection for legacy maker authentication ([4d3250f4](../../commit/4d3250f4111a6d7e245e20026f2807cc4505366a))
+- Require verified build tools and wheels for default installs and upgrades ([59b5e403](../../commit/59b5e403e1f2007543c7f77c19b79d76f06af44f))
+- Fix tumbler plans that left funds in the highest mixdepth when the top two mixdepths were funded and mixdepth 0 was empty; regenerate unstarted plans built for such wallets ([0b151a09](../../commit/0b151a0915d70f304d4de1f1dec8e219676fcc8f))
+- Stop logging the CoinJoin destination address in the script type mismatch warning ([92f7eef4](../../commit/92f7eef42c5184f5d395625a92d5032b502614e0))
+- Reject CoinJoin destination addresses that do not belong to the configured Bitcoin network before contacting makers ([c1c090be](../../commit/c1c090bedb930fb80b768634e0c82eb8efe69d94))
+- Hide the mnemonic typed at the jm-wallet validate prompt and stop printing mnemonic words after import ([eb7096a2](../../commit/eb7096a267818b22e4c2a8da03d05c169b20d872))
+- Stop logging account descriptors during import range expansion and stop printing a raw transaction prefix after jm-wallet send ([230ef29e](../../commit/230ef29e25c2b41b0de44f531b32cb1483ba2b5e))
+- Keep orderbook watcher refreshes and rendering linear in the number of offers and bonds ([bffab1fd](../../commit/bffab1fdf1fe073e390f4f297bf19ab9ea19dc3a))
+- Stop a few high-volume peers from starving other makers' public offers on a directory ([b26e5858](../../commit/b26e5858d83095fff4888d4ba2cdd14165a02b37))
+- Keep maker direct connections available to takers when the socket limit is reached ([7beeef25](../../commit/7beeef25c07824daa23f05a3912c12167955c765))
+- Drop rate-limited directory messages before decoding them ([baa8c0db](../../commit/baa8c0db36c2f072b29254fb0974514e448da55f))
+- Drop excess notifications instead of queuing them without limit ([241f7193](../../commit/241f7193887e9fe8074eab8e3c0df86cd1aeb322))
+- Fall back to self-broadcast when makers accept a multi-peer broadcast but the transaction never appears ([1243df0e](../../commit/1243df0e16bbe4925b9e963e0358118165121303))
+- Skip makers that do not answer only for the current process instead of persisting them as ignored ([813e4292](../../commit/813e4292c6218a4fd1036a67b2e3ada0140ed915))
+- Fix CoinJoins to P2TR or P2WSH destinations being refused by makers when the fee rate is close to their minimum ([70f36d41](../../commit/70f36d41aaecd972b2f8b5009b3597cb779f4d77))
+- Limit the maker fee floor allowance for earlier takers to a single P2TR or P2WSH destination output ([9edc0f84](../../commit/9edc0f84c91639be8aa4dee6ecb95efb31899578))
+- CoinJoin rounds no longer fail with "Not connected" after a directory server disconnects during orderbook fetching ([c9d1ca28](../../commit/c9d1ca28ca714a87e90f07028a16e0af8a62092e))
+- Directory connections dropped after a failed orderbook fetch are now closed immediately instead of staying open for the rest of the round ([1b75803d](../../commit/1b75803daca42abc795d4f7b3e62bc053152fccc))
+- Reopen the --select-makers picker, naming the maker, when the picked makers cannot sweep together ([f0d9413b](../../commit/f0d9413b27fdb964d83e1a52bd8b933829f6032f))
+
+### Configuration Changes
+
+Existing `config.toml` files are not updated automatically. Review the bundled template changes below and apply the relevant options manually.
+
+````diff
+--- config.toml.template (0.44.1)
++++ config.toml.template (0.45.0)
+@@ -600,6 +600,8 @@ [taker]
+ # prove that key until after !auth reveals your PoDLE commitment.
+ # "direct": send !auth to them only over a direct onion connection to the
+ #   location every directory agrees on; skip them for the round otherwise.
++# "strict": also require !fill and !pubkey on that same direct connection.
++#   This skips legacy makers that reply over a relay or connect too late.
+ # "reject": always skip them. "allow": send !auth over any channel.
+ # bare_pubkey_policy = "direct"
+
+@@ -646,6 +648,7 @@ [taker]
+ # minimum_makers = 4
+ # Maximum attempts to replace failed makers and restore counterparty_count.
+ # Set to 0 to disable replacement. Default: 3 (range: 0-10).
++# Override per run with jm-taker coinjoin --max-maker-replacement-attempts.
+ # max_maker_replacement_attempts = 3
+
+ # ============================================================================
+````
+
 ## [0.44.1] - 2026-11-26
 
 Lint fix.
@@ -4734,7 +4813,8 @@ This release did not change the bundled `config.toml.template`.
 - Pre-built image support for directory server compose.
 - Tor configuration instructions.
 
-[Unreleased]: ../../compare/0.44.1...HEAD
+[Unreleased]: ../../compare/0.45.0...HEAD
+[0.45.0]: ../../compare/0.44.1...0.45.0
 [0.44.1]: ../../compare/0.44.0...0.44.1
 [0.44.0]: ../../compare/0.43.0...0.44.0
 [0.43.0]: ../../compare/0.42.1...0.43.0

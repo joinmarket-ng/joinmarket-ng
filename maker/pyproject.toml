@@ -1,6 +1,6 @@
 [project]
 name = "jm-maker"
-version = "0.44.1"
+version = "0.45.0"
 description = "JoinMarket Yield Generator (Maker Bot)"
 requires-python = ">=3.11"
 dependencies = [
