@@ -107,6 +107,7 @@ DOCKERFILES=(
     "$PROJECT_ROOT/taker/Dockerfile"
     "$PROJECT_ROOT/orderbook_watcher/Dockerfile"
     "$PROJECT_ROOT/jmwalletd/Dockerfile"
+    "$PROJECT_ROOT/flatpak/builder.Dockerfile"
 )
 
 UPDATES_NEEDED=0

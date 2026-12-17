@@ -89,6 +89,25 @@ def test_dockerfiles_install_apt_packages_from_one_pinned_snapshot() -> None:
     )
 
 
+def test_flatpak_builder_shares_the_release_image_pins() -> None:
+    """scripts/update-base-images.sh advances one base digest and snapshot for
+    every release Dockerfile, including the Flatpak toolchain image."""
+    content = (REPO_ROOT / "flatpak" / "builder.Dockerfile").read_text()
+    stage = _stages(content)[0]
+
+    assert "apt-get install" not in content
+    assert HELPER_MOUNT in stage
+    assert stage.index("ARG DEBIAN_SNAPSHOT\n") < stage.index(HELPER_MOUNT)
+    for pin in ("DEBIAN_SNAPSHOT", "PYTHON_SLIM_DIGEST"):
+        pattern = rf"^ARG {pin}=(\S+)$"
+        values = {
+            match
+            for path in DOCKERFILES.values()
+            for match in re.findall(pattern, path.read_text(), re.MULTILINE)
+        }
+        assert re.findall(pattern, content, re.MULTILINE) == sorted(values), pin
+
+
 def test_helper_is_a_posix_sh_script_with_exec_bit() -> None:
     assert HELPER.read_text().startswith("#!/bin/sh\n")
     assert HELPER.stat().st_mode & stat.S_IXUSR

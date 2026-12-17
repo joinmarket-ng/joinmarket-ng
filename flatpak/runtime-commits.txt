@@ -1,0 +1,5 @@
+# Flathub commits installed by scripts/build-flatpak.sh so release builds are
+# reproducible. Refreshed by scripts/update-flatpak-deps.py.
+runtime/org.freedesktop.Platform/x86_64/26.08 55c0997eecae4eeeb6701b6f95c830388eee17280bb4d9e48f5e50368200188b
+runtime/org.freedesktop.Sdk/x86_64/26.08 70c90e913d4355dc4295e354e5ea9e163317782fbbf9795ece52f96079637dce
+runtime/org.freedesktop.Sdk.Extension.node26/x86_64/26.08 96f0508f1c8f182a77fe33d6e0f16d8b8123f112d508f4166421710e832334f5

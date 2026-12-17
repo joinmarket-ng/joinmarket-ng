@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -415,3 +416,138 @@ def test_latest_libsodium_source_url_falls_back_to_tarball_url() -> None:
         module.latest_libsodium_source_url(release)
         == "https://api.github.com/repos/jedisct1/libsodium/tarball/1.0.22-RELEASE"
     )
+
+
+PYPI_PAYLOAD: dict[str, Any] = {
+    "info": {"version": "9.9.9"},
+    "urls": [
+        {
+            "packagetype": "bdist_wheel",
+            "url": "https://files.pythonhosted.org/x/pkg-9.9.9-py3-none-any.whl",
+            "digests": {"sha256": "1" * 64},
+        },
+        {
+            "packagetype": "sdist",
+            "url": "https://files.pythonhosted.org/x/pkg-9.9.9.tar.gz",
+            "digests": {"sha256": "2" * 64},
+        },
+    ],
+}
+
+RUNTIME_MANIFEST = """\
+id: org.example.App
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: app
+
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.node26
+  - org.freedesktop.Sdk.Extension.rust
+
+finish-args:
+  - --share=network
+"""
+
+
+def test_latest_pypi_sdist_and_replacement_only_touch_matching_module(
+    monkeypatch,
+) -> None:
+    module = _load_update_flatpak_deps_module()
+    requested: list[str] = []
+
+    def fake_fetch_json(url: str) -> dict:
+        requested.append(url)
+        return PYPI_PAYLOAD
+
+    monkeypatch.setattr(module, "fetch_json", fake_fetch_json)
+    url, sha = module.latest_pypi_sdist("PyGObject")
+
+    assert requested == ["https://pypi.org/pypi/PyGObject/json"]
+    assert (url, sha) == ("https://files.pythonhosted.org/x/pkg-9.9.9.tar.gz", "2" * 64)
+
+    manifest = (
+        "modules:\n"
+        "  - name: pycairo\n"
+        "    sources:\n"
+        "      - type: archive\n"
+        "        url: https://files.pythonhosted.org/old/pycairo-1.tar.gz\n"
+        f"        sha256: {'a' * 64}\n"
+        "  - name: pygobject\n"
+        "    sources:\n"
+        "      - type: archive\n"
+        "        url: https://files.pythonhosted.org/old/pygobject-1.tar.gz\n"
+        f"        sha256: {'b' * 64}\n"
+    )
+    updated = module.replace_url_sha(
+        module.PYGOBJECT_RE, manifest, url, sha, "pygobject"
+    )
+
+    assert module.extract_url_sha(module.PYGOBJECT_RE, updated, "pygobject") == (
+        url,
+        sha,
+    )
+    assert module.extract_url_sha(module.PYCAIRO_RE, updated, "pycairo") == (
+        "https://files.pythonhosted.org/old/pycairo-1.tar.gz",
+        "a" * 64,
+    )
+
+
+def test_latest_pypi_sdist_rejects_payload_without_sdist(monkeypatch) -> None:
+    module = _load_update_flatpak_deps_module()
+    payload = {"urls": [PYPI_PAYLOAD["urls"][0]]}
+    monkeypatch.setattr(module, "fetch_json", lambda url: payload)
+
+    with pytest.raises(module.UpdateError, match="sdist"):
+        module.latest_pypi_sdist("pycairo")
+
+
+def test_manifest_runtime_refs_follow_manifest_and_runtime_version() -> None:
+    module = _load_update_flatpak_deps_module()
+
+    assert module.manifest_runtime_refs(RUNTIME_MANIFEST) == [
+        "runtime/org.freedesktop.Platform/x86_64/26.08",
+        "runtime/org.freedesktop.Sdk/x86_64/26.08",
+        "runtime/org.freedesktop.Sdk.Extension.node26/x86_64/26.08",
+        "runtime/org.freedesktop.Sdk.Extension.rust/x86_64/26.08",
+    ]
+    bumped = RUNTIME_MANIFEST.replace("'26.08'", "'27.08'")
+    assert all(
+        ref.endswith("/x86_64/27.08") for ref in module.manifest_runtime_refs(bumped)
+    )
+
+
+def test_latest_flathub_commits_rejects_malformed_commit(monkeypatch) -> None:
+    module = _load_update_flatpak_deps_module()
+    responses = {
+        "https://dl.flathub.org/repo/refs/heads/runtime/a/x86_64/1": "a" * 64 + "\n",
+        "https://dl.flathub.org/repo/refs/heads/runtime/b/x86_64/1": "A" * 64,
+    }
+    monkeypatch.setattr(module, "fetch_text", lambda url: responses.get(url, "<html>"))
+
+    assert module.latest_flathub_commits(["runtime/a/x86_64/1"]) == {
+        "runtime/a/x86_64/1": "a" * 64
+    }
+    with pytest.raises(module.UpdateError, match="Flathub commit"):
+        module.latest_flathub_commits(["runtime/b/x86_64/1"])
+    with pytest.raises(module.UpdateError, match="Flathub commit"):
+        module.latest_flathub_commits(["runtime/c/x86_64/1"])
+
+
+def test_runtime_commits_rewrite_preserves_comments_and_follows_manifest() -> None:
+    module = _load_update_flatpak_deps_module()
+    text = f"# header one\n# header two\nruntime/old/x86_64/1 {'a' * 64}\nruntime/gone/x86_64/1 {'b' * 64}\n"
+
+    header, current = module.parse_runtime_commits(text)
+    latest = {"runtime/old/x86_64/1": "c" * 64, "runtime/new/x86_64/2": "d" * 64}
+
+    assert module.report_runtime_commits(current, latest) is True
+    assert module.report_runtime_commits(latest, latest) is False
+    rewritten = module.render_runtime_commits(header, latest)
+    assert rewritten == (
+        "# header one\n# header two\n"
+        f"runtime/old/x86_64/1 {'c' * 64}\nruntime/new/x86_64/2 {'d' * 64}\n"
+    )
+    assert module.parse_runtime_commits(rewritten) == (header, latest)
+    with pytest.raises(module.UpdateError):
+        module.parse_runtime_commits("runtime/x/x86_64/1 abc\n")

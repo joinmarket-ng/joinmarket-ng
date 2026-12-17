@@ -41,6 +41,20 @@ NEUTRINO_ARM64_RE = re.compile(
     r"(?ms)(url:\s*)(https://github\.com/m0wer/neutrino-api/releases/download/\S+/"
     r"neutrinod-linux-arm64)(\s*\n\s*sha256:\s*)([a-f0-9]+)"
 )
+PYCAIRO_RE = re.compile(
+    r"(?ms)(- name: pycairo\b.*?url:\s*)(\S+)(\s*\n\s*sha256:\s*)([a-f0-9]+)"
+)
+PYGOBJECT_RE = re.compile(
+    r"(?ms)(- name: pygobject\b.*?url:\s*)(\S+)(\s*\n\s*sha256:\s*)([a-f0-9]+)"
+)
+FLATHUB_REFS_URL = "https://dl.flathub.org/repo/refs/heads"
+FLATHUB_COMMIT_RE = re.compile(r"[a-f0-9]{64}")
+MANIFEST_RUNTIME_RE = re.compile(r"(?m)^runtime:\s*(\S+)\s*$")
+MANIFEST_RUNTIME_VERSION_RE = re.compile(r"(?m)^runtime-version:\s*'?([^'\s]+)'?\s*$")
+MANIFEST_SDK_RE = re.compile(r"(?m)^sdk:\s*(\S+)\s*$")
+MANIFEST_SDK_EXTENSIONS_RE = re.compile(
+    r"(?m)^sdk-extensions:\s*\n((?:[ \t]+-[ \t]*\S+\s*\n)+)"
+)
 JAM_COMMIT_RE = re.compile(r"(?ms)(- name: jam-frontend\b.*?commit:\s*)([a-f0-9]+)")
 SECP256K1_COMMIT_RE = re.compile(
     r"(?ms)(- name: libsecp256k1\b.*?commit:\s*)([a-f0-9]{40})"
@@ -297,6 +311,93 @@ def latest_jam_docker_commit() -> str:
     )
 
 
+def latest_pypi_sdist(project: str) -> tuple[str, str]:
+    data = fetch_json(f"https://pypi.org/pypi/{project}/json")
+    urls = data.get("urls")
+    if not isinstance(urls, list):
+        raise UpdateError(f"PyPI payload for {project} has no urls array")
+    for entry in urls:
+        if not isinstance(entry, dict) or entry.get("packagetype") != "sdist":
+            continue
+        url = entry.get("url")
+        digests = entry.get("digests")
+        sha256 = digests.get("sha256") if isinstance(digests, dict) else None
+        if isinstance(url, str) and isinstance(sha256, str) and sha256:
+            return url, sha256
+    raise UpdateError(f"Could not find a PyPI sdist for {project}")
+
+
+def manifest_runtime_refs(manifest: str) -> list[str]:
+    def _single(pattern: re.Pattern[str], name: str) -> str:
+        match = pattern.search(manifest)
+        if match is None:
+            raise UpdateError(f"Could not find {name} in Flatpak manifest")
+        return match.group(1)
+
+    version = _single(MANIFEST_RUNTIME_VERSION_RE, "runtime-version")
+    names = [_single(MANIFEST_RUNTIME_RE, "runtime"), _single(MANIFEST_SDK_RE, "sdk")]
+    extensions = MANIFEST_SDK_EXTENSIONS_RE.search(manifest)
+    if extensions is not None:
+        names.extend(
+            line.strip().removeprefix("-").strip()
+            for line in extensions.group(1).splitlines()
+            if line.strip()
+        )
+    return [f"runtime/{name}/x86_64/{version}" for name in names]
+
+
+def validate_flathub_commit(commit: str, ref: str) -> str:
+    if not FLATHUB_COMMIT_RE.fullmatch(commit):
+        raise UpdateError(f"Unexpected Flathub commit format for {ref}: {commit}")
+    return commit
+
+
+def latest_flathub_commits(refs: list[str]) -> dict[str, str]:
+    return {
+        ref: validate_flathub_commit(
+            fetch_text(f"{FLATHUB_REFS_URL}/{ref}").strip(), ref
+        )
+        for ref in refs
+    }
+
+
+def parse_runtime_commits(text: str) -> tuple[str, dict[str, str]]:
+    header: list[str] = []
+    commits: dict[str, str] = {}
+    for line in text.splitlines():
+        if not commits and (line.startswith("#") or not line.strip()):
+            header.append(line)
+            continue
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            raise UpdateError(f"Unexpected runtime commit line: {line}")
+        ref, commit = parts
+        if ref in commits:
+            raise UpdateError(f"Duplicate runtime ref: {ref}")
+        commits[ref] = validate_flathub_commit(commit, ref)
+    return "".join(f"{line}\n" for line in header), commits
+
+
+def render_runtime_commits(header: str, commits: dict[str, str]) -> str:
+    return header + "".join(f"{ref} {commit}\n" for ref, commit in commits.items())
+
+
+def report_runtime_commits(current: dict[str, str], latest: dict[str, str]) -> bool:
+    changed = False
+    for ref, commit in latest.items():
+        changed |= report_commit(ref, current.get(ref, "(none)"), commit)
+    for ref in current.keys() - latest.keys():
+        print(f"[UPDATE] {ref}")
+        print("  Removed: no longer referenced by the Flatpak manifest")
+        changed = True
+    if not changed and list(current) != list(latest):
+        print("[UPDATE] runtime ref order")
+        changed = True
+    return changed
+
+
 def extract_url_sha(pattern: re.Pattern[str], text: str, name: str) -> tuple[str, str]:
     match = pattern.search(text)
     if not match:
@@ -492,6 +593,7 @@ def main() -> int:
     project_root = Path(__file__).resolve().parent.parent
     default_manifest_path = project_root / "flatpak" / "org.joinmarketng.JamNG.yml"
     default_compose_path = project_root / "docker-compose.yml"
+    default_runtime_commits_path = project_root / "flatpak" / "runtime-commits.txt"
     default_jam_pin_test_path = project_root / "tests" / "test_jmwalletd_dockerfile.py"
 
     parser = argparse.ArgumentParser(
@@ -515,6 +617,12 @@ def main() -> int:
         help="Path to Compose file containing JAM pins (default: docker-compose.yml)",
     )
     parser.add_argument(
+        "--runtime-commits",
+        type=Path,
+        default=default_runtime_commits_path,
+        help="Path to pinned Flathub runtime commits (default: flatpak/runtime-commits.txt)",
+    )
+    parser.add_argument(
         "--jam-pin-test",
         type=Path,
         default=default_jam_pin_test_path,
@@ -531,11 +639,17 @@ def main() -> int:
     compose_path = args.compose
     if not compose_path.is_file():
         raise UpdateError(f"Compose file not found: {compose_path}")
+    runtime_commits_path = args.runtime_commits
+    if not runtime_commits_path.is_file():
+        raise UpdateError(f"Runtime commits file not found: {runtime_commits_path}")
     jam_pin_test_path = args.jam_pin_test
     if not jam_pin_test_path.is_file():
         raise UpdateError(f"JAM Docker pin test not found: {jam_pin_test_path}")
 
     manifest_text = manifest_path.read_text(encoding="utf-8")
+    runtime_commits_header, current_runtime_commits = parse_runtime_commits(
+        runtime_commits_path.read_text(encoding="utf-8")
+    )
     compose_text = compose_path.read_text(encoding="utf-8")
     jam_pin_test_text = jam_pin_test_path.read_text(encoding="utf-8")
 
@@ -555,6 +669,12 @@ def main() -> int:
         NEUTRINO_ARM64_RE,
         manifest_text,
         "neutrino-api (arm64)",
+    )
+    current_pycairo_url, current_pycairo_sha = extract_url_sha(
+        PYCAIRO_RE, manifest_text, "pycairo"
+    )
+    current_pygobject_url, current_pygobject_sha = extract_url_sha(
+        PYGOBJECT_RE, manifest_text, "pygobject"
     )
     current_jam_commit = extract_jam_commit(manifest_text)
     current_jam_ref, current_jam_docker_commit = extract_jam_compose_pins(compose_text)
@@ -604,6 +724,12 @@ def main() -> int:
     latest_neutrino_amd64_sha = sha256_url(latest_neutrino_amd64_url)
     latest_neutrino_arm64_sha = sha256_url(latest_neutrino_arm64_url)
 
+    latest_pycairo_url, latest_pycairo_sha = latest_pypi_sdist("pycairo")
+    latest_pygobject_url, latest_pygobject_sha = latest_pypi_sdist("PyGObject")
+    latest_runtime_commits = latest_flathub_commits(
+        manifest_runtime_refs(manifest_text)
+    )
+
     latest_jam_ref, latest_jam_commit = latest_jam_release()
     latest_jam_docker = latest_jam_docker_commit()
 
@@ -644,6 +770,21 @@ def main() -> int:
             latest_neutrino_arm64_url,
             latest_neutrino_arm64_sha,
         ),
+        report_url_sha(
+            "pycairo",
+            current_pycairo_url,
+            current_pycairo_sha,
+            latest_pycairo_url,
+            latest_pycairo_sha,
+        ),
+        report_url_sha(
+            "PyGObject",
+            current_pygobject_url,
+            current_pygobject_sha,
+            latest_pygobject_url,
+            latest_pygobject_sha,
+        ),
+        report_runtime_commits(current_runtime_commits, latest_runtime_commits),
         report_jam_release_pins(
             current_jam_ref,
             current_jam_test_ref,
@@ -701,6 +842,20 @@ def main() -> int:
         latest_neutrino_arm64_sha,
         "neutrino-api (arm64)",
     )
+    updated_manifest = replace_url_sha(
+        PYCAIRO_RE,
+        updated_manifest,
+        latest_pycairo_url,
+        latest_pycairo_sha,
+        "pycairo",
+    )
+    updated_manifest = replace_url_sha(
+        PYGOBJECT_RE,
+        updated_manifest,
+        latest_pygobject_url,
+        latest_pygobject_sha,
+        "pygobject",
+    )
     updated_manifest = replace_jam_commit(updated_manifest, latest_jam_commit)
     updated_compose = replace_jam_compose_pins(
         compose_text,
@@ -718,6 +873,10 @@ def main() -> int:
 
     manifest_path.write_text(updated_manifest, encoding="utf-8")
     compose_path.write_text(updated_compose, encoding="utf-8")
+    runtime_commits_path.write_text(
+        render_runtime_commits(runtime_commits_header, latest_runtime_commits),
+        encoding="utf-8",
+    )
     jam_pin_test_path.write_text(updated_jam_pin_test, encoding="utf-8")
     for path, text in updated_native_pin_files.items():
         path.write_text(text, encoding="utf-8")

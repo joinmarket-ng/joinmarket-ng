@@ -5,10 +5,12 @@ on:
     branches: [main]
     paths:
       - 'flatpak/**'
+      - 'scripts/build-flatpak.sh'
       - '.github/workflows/flatpak.yaml'
   pull_request:
     paths:
       - 'flatpak/**'
+      - 'scripts/build-flatpak.sh'
       - '.github/workflows/flatpak.yaml'
   workflow_dispatch:
   workflow_call:
@@ -22,6 +24,10 @@ on:
         required: false
         default: false
         type: boolean
+    outputs:
+      commit:
+        description: OSTree commit installed by the x86_64 bundle
+        value: ${{ jobs.build-flatpak.outputs.commit }}
 
 permissions:
   contents: read
@@ -29,14 +35,11 @@ permissions:
 jobs:
   build-flatpak:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: write
-    strategy:
-      matrix:
-        arch: [x86_64]
-        # aarch64 builds require QEMU and are much slower; enable when needed:
-        # arch: [x86_64, aarch64]
+    outputs:
+      commit: ${{ steps.build.outputs.commit }}
 
     steps:
       - name: Checkout
@@ -54,46 +57,24 @@ jobs:
           fi
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
 
-      - name: Install Flatpak and flatpak-builder
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y flatpak flatpak-builder
+      # bubblewrap inside the builder container creates user namespaces, which
+      # Ubuntu's AppArmor policy restricts for unconfined processes.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
-      - name: Add Flathub remote
-        run: |
-          flatpak remote-add --user --if-not-exists \
-            flathub https://flathub.org/repo/flathub.flatpakrepo
-
-      # aarch64 cross-compilation setup (only for aarch64 matrix entry)
-      - name: Set up QEMU for aarch64
-        if: matrix.arch == 'aarch64'
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          platforms: arm64
-
+      # Same reproducible build signers run locally (build-release.sh and
+      # sign-release.sh --reproduce), so its OSTree commit is comparable.
       - name: Build Flatpak
+        id: build
         run: |
-          flatpak-builder \
-            --user \
-            --install-deps-from=flathub \
-            --force-clean \
-            --repo=flatpak-repo \
-            --arch=${{ matrix.arch }} \
-            build-dir \
-            flatpak/org.joinmarketng.JamNG.yml
-
-      - name: Create Flatpak bundle
-        run: |
-          flatpak build-bundle \
-            --arch=${{ matrix.arch }} \
-            flatpak-repo \
-            "org.joinmarketng.JamNG-${{ steps.get_version.outputs.version }}-${{ matrix.arch }}.flatpak" \
-            org.joinmarketng.JamNG
+          COMMIT=$(scripts/build-flatpak.sh --version "${{ steps.get_version.outputs.version }}")
+          echo "commit=${COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "OSTree commit: \`${COMMIT}\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Flatpak artifact
         uses: actions/upload-artifact@v7
         with:
-          name: flatpak-${{ matrix.arch }}
+          name: flatpak-x86_64
           path: "org.joinmarketng.JamNG-*.flatpak"
 
       # Attach to release when called from release workflow
@@ -104,4 +85,4 @@ jobs:
         run: |
           VERSION=${{ steps.get_version.outputs.version }}
           gh release upload "${VERSION}" \
-            "org.joinmarketng.JamNG-${VERSION}-${{ matrix.arch }}.flatpak"
+            "org.joinmarketng.JamNG-${VERSION}-x86_64.flatpak"

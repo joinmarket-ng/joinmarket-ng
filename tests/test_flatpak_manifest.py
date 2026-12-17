@@ -72,6 +72,26 @@ def test_manifest_build_and_runtime_share_the_python_path() -> None:
     assert f"--env=PYTHONPATH={python_path}" in manifest["finish-args"]
 
 
+def test_runtime_pins_cover_exactly_the_manifest_runtimes() -> None:
+    """scripts/build-flatpak.sh installs only the pinned refs, so a runtime bump in
+    the manifest without new pins would build against missing or stale runtimes."""
+    manifest = _manifest()
+    version = manifest["runtime-version"]
+    expected = {
+        f"runtime/{name}/x86_64/{version}"
+        for name in [manifest["runtime"], manifest["sdk"], *manifest["sdk-extensions"]]
+    }
+    pins_path = Path(__file__).resolve().parents[1] / "flatpak" / "runtime-commits.txt"
+    pins = dict(
+        line.split()
+        for line in pins_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    )
+
+    assert set(pins) == expected
+    assert all(re.fullmatch(r"[0-9a-f]{64}", commit) for commit in pins.values())
+
+
 def test_latest_appstream_release_matches_project_version() -> None:
     project_root = Path(__file__).resolve().parents[1]
     version_text = (
