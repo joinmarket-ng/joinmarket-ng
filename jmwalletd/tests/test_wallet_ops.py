@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from cryptography.fernet import Fernet
 from mnemonic import Mnemonic
 
 import jmwalletd.wallet_ops as wallet_ops
@@ -255,6 +260,85 @@ class TestWalletFileIO:
         )
         with pytest.raises(ValueError, match="[Ww]rong|[Ii]nvalid|[Dd]ecrypt"):
             _load_wallet_file(wallet_path=wallet_path, password="wrong")
+
+
+class TestChangeWalletPassword:
+    MNEMONIC = "abandon " * 11 + "about"
+
+    @pytest.mark.parametrize("bip39_passphrase", [None, "", "extra words"])
+    async def test_keeps_wallet_data_and_format_version(
+        self, tmp_path: Path, bip39_passphrase: str | None
+    ) -> None:
+        wallet_path = tmp_path / "wallet.jmdat"
+        _save_wallet_file(
+            wallet_path=wallet_path,
+            mnemonic=self.MNEMONIC,
+            password="old",
+            wallet_type="sw-fb",
+            creation_height=820_000,
+            bip39_passphrase=bip39_passphrase,
+        )
+        before = wallet_path.read_bytes()
+        data = wallet_ops._decrypt_wallet_file(before, password="old")
+
+        await wallet_ops.change_wallet_password(
+            wallet_path=wallet_path, password="old", new_password="new"
+        )
+
+        after = wallet_path.read_bytes()
+        assert wallet_ops._decrypt_wallet_file(after, password="new") == data
+        assert after[4] == before[4]
+        assert after[15:31] != before[15:31]  # fresh salt
+        assert wallet_path.stat().st_mode & 0o777 == 0o600
+        with pytest.raises(ValueError, match="Wrong password"):
+            wallet_ops._decrypt_wallet_file(after, password="old")
+
+    async def test_upgrades_legacy_file_to_argon2id(self, tmp_path: Path) -> None:
+        wallet_path = tmp_path / "legacy.jmdat"
+        salt = b"\x01" * 16
+        data = json.dumps({"mnemonic": self.MNEMONIC, "wallet_type": "sw"}).encode()
+        key, _ = wallet_ops._derive_key_legacy_pbkdf2(salt, password="old")
+        wallet_path.write_bytes(salt + Fernet(base64.urlsafe_b64encode(key)).encrypt(data))
+
+        await wallet_ops.change_wallet_password(
+            wallet_path=wallet_path, password="old", new_password="new"
+        )
+
+        raw = wallet_path.read_bytes()
+        assert raw[:5] == b"JMNG\x01"
+        # No identity is added: the legacy file never recorded one.
+        assert wallet_ops._decrypt_wallet_file(raw, password="new") == data
+
+    @pytest.mark.parametrize("failure", ["wrong password", "lock held", "write error"])
+    async def test_failure_leaves_file_untouched(self, tmp_path: Path, failure: str) -> None:
+        wallet_path = tmp_path / "wallet.jmdat"
+        _save_wallet_file(
+            wallet_path=wallet_path, mnemonic=self.MNEMONIC, password="old", wallet_type="sw"
+        )
+        before = wallet_path.read_bytes()
+        password = "old"
+        expected: type[Exception]
+        context: Any = contextlib.nullcontext()
+        if failure == "wrong password":
+            password, expected = "wrong", ValueError
+        elif failure == "lock held":
+            context, expected = wallet_ops._wallet_file_lock(wallet_path), FileExistsError
+        else:
+            context = patch("jmcore.secure_files.os.replace", side_effect=OSError("disk error"))
+            expected = OSError
+
+        with context, pytest.raises(expected):
+            await wallet_ops.change_wallet_password(
+                wallet_path=wallet_path, password=password, new_password="new"
+            )
+
+        assert wallet_path.read_bytes() == before
+
+    async def test_missing_file(self, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError):
+            await wallet_ops.change_wallet_password(
+                wallet_path=tmp_path / "missing.jmdat", password="old", new_password="new"
+            )
 
 
 class TestCreateWallet:

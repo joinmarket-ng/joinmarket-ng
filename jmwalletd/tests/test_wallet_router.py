@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,6 +22,7 @@ from jmwalletd.errors import (
 from jmwalletd.models import CreateWalletRequest, UnlockWalletRequest
 from jmwalletd.routers import wallet as wallet_router
 from jmwalletd.state import CoinjoinState, DaemonState
+from jmwalletd.wallet_ops import _load_wallet_file, _save_wallet_file
 
 
 @pytest.fixture
@@ -779,6 +781,94 @@ class TestWalletUnlock:
         assert state.wallet_name == active_name
         assert state.coinjoin_state == CoinjoinState.MAKER_RUNNING
         state.token_authority.verify_access(token)
+
+
+class TestWalletChangePassword:
+    URL = "/api/v1/wallet/test_wallet.jmdat/changepassword"
+
+    @pytest.fixture
+    def wallet_file(self, daemon_state_with_wallet: DaemonState) -> Path:
+        path = daemon_state_with_wallet.wallets_dir / "test_wallet.jmdat"
+        _save_wallet_file(
+            wallet_path=path,
+            mnemonic="abandon " * 11 + "about",
+            password="old",
+            wallet_type="sw-fb",
+        )
+        daemon_state_with_wallet.wallet_password = "old"
+        return path
+
+    def test_success_keeps_session_and_updates_unlock(
+        self,
+        authed_client: tuple[TestClient, str],
+        daemon_state_with_wallet: DaemonState,
+        wallet_file: Path,
+    ) -> None:
+        client, token = authed_client
+        headers = {"Authorization": f"Bearer {token}"}
+        daemon_state_with_wallet.coinjoin_state = CoinjoinState.MAKER_RUNNING
+
+        resp = client.post(
+            self.URL, json={"password": "old", "new_password": "new"}, headers=headers
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"walletname": "test_wallet.jmdat"}
+        _load_wallet_file(wallet_path=wallet_file, password="new")
+        daemon_state_with_wallet.token_authority.verify_access(token)
+        assert daemon_state_with_wallet.coinjoin_state == CoinjoinState.MAKER_RUNNING
+
+        unlock_url = "/api/v1/wallet/test_wallet.jmdat/unlock"
+        assert client.post(unlock_url, json={"password": "new"}).status_code == 200
+        assert client.post(unlock_url, json={"password": "old"}).status_code == 401
+
+    def test_wrong_password_backs_off(
+        self,
+        authed_client: tuple[TestClient, str],
+        daemon_state_with_wallet: DaemonState,
+        wallet_file: Path,
+    ) -> None:
+        client, token = authed_client
+        headers = {"Authorization": f"Bearer {token}"}
+
+        wrong = client.post(
+            self.URL, json={"password": "wrong", "new_password": "new"}, headers=headers
+        )
+        retry = client.post(
+            self.URL, json={"password": "old", "new_password": "new"}, headers=headers
+        )
+
+        assert wrong.status_code == 401
+        assert retry.status_code == 429
+        assert daemon_state_with_wallet.wallet_password == "old"
+        _load_wallet_file(wallet_path=wallet_file, password="old")
+
+    @pytest.mark.parametrize(
+        ("url", "new_password", "authorized", "status"),
+        [
+            (URL, "new", False, 401),
+            ("/api/v1/wallet/other.jmdat/changepassword", "new", True, 404),
+            (URL, "", True, 422),
+        ],
+    )
+    def test_rejected_requests(
+        self,
+        authed_client: tuple[TestClient, str],
+        wallet_file: Path,
+        url: str,
+        new_password: str,
+        authorized: bool,
+        status: int,
+    ) -> None:
+        client, token = authed_client
+        headers = {"Authorization": f"Bearer {token}"} if authorized else {}
+
+        resp = client.post(
+            url, json={"password": "old", "new_password": new_password}, headers=headers
+        )
+
+        assert resp.status_code == status
+        _load_wallet_file(wallet_path=wallet_file, password="old")
 
 
 class TestWalletLock:

@@ -119,6 +119,19 @@ class UnlockWalletResponse(BaseModel):
     refresh_token: str
 
 
+class ChangePasswordRequest(BaseModel):
+    """POST /api/v1/wallet/{walletname}/changepassword request."""
+
+    password: SecretStr = Field(description="The current wallet-file password.")
+    new_password: SecretStr = Field(min_length=1)
+
+
+class ChangePasswordResponse(BaseModel):
+    """Response for wallet password change."""
+
+    walletname: str
+
+
 class LockWalletResponse(BaseModel):
     """Response for wallet lock."""
 

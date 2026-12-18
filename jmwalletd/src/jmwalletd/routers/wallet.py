@@ -1,7 +1,7 @@
 """Wallet lifecycle and info endpoints.
 
 Covers: getinfo, session, wallet/all, wallet/create, wallet/recover,
-wallet/{name}/unlock, wallet/{name}/lock, token refresh.
+wallet/{name}/unlock, wallet/{name}/changepassword, wallet/{name}/lock, token refresh.
 """
 
 from __future__ import annotations
@@ -37,6 +37,8 @@ from jmwalletd.errors import (
 )
 from jmwalletd.legacy_schedule import plan_to_legacy_schedule
 from jmwalletd.models import (
+    ChangePasswordRequest,
+    ChangePasswordResponse,
     CreateWalletRequest,
     CreateWalletResponse,
     GetInfoResponse,
@@ -52,6 +54,7 @@ from jmwalletd.models import (
 )
 from jmwalletd.state import CoinjoinState, DaemonState
 from jmwalletd.wallet_ops import (
+    change_wallet_password,
     create_wallet,
     open_wallet_with_mnemonic,
     recover_wallet,
@@ -533,6 +536,47 @@ async def wallet_unlock(
         scope=tokens.scope,
         refresh_token=tokens.refresh_token,
     )
+
+
+# ---------------------------------------------------------------------------
+# POST /api/v1/wallet/{walletname}/changepassword
+# ---------------------------------------------------------------------------
+@router.post("/wallet/{walletname}/changepassword", operation_id="changepassword")
+async def wallet_change_password(
+    walletname: str,
+    body: ChangePasswordRequest,
+    _auth: dict[str, Any] = Depends(require_auth),
+    _wallet: None = Depends(require_wallet_match),
+    state: DaemonState = Depends(get_daemon_state),
+    token: str | None = Depends(get_optional_token),
+) -> ChangePasswordResponse:
+    """Change the encryption password of the unlocked wallet's file.
+
+    Sessions and running services are unaffected. Failed attempts count toward
+    the same retry delay as failed unlocks.
+    """
+    new_password = body.new_password.get_secret_value()
+    async with state.wallet_lifecycle_lock:
+        require_wallet_session(state, token, walletname)
+        if state.unlock_retry_delay(walletname) > 0:
+            raise UnlockBackoff()
+        try:
+            await change_wallet_password(
+                wallet_path=state.wallets_dir / walletname,
+                password=body.password.get_secret_value(),
+                new_password=new_password,
+            )
+        except FileNotFoundError:
+            raise WalletNotFound() from None
+        except FileExistsError:
+            raise LockExists() from None
+        except ValueError:
+            logger.info("Failed wallet password change")
+            state.record_unlock_failure(walletname)
+            raise InvalidCredentials() from None
+        state.reset_unlock_failures(walletname)
+        state.wallet_password = new_password
+    return ChangePasswordResponse(walletname=walletname)
 
 
 # ---------------------------------------------------------------------------
