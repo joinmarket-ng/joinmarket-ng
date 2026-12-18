@@ -99,6 +99,16 @@ browser is enough.
 
 ## Configuration
 
+### Changing the Wallet Password
+
+`POST /api/v1/wallet/{walletname}/changepassword` re-encrypts the file of the
+unlocked wallet. The body takes the current `password` and a nonempty
+`new_password`. Sessions and running services continue. The BIP39 passphrase and
+the seed do not change, and an older PBKDF2 file is upgraded to Argon2id.
+
+Existing copies and backups of the file still open with the old password. If that
+password was exposed, move the funds to a new wallet.
+
 ### BIP39 Passphrases
 
 Create, recover, and unlock request bodies accept an optional `bip39_passphrase`
