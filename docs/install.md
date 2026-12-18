@@ -76,6 +76,8 @@ docker run -d \
   ghcr.io/m0wer/neutrino-api:latest
 ```
 
+Takers and orderbook watchers verify counterparty fidelity bonds from the server's prefetched filters. To check bonds older than ~2 years, replace `PREFETCH_LOOKBACK` with `-e PREFETCH_START=610000` (the bond epoch; about 9 GB of filters) on a neutrino-api version with batch UTXO lookups.
+
 ### Updating
 
 [Update an installation](update.md).

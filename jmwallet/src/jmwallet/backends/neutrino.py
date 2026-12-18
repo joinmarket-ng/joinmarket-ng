@@ -58,9 +58,21 @@ GENESIS_BLOCK_HASHES: dict[str, str] = {
 
 _HASH_TO_NETWORK: dict[str, str] = {h: n for n, h in GENESIS_BLOCK_HASHES.items()}
 
-# Fidelity bond timelocks start at timenumber 0 (January 2020). Mainnet block
-# 610000 was mined in late December 2019, so no bond can be funded before it.
+# Fidelity bond timelocks start at timenumber 0 (January 2020) and mainnet block
+# 610000 was mined in late December 2019. Locktimes only constrain spending, so
+# this is a policy floor rather than proof: a bond address funded before it,
+# which predates the bond format itself, is treated as not found.
 FIDELITY_BOND_EPOCH_HEIGHT_MAINNET = 610_000
+
+# POST /v1/utxos/lookup accepts at most this many outpoints per request.
+_BOND_BATCH_MAX_OUTPOINTS = 1000
+# The server's filter prefetch must be this close to the tip before a batch
+# lookup reaches down to the prefetch start; otherwise deep filters may have to
+# be fetched from peers one at a time.
+_BOND_BATCH_PREFETCH_TIP_SLACK = 144
+# Upper bound on honoring Retry-After from a busy batch lookup before falling
+# back to per-bond lookups.
+_BOND_BATCH_MAX_RETRY_AFTER_SECONDS = 30.0
 
 # Counterparty fidelity bonds are looked up at least this far back from the
 # tip, whatever the wallet's own scan settings. It matches the neutrino-api
@@ -1798,6 +1810,10 @@ class NeutrinoBackend(BlockchainBackend):
 
         current_height = await self.get_block_height()
         scan_start = self._peer_bond_scan_start(current_height)
+        batch_results = await self._verify_bonds_batch(bonds, current_height, scan_start)
+        if batch_results is not None:
+            return batch_results
+
         not_found_conclusive = scan_start <= self._bond_epoch_height
         not_found_error = (
             "UTXO not found"
@@ -1844,102 +1860,11 @@ class NeutrinoBackend(BlockchainBackend):
                 try:
                     response = await _lookup(bond)
 
-                    if response is None:
-                        return BondVerificationResult(
-                            txid=bond.txid,
-                            vout=bond.vout,
-                            value=0,
-                            confirmations=0,
-                            block_time=0,
-                            valid=False,
-                            error=not_found_error,
-                            conclusive=not_found_conclusive,
-                        )
-
-                    if not response.get("unspent", False):
-                        return BondVerificationResult(
-                            txid=bond.txid,
-                            vout=bond.vout,
-                            value=0,
-                            confirmations=0,
-                            block_time=0,
-                            valid=False,
-                            error="UTXO spent",
-                        )
-
-                    value = response.get("value")
-                    if not _is_valid_money(value, positive=True):
-                        return BondVerificationResult(
-                            txid=bond.txid,
-                            vout=bond.vout,
-                            value=0,
-                            confirmations=0,
-                            block_time=0,
-                            valid=False,
-                            error="UTXO response has an invalid value",
-                        )
-
-                    block_height = response.get("block_height")
-                    if type(block_height) is not int or block_height <= 0:
-                        return BondVerificationResult(
-                            txid=bond.txid,
-                            vout=bond.vout,
-                            value=value,
-                            confirmations=0,
-                            block_time=0,
-                            valid=False,
-                            error="UTXO response has an invalid block height",
-                        )
-
-                    actual_spk = response.get("scriptpubkey", "")
-                    if not actual_spk or actual_spk.lower() != bond.scriptpubkey.lower():
-                        return BondVerificationResult(
-                            txid=bond.txid,
-                            vout=bond.vout,
-                            value=value,
-                            confirmations=0,
-                            block_time=0,
-                            valid=False,
-                            error="ScriptPubKey mismatch",
-                        )
-
-                    tip_height = await self.get_block_height()
-                    if block_height > tip_height:
-                        return BondVerificationResult(
-                            txid=bond.txid,
-                            vout=bond.vout,
-                            value=value,
-                            confirmations=0,
-                            block_time=0,
-                            valid=False,
-                            error=(
-                                f"UTXO block height {block_height} is above chain tip {tip_height}"
-                            ),
-                        )
-
-                    confirmations = max(0, tip_height - block_height + 1)
-
-                    if confirmations <= 0:
-                        return BondVerificationResult(
-                            txid=bond.txid,
-                            vout=bond.vout,
-                            value=value,
-                            confirmations=0,
-                            block_time=0,
-                            valid=False,
-                            error="UTXO unconfirmed",
-                        )
-
-                    # Get block time for confirmation timestamp
-                    block_time = await self.get_block_time(block_height)
-
-                    return BondVerificationResult(
-                        txid=bond.txid,
-                        vout=bond.vout,
-                        value=value,
-                        confirmations=confirmations,
-                        block_time=block_time,
-                        valid=True,
+                    return await self._evaluate_bond_response(
+                        bond,
+                        response,
+                        not_found_error=not_found_error,
+                        not_found_conclusive=not_found_conclusive,
                     )
                 except httpx.HTTPStatusError as e:
                     if e.response.status_code == 404:
@@ -1982,16 +1907,293 @@ class NeutrinoBackend(BlockchainBackend):
                     )
 
         results = await asyncio.gather(*[_verify_one(b) for b in bonds])
+        self._log_bond_summary(list(results), scan_start, "per-bond lookups")
+        return list(results)
+
+    @staticmethod
+    def _log_bond_summary(
+        results: list[BondVerificationResult], scan_start: int, method: str
+    ) -> None:
         logger.info(
-            "Verified {} bonds via neutrino from height {}: {} valid, {} invalid, "
+            "Verified {} bonds via neutrino {} from height {}: {} valid, {} invalid, "
             "{} without a conclusion",
-            len(bonds),
+            len(results),
+            method,
             scan_start,
             sum(1 for r in results if r.valid),
             sum(1 for r in results if not r.valid and r.conclusive),
             sum(1 for r in results if not r.conclusive),
         )
-        return list(results)
+
+    async def _evaluate_bond_response(
+        self,
+        bond: BondVerificationRequest,
+        response: Any,
+        *,
+        not_found_error: str,
+        not_found_conclusive: bool,
+    ) -> BondVerificationResult:
+        """Turn a single-outpoint lookup response (``None`` when not found) into a result."""
+        if response is None:
+            return BondVerificationResult(
+                txid=bond.txid,
+                vout=bond.vout,
+                value=0,
+                confirmations=0,
+                block_time=0,
+                valid=False,
+                error=not_found_error,
+                conclusive=not_found_conclusive,
+            )
+
+        if not response.get("unspent", False):
+            return BondVerificationResult(
+                txid=bond.txid,
+                vout=bond.vout,
+                value=0,
+                confirmations=0,
+                block_time=0,
+                valid=False,
+                error="UTXO spent",
+            )
+
+        value = response.get("value")
+        if not _is_valid_money(value, positive=True):
+            return BondVerificationResult(
+                txid=bond.txid,
+                vout=bond.vout,
+                value=0,
+                confirmations=0,
+                block_time=0,
+                valid=False,
+                error="UTXO response has an invalid value",
+            )
+
+        block_height = response.get("block_height")
+        if type(block_height) is not int or block_height <= 0:
+            return BondVerificationResult(
+                txid=bond.txid,
+                vout=bond.vout,
+                value=value,
+                confirmations=0,
+                block_time=0,
+                valid=False,
+                error="UTXO response has an invalid block height",
+            )
+
+        actual_spk = response.get("scriptpubkey", "")
+        if not actual_spk or actual_spk.lower() != bond.scriptpubkey.lower():
+            return BondVerificationResult(
+                txid=bond.txid,
+                vout=bond.vout,
+                value=value,
+                confirmations=0,
+                block_time=0,
+                valid=False,
+                error="ScriptPubKey mismatch",
+            )
+
+        tip_height = await self.get_block_height()
+        if block_height > tip_height:
+            return BondVerificationResult(
+                txid=bond.txid,
+                vout=bond.vout,
+                value=value,
+                confirmations=0,
+                block_time=0,
+                valid=False,
+                error=(f"UTXO block height {block_height} is above chain tip {tip_height}"),
+            )
+
+        confirmations = max(0, tip_height - block_height + 1)
+
+        if confirmations <= 0:
+            return BondVerificationResult(
+                txid=bond.txid,
+                vout=bond.vout,
+                value=value,
+                confirmations=0,
+                block_time=0,
+                valid=False,
+                error="UTXO unconfirmed",
+            )
+
+        # Get block time for confirmation timestamp
+        block_time = await self.get_block_time(block_height)
+
+        return BondVerificationResult(
+            txid=bond.txid,
+            vout=bond.vout,
+            value=value,
+            confirmations=confirmations,
+            block_time=block_time,
+            valid=True,
+        )
+
+    async def _verify_bonds_batch(
+        self,
+        bonds: list[BondVerificationRequest],
+        tip_height: int,
+        scan_start: int,
+    ) -> list[BondVerificationResult] | None:
+        """Verify all bonds with ``POST /v1/utxos/lookup`` (one filter pass).
+
+        Returns ``None`` when the server does not advertise the endpoint or any
+        request fails, so the caller falls back to per-bond lookups. The scan
+        starts at ``scan_start`` or lower, down to the bond epoch, when the
+        server reports that its filter prefetch covers that range.
+        """
+        try:
+            status = await self._api_call("GET", "v1/status")
+        except Exception as exc:
+            logger.debug(f"Batch bond lookup unavailable, cannot read status: {exc}")
+            return None
+        if not isinstance(status, dict) or status.get("utxo_batch_lookup") is not True:
+            return None
+
+        start = scan_start
+        prefetch_start = status.get("filter_prefetch_start")
+        prefetch_height = status.get("filter_prefetch_height")
+        if (
+            type(prefetch_start) is int
+            and type(prefetch_height) is int
+            and prefetch_height >= tip_height - _BOND_BATCH_PREFETCH_TIP_SLACK
+        ):
+            start = min(scan_start, max(prefetch_start, self._bond_epoch_height, 0))
+
+        reports: list[dict[str, Any]] = []
+        for offset in range(0, len(bonds), _BOND_BATCH_MAX_OUTPOINTS):
+            chunk = bonds[offset : offset + _BOND_BATCH_MAX_OUTPOINTS]
+            report = await self._post_bond_batch(chunk, start)
+            if report is None:
+                return None
+            reports.extend(report)
+
+        not_found_conclusive = start <= self._bond_epoch_height
+        not_found_error = (
+            "UTXO not found"
+            if not_found_conclusive
+            else f"UTXO not found at or after height {start}"
+        )
+        results: list[BondVerificationResult] = []
+        for bond, item in zip(bonds, reports, strict=True):
+            item_status = item.get("status")
+            if item_status == "script_mismatch":
+                results.append(
+                    BondVerificationResult(
+                        txid=bond.txid,
+                        vout=bond.vout,
+                        value=0,
+                        confirmations=0,
+                        block_time=0,
+                        valid=False,
+                        error="ScriptPubKey mismatch",
+                    )
+                )
+                continue
+            if item_status not in ("unspent", "spent", "not_found"):
+                results.append(
+                    BondVerificationResult(
+                        txid=bond.txid,
+                        vout=bond.vout,
+                        value=0,
+                        confirmations=0,
+                        block_time=0,
+                        valid=False,
+                        error=f"Unknown batch lookup status: {item_status!r}",
+                        conclusive=False,
+                    )
+                )
+                continue
+            response = (
+                None
+                if item_status == "not_found"
+                else {**item, "unspent": item_status == "unspent"}
+            )
+            try:
+                result = await self._evaluate_bond_response(
+                    bond,
+                    response,
+                    not_found_error=not_found_error,
+                    not_found_conclusive=not_found_conclusive,
+                )
+            except Exception as exc:
+                result = BondVerificationResult(
+                    txid=bond.txid,
+                    vout=bond.vout,
+                    value=0,
+                    confirmations=0,
+                    block_time=0,
+                    valid=False,
+                    error=str(exc) or type(exc).__name__,
+                    conclusive=False,
+                )
+            results.append(result)
+
+        self._log_bond_summary(results, start, "batch lookup")
+        return results
+
+    async def _post_bond_batch(
+        self, bonds: list[BondVerificationRequest], start: int
+    ) -> list[dict[str, Any]] | None:
+        """POST one batch and return its per-outpoint results in request order.
+
+        A busy server (429) is retried once after its ``Retry-After`` (capped)
+        instead of immediately falling back to many single lookups.
+        """
+        payload = {
+            "start_height": start,
+            "outpoints": [{"txid": b.txid, "vout": b.vout, "address": b.address} for b in bonds],
+            "include_mempool": False,
+        }
+        report: Any = None
+        for attempt in range(2):
+            try:
+                report = await self._api_call(
+                    "POST",
+                    "v1/utxos/lookup",
+                    data=payload,
+                    expected_status_codes=frozenset({422, 429, 503, 504}),
+                )
+                break
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 429 and attempt == 0:
+                    try:
+                        delay = float(exc.response.headers.get("Retry-After", "5"))
+                    except ValueError:
+                        delay = 5.0
+                    await asyncio.sleep(min(max(delay, 0.0), _BOND_BATCH_MAX_RETRY_AFTER_SECONDS))
+                    continue
+                logger.warning(
+                    f"Batch bond lookup failed (HTTP {exc.response.status_code}), "
+                    "falling back to per-bond lookups"
+                )
+                return None
+            except Exception as exc:
+                logger.warning(
+                    f"Batch bond lookup failed ({type(exc).__name__}), "
+                    "falling back to per-bond lookups"
+                )
+                return None
+
+        items = report.get("results") if isinstance(report, dict) else None
+        if (
+            not isinstance(report, dict)
+            or report.get("start_height") != start
+            or not isinstance(items, list)
+            or len(items) != len(bonds)
+            or not all(
+                isinstance(item, dict)
+                and str(item.get("txid", "")).lower() == bond.txid.lower()
+                and item.get("vout") == bond.vout
+                for bond, item in zip(bonds, items, strict=True)
+            )
+        ):
+            logger.warning(
+                "Batch bond lookup returned a malformed report, falling back to per-bond lookups"
+            )
+            return None
+        return items
 
     def requires_neutrino_metadata(self) -> bool:
         """

@@ -30,10 +30,19 @@ def _bond(txid: str = "a" * 64) -> BondVerificationRequest:
     )
 
 
-def _forward_scan_server(confirmed_at: dict[str, int]) -> AsyncMock:
-    """Emulate ``GET v1/utxo``: a bond is only found when start <= its height."""
+OLD_SERVER_STATUS = {"synced": True, "block_height": TIP}
 
-    async def api_call(method: str, endpoint: str, params: dict[str, Any], **_: Any) -> Any:
+
+def _forward_scan_server(confirmed_at: dict[str, int]) -> AsyncMock:
+    """Emulate a server without batch lookups: ``GET v1/utxo`` only finds a
+    bond when start <= its height."""
+
+    async def api_call(
+        method: str, endpoint: str, params: dict[str, Any] | None = None, **_: Any
+    ) -> Any:
+        if endpoint == "v1/status":
+            return OLD_SERVER_STATUS
+        assert params is not None
         txid = endpoint.split("/")[2]
         height = confirmed_at.get(txid)
         if height is None or height < params["start_height"]:
@@ -43,6 +52,14 @@ def _forward_scan_server(confirmed_at: dict[str, int]) -> AsyncMock:
         return {"unspent": True, "value": 50_000_000, "block_height": height, "scriptpubkey": SPK}
 
     return AsyncMock(side_effect=api_call)
+
+
+def _utxo_starts(api_call: AsyncMock) -> list[int]:
+    return [
+        c.kwargs["params"]["start_height"]
+        for c in api_call.call_args_list
+        if c.args[1].startswith("v1/utxo/")
+    ]
 
 
 def _backend(network: str = "mainnet", tip: int = TIP, **kwargs: Any) -> NeutrinoBackend:
@@ -90,7 +107,7 @@ async def test_peer_bond_start_is_only_widened_by_wallet_settings(
 
     await backend.verify_bonds([_bond()])
 
-    assert backend._api_call.call_args.kwargs["params"]["start_height"] == expected_start
+    assert _utxo_starts(backend._api_call) == [expected_start]
     assert backend._scan_start_height == wallet_scan_start
     await backend.close()
 
@@ -115,7 +132,7 @@ async def test_miss_covering_whole_bond_history_is_conclusive() -> None:
 
     [result] = await backend.verify_bonds([_bond()])
 
-    assert backend._api_call.call_args.kwargs["params"]["start_height"] == 0
+    assert _utxo_starts(backend._api_call) == [0]
     assert result.valid is False
     assert result.conclusive is True
     await backend.close()
@@ -137,7 +154,7 @@ async def test_lookup_failure_is_not_conclusive(
     error: Exception, caplog: pytest.LogCaptureFixture
 ) -> None:
     backend = _backend()
-    backend._api_call = AsyncMock(side_effect=error)  # type: ignore[method-assign]
+    backend._api_call = AsyncMock(side_effect=[OLD_SERVER_STATUS, error])  # type: ignore[method-assign]
 
     [result] = await backend.verify_bonds([_bond()])
 
@@ -151,7 +168,7 @@ async def test_lookup_failure_is_not_conclusive(
 async def test_spent_bond_is_conclusive() -> None:
     backend = _backend()
     backend._api_call = AsyncMock(  # type: ignore[method-assign]
-        return_value={"unspent": False, "spending_txid": "b" * 64}
+        side_effect=[OLD_SERVER_STATUS, {"unspent": False, "spending_txid": "b" * 64}]
     )
 
     [result] = await backend.verify_bonds([_bond()])
@@ -166,7 +183,12 @@ def _timeout_below(confirmed_at: dict[str, int], max_range: int) -> AsyncMock:
     """Forward-scan server that times out when the scanned range is too long."""
     forward = _forward_scan_server(confirmed_at)
 
-    async def api_call(method: str, endpoint: str, params: dict[str, Any], **kw: Any) -> Any:
+    async def api_call(
+        method: str, endpoint: str, params: dict[str, Any] | None = None, **kw: Any
+    ) -> Any:
+        if endpoint == "v1/status":
+            return OLD_SERVER_STATUS
+        assert params is not None
         if TIP - params["start_height"] > max_range:
             raise httpx.ReadTimeout("timed out")
         return await forward(method, endpoint, params=params, **kw)
@@ -183,7 +205,7 @@ async def test_timed_out_wide_lookup_falls_back_to_previous_start() -> None:
     [result] = await backend.verify_bonds([_bond()])
 
     assert result.valid is True
-    starts = [c.kwargs["params"]["start_height"] for c in backend._api_call.call_args_list]
+    starts = _utxo_starts(backend._api_call)
     assert starts == [TIP - PEER_BOND_LOOKBACK_BLOCKS, TIP - 1_000]
     await backend.close()
 
@@ -197,7 +219,7 @@ async def test_fallback_miss_stays_inconclusive() -> None:
 
     [result] = await backend.verify_bonds([_bond()])
 
-    starts = [c.kwargs["params"]["start_height"] for c in backend._api_call.call_args_list]
+    starts = _utxo_starts(backend._api_call)
     assert starts == [610_000, TIP - 1_000]
     assert result.valid is False
     assert result.conclusive is False
@@ -212,5 +234,207 @@ async def test_no_fallback_without_a_later_previous_start() -> None:
     [result] = await backend.verify_bonds([_bond()])
 
     assert result.conclusive is False
-    assert backend._api_call.await_count == 1
+    assert len(_utxo_starts(backend._api_call)) == 1
+    await backend.close()
+
+
+PREFETCHED_STATUS = {
+    "synced": True,
+    "block_height": TIP,
+    "utxo_batch_lookup": True,
+    "filter_prefetch_start": 609_000,
+    "filter_prefetch_height": TIP,
+}
+
+
+def _batch_server(
+    confirmed_at: dict[str, int],
+    *,
+    status: dict[str, Any] = PREFETCHED_STATUS,
+    spent: frozenset[str] = frozenset(),
+    mismatched: frozenset[str] = frozenset(),
+    batch_errors: list[Exception] | None = None,
+    tamper: Any = None,
+) -> AsyncMock:
+    """Emulate a server with ``POST v1/utxos/lookup`` plus the per-bond endpoint."""
+    forward = _forward_scan_server(confirmed_at)
+    errors = list(batch_errors or [])
+
+    async def api_call(
+        method: str, endpoint: str, params: dict[str, Any] | None = None, **kw: Any
+    ) -> Any:
+        if endpoint == "v1/status":
+            return status
+        if endpoint != "v1/utxos/lookup":
+            return await forward(method, endpoint, params=params, **kw)
+        if errors:
+            raise errors.pop(0)
+        data = kw["data"]
+        start = data["start_height"]
+        results = []
+        for outpoint in data["outpoints"]:
+            height = confirmed_at.get(outpoint["txid"])
+            item: dict[str, Any]
+            if height is None or height < start:
+                item = {"status": "not_found"}
+            elif outpoint["txid"] in mismatched:
+                item = {"status": "script_mismatch"}
+            elif outpoint["txid"] in spent:
+                item = {"status": "spent", "block_height": height, "spending_txid": "f" * 64}
+            else:
+                item = {
+                    "status": "unspent",
+                    "value": 50_000_000,
+                    "block_height": height,
+                    "scriptpubkey": SPK,
+                }
+            results.append({**outpoint, **item})
+        report = {
+            "start_height": start,
+            "tip_height": TIP,
+            "tip_hash": "00" * 32,
+            "results": results,
+        }
+        return tamper(report) if tamper else report
+
+    return AsyncMock(side_effect=api_call)
+
+
+def _http_error(code: int, headers: dict[str, str] | None = None) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "http://neutrino/v1/utxos/lookup")
+    response = httpx.Response(code, request=request, headers=headers)
+    return httpx.HTTPStatusError(str(code), request=request, response=response)
+
+
+def _batch_calls(api_call: AsyncMock) -> list[dict[str, Any]]:
+    return [c.kwargs["data"] for c in api_call.call_args_list if c.args[1] == "v1/utxos/lookup"]
+
+
+@pytest.mark.asyncio
+async def test_batch_lookup_reaches_bond_epoch_when_prefetch_covers_it() -> None:
+    old, spent, mismatched, missing = "a" * 64, "b" * 64, "c" * 64, "d" * 64
+    backend = _backend()
+    backend._api_call = _batch_server(  # type: ignore[method-assign]
+        {old: 650_000, spent: 700_000, mismatched: 800_000},
+        spent=frozenset({spent}),
+        mismatched=frozenset({mismatched}),
+    )
+
+    results = await backend.verify_bonds([_bond(t) for t in (old, spent, mismatched, missing)])
+
+    [batch] = _batch_calls(backend._api_call)
+    assert batch["start_height"] == 610_000
+    assert [o["txid"] for o in batch["outpoints"]] == [old, spent, mismatched, missing]
+    assert _utxo_starts(backend._api_call) == []
+    assert results[0].valid is True and results[0].confirmations == TIP - 650_000 + 1
+    assert (results[1].valid, results[1].conclusive, results[1].error) == (
+        False,
+        True,
+        "UTXO spent",
+    )
+    assert (results[2].valid, results[2].conclusive) == (False, True)
+    assert results[2].error == "ScriptPubKey mismatch"
+    assert (results[3].valid, results[3].conclusive) == (False, True)
+    await backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status",
+    [
+        {**PREFETCHED_STATUS, "filter_prefetch_height": TIP - 10_000},
+        {k: v for k, v in PREFETCHED_STATUS.items() if k != "filter_prefetch_height"},
+        {k: v for k, v in PREFETCHED_STATUS.items() if not k.startswith("filter_prefetch")},
+        {**PREFETCHED_STATUS, "filter_prefetch_start": TIP - 1_000},
+    ],
+    ids=["prefetch-lagging", "prefetch-height-unknown", "prefetch-disabled", "prefetch-shallow"],
+)
+async def test_batch_lookup_keeps_peer_window_without_deep_prefetch(status: dict[str, Any]) -> None:
+    backend = _backend()
+    backend._api_call = _batch_server({"a" * 64: 650_000}, status=status)  # type: ignore[method-assign]
+
+    [result] = await backend.verify_bonds([_bond()])
+
+    [batch] = _batch_calls(backend._api_call)
+    assert batch["start_height"] == TIP - PEER_BOND_LOOKBACK_BLOCKS
+    assert (result.valid, result.conclusive) == (False, False)
+    await backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [422, 503, 504])
+async def test_failed_batch_falls_back_to_per_bond_lookups(code: int) -> None:
+    backend = _backend()
+    backend._api_call = _batch_server(  # type: ignore[method-assign]
+        {"a" * 64: TIP - 100}, batch_errors=[_http_error(code)]
+    )
+
+    [result] = await backend.verify_bonds([_bond()])
+
+    assert len(_batch_calls(backend._api_call)) == 1
+    assert _utxo_starts(backend._api_call) == [TIP - PEER_BOND_LOOKBACK_BLOCKS]
+    assert result.valid is True
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_busy_batch_is_retried_after_capped_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr("jmwallet.backends.neutrino.asyncio.sleep", fake_sleep)
+    backend = _backend()
+    backend._api_call = _batch_server(  # type: ignore[method-assign]
+        {"a" * 64: 650_000}, batch_errors=[_http_error(429, {"Retry-After": "90"})]
+    )
+
+    [result] = await backend.verify_bonds([_bond()])
+
+    assert sleeps == [30.0]
+    assert len(_batch_calls(backend._api_call)) == 2
+    assert _utxo_starts(backend._api_call) == []
+    assert result.valid is True
+    await backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        lambda r: {**r, "start_height": r["start_height"] + 1},
+        lambda r: {**r, "results": r["results"][:-1]},
+        lambda r: {**r, "results": [{**r["results"][0], "txid": "e" * 64}]},
+        lambda r: [],
+    ],
+    ids=["other-start", "missing-result", "other-outpoint", "not-an-object"],
+)
+async def test_malformed_batch_report_falls_back_to_per_bond_lookups(tamper: Any) -> None:
+    backend = _backend()
+    backend._api_call = _batch_server({"a" * 64: TIP - 100}, tamper=tamper)  # type: ignore[method-assign]
+
+    [result] = await backend.verify_bonds([_bond()])
+
+    assert _utxo_starts(backend._api_call) == [TIP - PEER_BOND_LOOKBACK_BLOCKS]
+    assert result.valid is True
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_large_bond_sets_are_split_into_bounded_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("jmwallet.backends.neutrino._BOND_BATCH_MAX_OUTPOINTS", 2)
+    txids = [c * 64 for c in "abc"]
+    backend = _backend()
+    backend._api_call = _batch_server(dict.fromkeys(txids, 650_000))  # type: ignore[method-assign]
+
+    results = await backend.verify_bonds([_bond(t) for t in txids])
+
+    assert [len(b["outpoints"]) for b in _batch_calls(backend._api_call)] == [2, 1]
+    assert [r.txid for r in results] == txids
+    assert all(r.valid for r in results)
     await backend.close()
