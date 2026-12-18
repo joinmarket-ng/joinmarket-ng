@@ -90,8 +90,8 @@ def _get_wallet_settings() -> WalletSettings:
 
 
 @contextmanager
-def _reserve_wallet_path(wallet_path: Path) -> Iterator[None]:
-    """Reserve the daemon's single-wallet create/recovery lifecycle."""
+def _wallet_file_lock(wallet_path: Path) -> Iterator[None]:
+    """Serialize operations that write wallet files across daemon processes."""
     ensure_private_directory(wallet_path.parent)
     lock_path = wallet_path.parent / ".wallet-operation.lock"
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -100,12 +100,19 @@ def _reserve_wallet_path(wallet_path: Path) -> Iterator[None]:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise FileExistsError(f"Wallet operation already in progress: {wallet_path}") from exc
-        if wallet_path.exists():
-            raise FileExistsError(f"Wallet file already exists: {wallet_path}")
         yield
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
+
+
+@contextmanager
+def _reserve_wallet_path(wallet_path: Path) -> Iterator[None]:
+    """Reserve the daemon's single-wallet create/recovery lifecycle."""
+    with _wallet_file_lock(wallet_path):
+        if wallet_path.exists():
+            raise FileExistsError(f"Wallet file already exists: {wallet_path}")
+        yield
 
 
 async def create_wallet(
@@ -444,6 +451,22 @@ async def verify_wallet_password(
     )
 
 
+async def change_wallet_password(*, wallet_path: Path, password: str, new_password: str) -> None:
+    """Re-encrypt a wallet file with a new password.
+
+    Raises:
+        FileNotFoundError: If the wallet file doesn't exist.
+        FileExistsError: If another wallet operation is in progress.
+        ValueError: If the current password is wrong or the file is corrupted.
+    """
+    await _run_wallet_file_operation(
+        _reencrypt_wallet_file,
+        wallet_path=wallet_path,
+        password=password,
+        new_password=new_password,
+    )
+
+
 async def open_wallet(
     *,
     wallet_path: Path,
@@ -498,20 +521,6 @@ def _save_wallet_file(
     """
     import json
 
-    from cryptography.fernet import Fernet
-
-    salt = os.urandom(_SALT_LEN)
-    key = base64.urlsafe_b64encode(
-        _derive_key_argon2id(
-            password=password,
-            salt=salt,
-            memory_cost=_ARGON2ID_MEMORY_COST,
-            time_cost=_ARGON2ID_TIME_COST,
-            parallelism=_ARGON2ID_PARALLELISM,
-        )
-    )
-    fernet = Fernet(key)
-
     wallet_data_dict: dict[str, Any] = {
         "mnemonic": mnemonic,
         "wallet_type": wallet_type,
@@ -528,16 +537,38 @@ def _save_wallet_file(
             bip39="required" if bip39_passphrase else "none",
         ).model_dump()
 
-    wallet_data = json.dumps(wallet_data_dict).encode()
+    _write_encrypted_wallet_data(
+        wallet_path=wallet_path,
+        wallet_data=json.dumps(wallet_data_dict).encode(),
+        password=password,
+        version=2 if bip39_passphrase else 1,
+    )
 
-    encrypted = fernet.encrypt(wallet_data)
+
+def _write_encrypted_wallet_data(
+    *, wallet_path: Path, wallet_data: bytes, password: str, version: int
+) -> None:
+    """Encrypt serialized wallet data with a fresh salt and replace the file atomically."""
+    from cryptography.fernet import Fernet
+
+    salt = os.urandom(_SALT_LEN)
+    key = base64.urlsafe_b64encode(
+        _derive_key_argon2id(
+            password=password,
+            salt=salt,
+            memory_cost=_ARGON2ID_MEMORY_COST,
+            time_cost=_ARGON2ID_TIME_COST,
+            parallelism=_ARGON2ID_PARALLELISM,
+        )
+    )
+    encrypted = Fernet(key).encrypt(wallet_data)
 
     header = _pack_argon2id_header(
         memory_cost=_ARGON2ID_MEMORY_COST,
         time_cost=_ARGON2ID_TIME_COST,
         parallelism=_ARGON2ID_PARALLELISM,
         salt=salt,
-        version=2 if bip39_passphrase else 1,
+        version=version,
     )
 
     ensure_private_directory(wallet_path.parent)
@@ -545,6 +576,40 @@ def _save_wallet_file(
 
     logger.debug("Saved wallet file (argon2id)")
     logger.bind(sensitive=True).debug("Saved wallet file (argon2id): {}", wallet_path)
+
+
+def _decrypt_wallet_file(raw: bytes, *, password: str) -> bytes:
+    """Return the decrypted wallet data of either on-disk format."""
+    from cryptography.fernet import Fernet, InvalidToken
+
+    if raw.startswith(_WALLET_MAGIC):
+        key, encrypted = _derive_key_from_header(raw, password=password)
+    else:
+        key, encrypted = _derive_key_legacy_pbkdf2(raw, password=password)
+
+    try:
+        return Fernet(base64.urlsafe_b64encode(key)).decrypt(encrypted)
+    except InvalidToken as exc:
+        raise ValueError("Wrong password or corrupted wallet file.") from exc
+
+
+def _reencrypt_wallet_file(*, wallet_path: Path, password: str, new_password: str) -> None:
+    """Replace the password of a wallet file, upgrading legacy files to Argon2id.
+
+    The decrypted data is written back unchanged. This keeps fields that
+    :func:`_load_wallet_file` does not return, and leaves an unconfirmed BIP39
+    identity unconfirmed instead of binding it to a guess.
+    """
+    if not wallet_path.exists():
+        raise FileNotFoundError(f"Wallet file not found: {wallet_path}")
+    with _wallet_file_lock(wallet_path):
+        raw = read_private_file(wallet_path)
+        _write_encrypted_wallet_data(
+            wallet_path=wallet_path,
+            wallet_data=_decrypt_wallet_file(raw, password=password),
+            password=new_password,
+            version=raw[4] if raw.startswith(_WALLET_MAGIC) else _WALLET_FORMAT_VERSION,
+        )
 
 
 def _load_wallet_file(
@@ -559,8 +624,7 @@ def _load_wallet_file(
     - Legacy format: 16-byte salt + Fernet ciphertext, decrypted with PBKDF2.
       Kept for backward compatibility with wallet files written before
       the Argon2id migration. The file is *not* silently re-encrypted on
-      load -- migration requires the caller to re-save through
-      :func:`_save_wallet_file` (for example, on the next password change).
+      load; a password change upgrades it (:func:`change_wallet_password`).
 
     Returns:
         Tuple of (mnemonic, creation_height).  ``creation_height`` is ``None``
@@ -571,23 +635,8 @@ def _load_wallet_file(
     """
     import json
 
-    from cryptography.fernet import Fernet, InvalidToken
-
     raw = read_private_file(wallet_path)
-
-    if raw.startswith(_WALLET_MAGIC):
-        key, encrypted = _derive_key_from_header(raw, password=password)
-    else:
-        key, encrypted = _derive_key_legacy_pbkdf2(raw, password=password)
-
-    fernet = Fernet(base64.urlsafe_b64encode(key))
-
-    try:
-        decrypted = fernet.decrypt(encrypted)
-    except InvalidToken as exc:
-        raise ValueError("Wrong password or corrupted wallet file.") from exc
-
-    data = json.loads(decrypted)
+    data = json.loads(_decrypt_wallet_file(raw, password=password))
     mnemonic: str = data["mnemonic"]
     requires_identity = raw.startswith(_WALLET_MAGIC) and raw[4] == 2
     if requires_identity or "identity_version" in data or "wallet_identity" in data:
