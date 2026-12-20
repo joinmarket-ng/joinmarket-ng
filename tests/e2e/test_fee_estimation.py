@@ -320,8 +320,8 @@ class TestTakerFeeResolution:
         assert fee_rate > 0
         logger.info(f"Taker resolved fee rate with 6-block target: {fee_rate} sat/vB")
 
-    async def test_taker_rejects_sub_sat_fee_rate(self, bitcoin_backend):
-        """Test that Taker rejects a manual rate below the node-derived floor."""
+    @staticmethod
+    def _make_fee_taker(bitcoin_backend, **config_overrides):
         from jmcore.models import NetworkType
         from jmwallet.wallet.service import WalletService
         from taker.config import TakerConfig
@@ -331,25 +331,47 @@ class TestTakerFeeResolution:
             "abandon abandon abandon abandon abandon abandon "
             "abandon abandon abandon abandon abandon about"
         )
-
         wallet = WalletService(
-            mnemonic=mnemonic,
-            backend=bitcoin_backend,
-            network="regtest",
+            mnemonic=mnemonic, backend=bitcoin_backend, network="regtest"
         )
-
         config = TakerConfig(
             mnemonic=mnemonic,
             network=NetworkType.TESTNET,
             directory_servers=["127.0.0.1:5222"],
             allow_clearnet_connections=True,
-            fee_rate=0.5,  # Sub-1 sat/vB
+            **config_overrides,
+        )
+        return Taker(wallet=wallet, backend=bitcoin_backend, config=config)
+
+    async def test_taker_rejects_fee_rate_below_node_mempool_minimum(
+        self, bitcoin_backend
+    ):
+        """A manual rate below the node's mempoolminfee is rejected, naming that source."""
+        mempool_minimum = await bitcoin_backend.get_mempool_min_fee()
+        assert mempool_minimum is not None and mempool_minimum > 0
+
+        taker = self._make_fee_taker(
+            bitcoin_backend, fee_rate=mempool_minimum / 2, min_fee_block_target=-1
         )
 
-        taker = Taker(wallet=wallet, backend=bitcoin_backend, config=config)
-
-        with pytest.raises(ValueError, match="below the required minimum"):
+        with pytest.raises(
+            ValueError, match="below the required minimum.*mempoolminfee"
+        ):
             await taker._session._resolve_fee_rate()
+
+    async def test_taker_accepts_sub_sat_fee_rate_above_node_floor(
+        self, bitcoin_backend
+    ):
+        """With no static floor, a sub-1 sat/vB rate the node relays is accepted."""
+        mempool_minimum = await bitcoin_backend.get_mempool_min_fee()
+        assert mempool_minimum is not None and mempool_minimum < 0.5
+
+        taker = self._make_fee_taker(
+            bitcoin_backend, fee_rate=0.5, min_fee_block_target=-1
+        )
+
+        assert await taker._session._resolve_fee_rate() == 0.5
+        assert taker.minimum_fee_rate_sat_vb == mempool_minimum
 
 
 # ==============================================================================
