@@ -151,7 +151,7 @@ async def resolve_min_fee_rate(
                             "backend estimate",
                             estimate,
                             f"the fee estimate for a {block_target}-block target "
-                            "(min_fee_block_target)",
+                            "(min_fee_block_target, -1 disables it)",
                         )
                     )
                 else:

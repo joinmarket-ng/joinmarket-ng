@@ -11,6 +11,8 @@ Mix your bitcoin for privacy via CoinJoin. Takers initiate transactions and pay 
 - **Transaction Monitoring**: Track transaction progress and confirmations
 - **Retry Logic**: Automatic retry on failure or maker timeout
 
+The taker enforces a miner-fee floor: the higher of the local mempool minimum and the estimate at `[taker] min_fee_block_target`. A manual `--fee-rate` takes precedence over `--block-target`, but a rate below this floor is rejected and the error names the source. Set `min_fee_block_target = -1` to skip the estimate and keep only the mempool minimum. Makers enforce their own floors and may still decline low-fee rounds.
+
 Sweeps, including tumbler sweeps, budget for a typical maker input count before negotiation.
 Their effective fee rate can differ from the requested target, especially for unusually large
 transactions. Rounds must still satisfy the minimum-fee policy, sweep tolerance, and wallet
@@ -211,10 +213,14 @@ For full documentation, see [taker Documentation](https://joinmarket-ng.github.i
 │                                                             fee in the       │
 │                                                             selected set     │
 │ --fee-rate                                <float>           Manual fee rate  │
-│                                                             in sat/vB.       │
-│                                                             Mutually         │
-│                                                             exclusive with   │
+│                                                             in sat/vB. Takes │
+│                                                             precedence over  │
 │                                                             --block-target.  │
+│                                                             Must meet the    │
+│                                                             minimum set by   │
+│                                                             min_fee_block_t… │
+│                                                             and the node's   │
+│                                                             mempool minimum. │
 │ --help                                    <bool>            Show this        │
 │                                                             message and      │
 │                                                             exit.            │

@@ -915,7 +915,7 @@ class TestBuildTakerConfig:
         from jmcore.settings import JoinMarketSettings
 
         settings = JoinMarketSettings(
-            **tomllib.loads("[taker]\nmin_fee_rate_sat_vb = 2.5\nmin_fee_block_target = 20\n")
+            **tomllib.loads("[taker]\nmin_fee_rate_sat_vb = 2.5\nmin_fee_block_target = -1\n")
         )
         config = build_taker_config(
             settings=settings,
@@ -927,7 +927,7 @@ class TestBuildTakerConfig:
             data_dir=tmp_path,
         )
 
-        assert config.min_fee_block_target == 20
+        assert config.min_fee_block_target == -1
 
     def test_create_backend_neutrino_passes_tls_and_auth(self, sample_mnemonic: str) -> None:
         """create_backend() passes TLS cert and auth token to NeutrinoBackend."""

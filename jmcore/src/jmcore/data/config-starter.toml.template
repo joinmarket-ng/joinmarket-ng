@@ -34,6 +34,9 @@
 # max_cj_fee_rel = "0.001"   # 0.1%
 # Target confirmation time for miner-fee estimation, in blocks.
 # fee_block_target = 6
+# A manual fee_rate takes precedence but must meet the floor set by the node's
+# mempool minimum and the estimate at min_fee_block_target (-1 skips the estimate).
+# min_fee_block_target = 10
 
 [tui]
 # log_level = "WARNING"

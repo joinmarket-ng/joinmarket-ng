@@ -1934,6 +1934,10 @@ class CoinJoinSession:
         if self.config.fee_rate is not None:
             self._fee_rate = self.config.fee_rate
             if self._fee_rate < self._minimum_fee_rate_sat_vb:
+                logger.error(
+                    "Manual fee rate is below the minimum CoinJoin miner fee rate set by {}",
+                    minimum_source,
+                )
                 raise ValueError(
                     f"Manual fee rate {self._fee_rate:.2f} sat/vB is below the required "
                     f"minimum {self._minimum_fee_rate_sat_vb:.2f} sat/vB set by {minimum_source}"

@@ -7,7 +7,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 from jmcore.config import WalletConfig
-from jmcore.fee_policy import DEFAULT_MAX_FEE_RATE_SAT_VB
+from jmcore.fee_policy import DEFAULT_MAX_FEE_RATE_SAT_VB, validate_min_fee_block_target
 from jmcore.models import OfferType, normalize_relative_fee
 from jmcore.randomness import secure_random
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
@@ -171,10 +171,16 @@ class TakerConfig(WalletConfig):
     )
     min_fee_block_target: int = Field(
         default=10,
-        ge=1,
+        ge=-1,
         le=1008,
-        description="Block target for the conservative CoinJoin miner-fee floor",
+        description="Block target for the CoinJoin miner-fee floor (-1 disables estimation)",
     )
+
+    @field_validator("min_fee_block_target")
+    @classmethod
+    def validate_fee_block_target(cls, value: int) -> int:
+        return validate_min_fee_block_target(value)
+
     bondless_makers_allowance: float = Field(
         default=0.05,
         ge=0.0,

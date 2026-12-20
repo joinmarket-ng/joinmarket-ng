@@ -27,7 +27,10 @@ async def test_resolve_min_fee_rate_uses_highest_valid_source_within_cap() -> No
     )
 
     assert minimum.rate == 4.0
-    assert minimum.source == "the fee estimate for a 10-block target (min_fee_block_target)"
+    assert (
+        minimum.source
+        == "the fee estimate for a 10-block target (min_fee_block_target, -1 disables it)"
+    )
     backend.estimate_fee.assert_awaited_once_with(10)
 
 
@@ -36,7 +39,13 @@ async def test_resolve_min_fee_rate_uses_highest_valid_source_within_cap() -> No
     "static_floor,mempool_minimum,estimate,expected_rate,expected_source",
     [
         (0.0, 1.01, 0.5, 1.01, "the local node's mempool minimum fee (mempoolminfee)"),
-        (0.0, 0.1, 1.01, 1.01, "the fee estimate for a 10-block target (min_fee_block_target)"),
+        (
+            0.0,
+            0.1,
+            1.01,
+            1.01,
+            "the fee estimate for a 10-block target (min_fee_block_target, -1 disables it)",
+        ),
         (2.0, 0.1, 1.01, 2.0, "the configured min_fee_rate_sat_vb floor"),
     ],
 )

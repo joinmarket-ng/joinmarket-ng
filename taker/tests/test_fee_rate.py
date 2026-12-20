@@ -26,6 +26,7 @@ def _make_taker(
     mempool_min_fee: float | None = None,
     tx_fee_factor: float = 1.0,
     max_fee_rate_sat_vb: float = 1_000.0,
+    min_fee_block_target: int = 10,
 ) -> Taker:
     """Create a Taker with mocked internals for _resolve_fee_rate testing.
 
@@ -44,7 +45,7 @@ def _make_taker(
     taker.config.fee_block_target = fee_block_target
     taker.config.tx_fee_factor = tx_fee_factor
     taker.config.max_fee_rate_sat_vb = max_fee_rate_sat_vb
-    taker.config.min_fee_block_target = 10
+    taker.config.min_fee_block_target = min_fee_block_target
 
     taker.backend = MagicMock()
     taker.backend.can_estimate_fee = MagicMock(return_value=can_estimate_fee)
@@ -82,7 +83,7 @@ class TestResolveFeeRate:
         ("mempool_min_fee", "estimate", "source"),
         [
             (1.01, 0.5, "mempool minimum fee (mempoolminfee)"),
-            (0.1, 1.01, "fee estimate for a 10-block target (min_fee_block_target)"),
+            (0.1, 1.01, "fee estimate for a 10-block target (min_fee_block_target, -1 disables"),
         ],
     )
     async def test_manual_fee_rate_rejection_names_the_minimum_source(
@@ -103,6 +104,27 @@ class TestResolveFeeRate:
         taker = _make_taker(fee_rate=0.81, mempool_min_fee=0.1, estimate_fee_return=0.5)
         assert await taker._session._resolve_fee_rate() == 0.81
         assert taker.minimum_fee_rate_sat_vb == 0.5
+
+    @pytest.mark.asyncio
+    async def test_disabled_estimate_floor_allows_issue_687_manual_rate(self) -> None:
+        """Issue #687: mempool 0.1, estimate 1.011, --fee-rate 0.8 with the estimate disabled."""
+        taker = _make_taker(
+            fee_rate=0.8,
+            mempool_min_fee=0.1,
+            estimate_fee_return=1.011,
+            min_fee_block_target=-1,
+        )
+        assert await taker._session._resolve_fee_rate() == 0.8
+        assert taker.minimum_fee_rate_sat_vb == 0.1
+        taker.backend.estimate_fee.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_disabled_estimate_floor_keeps_mempool_minimum(self) -> None:
+        taker = _make_taker(
+            fee_rate=0.8, mempool_min_fee=1.0, estimate_fee_return=0.5, min_fee_block_target=-1
+        )
+        with pytest.raises(ValueError, match="mempoolminfee"):
+            await taker._session._resolve_fee_rate()
 
     @pytest.mark.asyncio
     async def test_block_target_with_capable_backend(self) -> None:
@@ -322,3 +344,66 @@ class TestResolveFeeRateCap:
         with patch("jmcore.randomness.secure_random.uniform", side_effect=lambda _low, high: high):
             await taker._session._resolve_fee_rate()
         assert taker._session._randomized_fee_rate == 1_000.0
+
+
+@pytest.mark.asyncio
+async def test_coinjoin_reports_minimum_source_without_sensitive_logging(tmp_path) -> None:
+    """The non-sensitive error names what set the floor, but not the fee rates."""
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from _taker_test_helpers import (
+        initialize_test_commitment_history,
+        make_taker_config,
+        make_utxo,
+    )
+    from bitcointx.segwit_addr import encode as encode_segwit_address
+    from loguru import logger
+
+    from taker.taker import TakerState
+
+    data_dir = Path(tmp_path)
+    initialize_test_commitment_history(data_dir)
+    utxo = make_utxo(txid_char="a", value=25_000_000, mixdepth=0, confirmations=10)
+    wallet = AsyncMock()
+    wallet.mixdepth_count = 5
+    wallet.wallet_fingerprint = "deadbeef"
+    wallet.get_utxos = AsyncMock(return_value=[utxo])
+    wallet.get_locked_input_outpoints = Mock(return_value=set())
+    wallet.select_utxos = Mock(return_value=[utxo])
+    wallet.reserve_coinjoin_inputs = Mock(return_value=True)
+    backend = AsyncMock()
+    backend.get_block_height = AsyncMock(return_value=840_000)
+    backend.can_provide_neutrino_metadata = Mock(return_value=False)
+    backend.requires_neutrino_metadata = Mock(return_value=False)
+    backend.can_estimate_fee = Mock(return_value=True)
+    backend.estimate_fee = AsyncMock(return_value=1.011)
+    backend.get_mempool_min_fee = AsyncMock(return_value=0.1)
+    taker = Taker(wallet, backend, make_taker_config(data_dir=data_dir, fee_rate=0.8))
+    taker.directory_client.fetch_orderbook = AsyncMock(return_value=[])
+    destination = encode_segwit_address("bcrt", 0, b"\xaa" * 20)
+    assert destination is not None
+
+    records: list[tuple[str, bool]] = []
+    sink = logger.add(
+        lambda message: records.append(
+            (message.record["message"], bool(message.record["extra"].get("sensitive")))
+        ),
+        level="ERROR",
+    )
+    try:
+        result = await taker.do_coinjoin(amount=5_000_000, destination=destination, mixdepth=0)
+    finally:
+        logger.remove(sink)
+
+    assert result is None
+    assert taker.state == TakerState.FAILED
+    public = [message for message, sensitive in records if not sensitive]
+    assert any(
+        "below the minimum CoinJoin miner fee rate set by the fee estimate for a 10-block target"
+        in message
+        and "-1 disables it" in message
+        for message in public
+    )
+    assert not any("0.80" in message or "1.01" in message for message in public)
+    taker.directory_client.fetch_orderbook.assert_not_called()

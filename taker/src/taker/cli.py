@@ -214,7 +214,11 @@ def coinjoin(
         float | None,
         typer.Option(
             "--fee-rate",
-            help="Manual fee rate in sat/vB. Mutually exclusive with --block-target.",
+            help=(
+                "Manual fee rate in sat/vB. Takes precedence over --block-target. Must "
+                "meet the minimum set by [taker] min_fee_block_target and the node's "
+                "mempool minimum."
+            ),
         ),
     ] = None,
     block_target: Annotated[

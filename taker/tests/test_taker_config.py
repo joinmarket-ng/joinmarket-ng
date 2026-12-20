@@ -135,13 +135,19 @@ class TestTakerConfig:
 
     @pytest.mark.parametrize(
         ("field", "value"),
-        [("min_fee_block_target", 0), ("min_fee_block_target", 1009)],
+        [("min_fee_block_target", -2), ("min_fee_block_target", 0), ("min_fee_block_target", 1009)],
     )
     def test_minimum_fee_policy_bounds(
         self, sample_mnemonic: str, field: str, value: float
     ) -> None:
         with pytest.raises(ValidationError):
             TakerConfig(mnemonic=sample_mnemonic, **{field: value})
+
+    def test_minimum_fee_block_target_can_disable_estimation(self, sample_mnemonic: str) -> None:
+        assert (
+            TakerConfig(mnemonic=sample_mnemonic, min_fee_block_target=-1).min_fee_block_target
+            == -1
+        )
 
     @pytest.mark.parametrize(
         ("field", "value"),

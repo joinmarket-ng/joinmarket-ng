@@ -1099,10 +1099,16 @@ class TakerSettings(BaseModel):
     )
     min_fee_block_target: int = Field(
         default=10,
-        ge=1,
+        ge=-1,
         le=1008,
-        description="Block target for the conservative CoinJoin miner-fee floor",
+        description="Block target for the CoinJoin miner-fee floor (-1 disables estimation)",
     )
+
+    @field_validator("min_fee_block_target")
+    @classmethod
+    def validate_fee_block_target(cls, value: int) -> int:
+        return validate_min_fee_block_target(value)
+
     max_cj_fee_abs: int = Field(
         default=500,
         ge=0,
@@ -1200,13 +1206,13 @@ class TakerSettings(BaseModel):
     fee_rate: float | None = Field(
         default=None,
         gt=0.0,
-        description="Manual fee rate in sat/vB (mutually exclusive with fee_block_target)",
+        description="Manual fee rate in sat/vB (takes precedence over fee_block_target)",
     )
     fee_block_target: int | None = Field(
         default=None,
         ge=1,
         le=1008,
-        description="Target blocks for fee estimation (mutually exclusive with fee_rate)",
+        description="Target blocks for fee estimation (ignored when fee_rate is set)",
     )
     bondless_makers_allowance: float = Field(
         default=0.05,
