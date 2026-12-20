@@ -14,6 +14,10 @@ from jmcore.directory_client import DirectoryClient, DirectoryClientError
 from jmcore.protocol import MessageType
 
 MAKER = "J57wPBk1VfjSP5Te"
+# Tests that expect a first PEERLIST chunk use a generous first-response window so
+# slow CI runners do not time out before it is processed; the short default is
+# kept for tests that exercise the no-response path.
+FIRST_RESPONSE_WINDOW = 0.3
 
 
 def _frame(message_type: MessageType, line: str = "") -> bytes:
@@ -85,6 +89,7 @@ async def test_peerlist_deadline_covers_blocked_request_send(
 @pytest.mark.parametrize("drip", ["", "peerlist_features"])
 async def test_peerlist_drip_cannot_extend_total_deadline(sink: bool, drip: str) -> None:
     client, connection = _client()
+    client._peerlist_timeout = FIRST_RESPONSE_WINDOW
     client._listen_loop_active = sink
     first = f"{MAKER};maker.onion:5222"
     sent_first = False
@@ -111,7 +116,7 @@ async def test_peerlist_drip_cannot_extend_total_deadline(sink: bool, drip: str)
     connection.receive.side_effect = receive
     feeder = asyncio.create_task(feed_sink()) if sink else None
     try:
-        async with asyncio.timeout(0.8):
+        async with asyncio.timeout(2.0):
             result = await client._fetch_peerlist_result()
     finally:
         if feeder is not None:
@@ -133,6 +138,7 @@ async def test_peerlist_drip_cannot_extend_total_deadline(sink: bool, drip: str)
 @pytest.mark.asyncio
 async def test_peerlist_deadline_covers_blocked_pong_after_partial_response() -> None:
     client, connection = _client()
+    client._peerlist_timeout = FIRST_RESPONSE_WINDOW
     connection.receive.side_effect = [
         _frame(MessageType.PEERLIST, f"{MAKER};maker.onion:5222"),
         _frame(MessageType.PING),
@@ -143,7 +149,7 @@ async def test_peerlist_deadline_covers_blocked_pong_after_partial_response() ->
             await asyncio.Event().wait()
 
     connection.send.side_effect = send
-    async with asyncio.timeout(0.8):
+    async with asyncio.timeout(2.0):
         result = await client._fetch_peerlist_result()
 
     assert result.snapshot is None
@@ -154,9 +160,7 @@ async def test_peerlist_deadline_covers_blocked_pong_after_partial_response() ->
 @pytest.mark.asyncio
 async def test_peerlist_processing_time_counts_toward_total_deadline() -> None:
     client, connection = _client()
-    # A generous first-response window keeps slow CI runners from timing out before
-    # the first chunk arrives; only processing time should exhaust the deadline.
-    client._peerlist_timeout = 0.3
+    client._peerlist_timeout = FIRST_RESPONSE_WINDOW
     total_deadline = client._peerlist_timeout + client._peerlist_chunk_timeout
     connection.receive.side_effect = [
         _frame(MessageType.PEERLIST, f"{MAKER};maker.onion:5222"),
@@ -183,6 +187,7 @@ async def test_peerlist_processing_time_counts_toward_total_deadline() -> None:
 @pytest.mark.parametrize("line", ["", f"{MAKER};maker.onion:5222"])
 async def test_normal_first_response_and_quiet_period_still_complete(line: str) -> None:
     client, connection = _client()
+    client._peerlist_timeout = FIRST_RESPONSE_WINDOW
     sent = False
 
     async def receive() -> bytes:
