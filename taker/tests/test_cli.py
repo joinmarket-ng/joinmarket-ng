@@ -909,11 +909,14 @@ class TestBuildTakerConfig:
         assert config.backend_config.get("tls_cert_path") == str(tmp_path / "neutrino" / "tls.cert")
 
     def test_minimum_fee_policy_flows_from_settings(self, sample_mnemonic: str, tmp_path) -> None:
+        """Configs written for the removed static floor still load; the key is ignored."""
+        import tomllib
+
         from jmcore.settings import JoinMarketSettings
 
-        settings = JoinMarketSettings()
-        settings.taker.min_fee_rate_sat_vb = 2.5
-        settings.taker.min_fee_block_target = 20
+        settings = JoinMarketSettings(
+            **tomllib.loads("[taker]\nmin_fee_rate_sat_vb = 2.5\nmin_fee_block_target = 20\n")
+        )
         config = build_taker_config(
             settings=settings,
             mnemonic=sample_mnemonic,
@@ -924,7 +927,6 @@ class TestBuildTakerConfig:
             data_dir=tmp_path,
         )
 
-        assert config.min_fee_rate_sat_vb == 2.5
         assert config.min_fee_block_target == 20
 
     def test_create_backend_neutrino_passes_tls_and_auth(self, sample_mnemonic: str) -> None:

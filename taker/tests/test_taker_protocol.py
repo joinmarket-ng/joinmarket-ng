@@ -1398,6 +1398,7 @@ class TestSweepCjAmountPreservation:
         taker._session.is_sweep = True
         taker._session.preselected_utxos = mock_wallet_for_sweep.get_all_utxos()
         taker._session._fee_rate = 1.0
+        taker._session._minimum_fee_rate_sat_vb = 1.0
 
         total_input = sum(u.value for u in taker._session.preselected_utxos)
         budget = 716
@@ -1406,7 +1407,7 @@ class TestSweepCjAmountPreservation:
 
         # Maker with 15 inputs (the per-maker cap): vsize = 17*68 + 3*31 + 11
         # = 1260 vB. Including the maker's 500-sat contribution, the total
-        # 1216-sat mining fee implies ~0.97 sat/vB, below the 1.0 fallback floor.
+        # 1216-sat mining fee implies ~0.97 sat/vB, below the resolved 1.0 floor.
         maker_offer = Offer(
             ordertype=OfferType.SW0_ABSOLUTE,
             oid=0,

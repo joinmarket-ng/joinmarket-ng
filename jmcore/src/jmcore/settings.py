@@ -1097,12 +1097,6 @@ class TakerSettings(BaseModel):
             "fingerprinting jm-ng takers via a fixed maker count."
         ),
     )
-    min_fee_rate_sat_vb: float = Field(
-        default=1.0,
-        gt=0.0,
-        allow_inf_nan=False,
-        description="Minimum CoinJoin miner fee rate in sat/vB",
-    )
     min_fee_block_target: int = Field(
         default=10,
         ge=1,

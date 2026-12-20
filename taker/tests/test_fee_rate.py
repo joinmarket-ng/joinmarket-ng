@@ -44,7 +44,6 @@ def _make_taker(
     taker.config.fee_block_target = fee_block_target
     taker.config.tx_fee_factor = tx_fee_factor
     taker.config.max_fee_rate_sat_vb = max_fee_rate_sat_vb
-    taker.config.min_fee_rate_sat_vb = 1.0
     taker.config.min_fee_block_target = 10
 
     taker.backend = MagicMock()
@@ -77,6 +76,33 @@ class TestResolveFeeRate:
         taker = _make_taker(fee_rate=1.0, mempool_min_fee=2.5)
         with pytest.raises(ValueError, match="below the required minimum"):
             await taker._session._resolve_fee_rate()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mempool_min_fee", "estimate", "source"),
+        [
+            (1.01, 0.5, "mempool minimum fee (mempoolminfee)"),
+            (0.1, 1.01, "fee estimate for a 10-block target (min_fee_block_target)"),
+        ],
+    )
+    async def test_manual_fee_rate_rejection_names_the_minimum_source(
+        self, mempool_min_fee: float, estimate: float, source: str
+    ) -> None:
+        taker = _make_taker(
+            fee_rate=0.81, mempool_min_fee=mempool_min_fee, estimate_fee_return=estimate
+        )
+        with pytest.raises(ValueError) as exc_info:
+            await taker._session._resolve_fee_rate()
+        message = str(exc_info.value)
+        assert "0.81 sat/vB is below the required minimum 1.01 sat/vB" in message
+        assert source in message
+
+    @pytest.mark.asyncio
+    async def test_sub_one_manual_fee_rate_allowed_when_node_policy_permits(self) -> None:
+        """No static floor remains: only the node-derived sources bound a manual rate."""
+        taker = _make_taker(fee_rate=0.81, mempool_min_fee=0.1, estimate_fee_return=0.5)
+        assert await taker._session._resolve_fee_rate() == 0.81
+        assert taker.minimum_fee_rate_sat_vb == 0.5
 
     @pytest.mark.asyncio
     async def test_block_target_with_capable_backend(self) -> None:
@@ -121,6 +147,7 @@ class TestResolveFeeRate:
         taker = _make_taker(can_estimate_fee=False)
         rate = await taker._session._resolve_fee_rate()
         assert rate == 1.0
+        assert taker.minimum_fee_rate_sat_vb == 1.0
 
     @pytest.mark.asyncio
     async def test_cached_fee_rate_returned_on_second_call(self) -> None:
@@ -274,7 +301,7 @@ class TestResolveFeeRateCap:
         from jmwallet.wallet.spend import ExcessiveFeeRateError
 
         taker = _make_taker(can_estimate_fee=False, max_fee_rate_sat_vb=0.5)
-        with pytest.raises(ExcessiveFeeRateError, match="static floor"):
+        with pytest.raises(ExcessiveFeeRateError, match="fallback fee rate"):
             await taker._session._resolve_fee_rate()
 
     @pytest.mark.asyncio

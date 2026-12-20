@@ -619,9 +619,9 @@
 # fee_rate = 10.0             # Manual fee rate in sat/vB (omit to use estimation)
 # tx_fee_factor = 0.2         # Fee randomization factor (0 disables; 0.2 = up to +20%)
 # fee_block_target = 6        # Target blocks for fee estimation (1-1008, omit to use default)
-# Minimum accepted miner fee rate is the maximum of this static floor, the
-# local mempool minimum when available, and the estimate at this block target.
-# min_fee_rate_sat_vb = 1.0
+# Minimum accepted miner fee rate is the higher of the local mempool minimum
+# (when available) and the estimate at this block target. A manual fee_rate
+# below it is rejected; raise this target to accept lower manual rates.
 # min_fee_block_target = 10
 
 # Fidelity bond settings

@@ -61,7 +61,7 @@ async def _sweep_taker(
     taker.backend.requires_neutrino_metadata = MagicMock(return_value=False)
     taker.backend.can_estimate_fee = MagicMock(return_value=True)
     taker.backend.estimate_fee = AsyncMock(side_effect=lambda t: est3 if t == 3 else est10)
-    taker.backend.get_mempool_min_fee = AsyncMock(return_value=0.1)
+    taker.backend.get_mempool_min_fee = AsyncMock(return_value=1.0)
     taker.backend.get_block_height = AsyncMock(return_value=840_000)
 
     session = CoinJoinSession()

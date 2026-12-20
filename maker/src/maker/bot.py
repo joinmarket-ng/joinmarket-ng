@@ -548,12 +548,13 @@ class MakerBot(BackgroundTasksMixin, ProtocolHandlersMixin, DirectConnectionMixi
             resolved_at = self._minimum_fee_policy_resolved_at
             if resolved_at is not None and now - resolved_at < MIN_FEE_POLICY_TTL_SEC:
                 return
-            self.minimum_fee_rate_sat_vb = await resolve_min_fee_rate(
+            minimum_fee_rate = await resolve_min_fee_rate(
                 self.backend,
                 static_floor=self.config.min_fee_rate_sat_vb,
                 block_target=self.config.min_fee_block_target,
                 max_fee_rate=self.config.max_fee_rate_sat_vb,
             )
+            self.minimum_fee_rate_sat_vb = minimum_fee_rate.rate
             self._minimum_fee_policy_resolved_at = time.monotonic()
             if announce:
                 logger.info(

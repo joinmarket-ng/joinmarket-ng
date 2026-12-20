@@ -22,11 +22,41 @@ async def test_resolve_min_fee_rate_uses_highest_valid_source_within_cap() -> No
     backend.can_estimate_fee.return_value = True
     backend.estimate_fee = AsyncMock(return_value=4.0)
 
-    assert (
-        await resolve_min_fee_rate(backend, static_floor=1.0, block_target=10, max_fee_rate=5.0)
-        == 4.0
+    minimum = await resolve_min_fee_rate(
+        backend, static_floor=1.0, block_target=10, max_fee_rate=5.0
     )
+
+    assert minimum.rate == 4.0
+    assert minimum.source == "the fee estimate for a 10-block target (min_fee_block_target)"
     backend.estimate_fee.assert_awaited_once_with(10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "static_floor,mempool_minimum,estimate,expected_rate,expected_source",
+    [
+        (0.0, 1.01, 0.5, 1.01, "the local node's mempool minimum fee (mempoolminfee)"),
+        (0.0, 0.1, 1.01, 1.01, "the fee estimate for a 10-block target (min_fee_block_target)"),
+        (2.0, 0.1, 1.01, 2.0, "the configured min_fee_rate_sat_vb floor"),
+    ],
+)
+async def test_resolve_min_fee_rate_names_the_binding_source(
+    static_floor: float,
+    mempool_minimum: float,
+    estimate: float,
+    expected_rate: float,
+    expected_source: str,
+) -> None:
+    backend = MagicMock()
+    backend.get_mempool_min_fee = AsyncMock(return_value=mempool_minimum)
+    backend.can_estimate_fee.return_value = True
+    backend.estimate_fee = AsyncMock(return_value=estimate)
+
+    minimum = await resolve_min_fee_rate(
+        backend, static_floor=static_floor, block_target=10, max_fee_rate=1_000.0
+    )
+
+    assert minimum == (expected_rate, expected_source)
 
 
 @pytest.mark.asyncio
@@ -67,10 +97,11 @@ async def test_resolve_min_fee_rate_falls_back_after_invalid_or_failed_sources()
     backend.can_estimate_fee.return_value = True
     backend.estimate_fee = AsyncMock(side_effect=RuntimeError("offline"))
 
-    assert (
-        await resolve_min_fee_rate(backend, static_floor=1.5, block_target=10, max_fee_rate=1_000.0)
-        == 1.5
+    minimum = await resolve_min_fee_rate(
+        backend, static_floor=1.5, block_target=10, max_fee_rate=1_000.0
     )
+
+    assert minimum.rate == 1.5
 
 
 @pytest.mark.asyncio
@@ -80,10 +111,11 @@ async def test_resolve_min_fee_rate_accepts_awaitable_capability_probe() -> None
     backend.can_estimate_fee = AsyncMock(return_value=True)
     backend.estimate_fee = AsyncMock(return_value=2.0)
 
-    assert (
-        await resolve_min_fee_rate(backend, static_floor=1.0, block_target=10, max_fee_rate=3.0)
-        == 2.0
+    minimum = await resolve_min_fee_rate(
+        backend, static_floor=1.0, block_target=10, max_fee_rate=3.0
     )
+
+    assert minimum.rate == 2.0
 
 
 def test_fee_rate_check_enforces_exact_minimum() -> None:
@@ -157,8 +189,8 @@ async def test_zero_static_floor_allows_sub_one_fee_rates() -> None:
         backend, static_floor=0.0, block_target=10, max_fee_rate=1_000.0
     )
 
-    assert minimum == 0.2
-    assert fee_rate_meets_minimum(89, 100, minimum)
+    assert minimum.rate == 0.2
+    assert fee_rate_meets_minimum(89, 100, minimum.rate)
 
 
 @pytest.mark.asyncio
@@ -177,9 +209,9 @@ async def test_zero_static_floor_does_not_invent_fallback(source_state: str) -> 
         backend.can_estimate_fee.return_value = True
         backend.estimate_fee.side_effect = RuntimeError("offline")
 
-    assert (
-        await resolve_min_fee_rate(backend, static_floor=0.0, block_target=10, max_fee_rate=1_000.0)
-        == 0.0
+    assert await resolve_min_fee_rate(backend, block_target=10, max_fee_rate=1_000.0) == (
+        0.0,
+        None,
     )
     assert fee_rate_meets_minimum(0, 100, 0.0)
     assert not fee_rate_meets_minimum(-1, 100, 0.0)
@@ -196,12 +228,11 @@ async def test_disabled_estimator_retains_other_floors(
     backend.get_mempool_min_fee = AsyncMock(return_value=mempool_minimum)
     backend.estimate_fee = AsyncMock()
 
-    assert (
-        await resolve_min_fee_rate(
-            backend, static_floor=static_floor, block_target=-1, max_fee_rate=1_000.0
-        )
-        == expected
+    minimum = await resolve_min_fee_rate(
+        backend, static_floor=static_floor, block_target=-1, max_fee_rate=1_000.0
     )
+
+    assert minimum.rate == expected
     backend.get_mempool_min_fee.assert_awaited_once()
     backend.can_estimate_fee.assert_not_called()
     backend.estimate_fee.assert_not_called()

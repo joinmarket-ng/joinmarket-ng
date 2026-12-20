@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from inspect import isawaitable
-from typing import Any
+from typing import Any, NamedTuple
 
 from loguru import logger
 
@@ -54,6 +54,17 @@ class MinimumFeeRateExceedsCapError(ValueError):
         super().__init__(f"Minimum fee rate from {source} exceeds the configured maximum fee rate")
 
 
+class MinimumFeeRate(NamedTuple):
+    """Resolved minimum fee rate and the policy source that set it.
+
+    ``source`` is a phrase for user-facing messages, or ``None`` when no source
+    imposes a positive minimum.
+    """
+
+    rate: float
+    source: str | None
+
+
 def estimate_p2wpkh_vsize(num_inputs: int, num_outputs: int) -> int:
     """Return the conservative P2WPKH virtual-size estimate used by CoinJoin."""
     return num_inputs * 68 + num_outputs * 31 + 11
@@ -93,11 +104,11 @@ def validate_min_fee_block_target(value: int) -> int:
 async def resolve_min_fee_rate(
     backend: Any,
     *,
-    static_floor: float,
     block_target: int,
     max_fee_rate: float,
-) -> float:
-    """Resolve available fee floors, with zero disabling the static floor.
+    static_floor: float = 0.0,
+) -> MinimumFeeRate:
+    """Resolve the highest available fee floor and name the source that set it.
 
     A block target of -1 skips estimation but still honors the local mempool
     minimum. With no positive source, return zero rather than inventing a floor.
@@ -107,13 +118,21 @@ async def resolve_min_fee_rate(
     if not _is_valid_fee_rate(max_fee_rate):
         raise ValueError("Maximum fee rate must be a finite positive sat/vB value")
     validate_min_fee_block_target(block_target)
-    sources: list[tuple[str, float]] = [("static floor", static_floor)]
+    sources: list[tuple[str, float, str]] = []
+    if static_floor > 0:
+        sources.append(("static floor", static_floor, "the configured min_fee_rate_sat_vb floor"))
 
     try:
         mempool_minimum = await backend.get_mempool_min_fee()
         if mempool_minimum is not None:
             if _is_valid_fee_rate(mempool_minimum):
-                sources.append(("mempool minimum", mempool_minimum))
+                sources.append(
+                    (
+                        "mempool minimum",
+                        mempool_minimum,
+                        "the local node's mempool minimum fee (mempoolminfee)",
+                    )
+                )
             else:
                 logger.warning("Ignoring invalid local mempool minimum fee rate")
     except Exception as exc:
@@ -127,13 +146,23 @@ async def resolve_min_fee_rate(
             if can_estimate:
                 estimate = await backend.estimate_fee(block_target)
                 if _is_valid_fee_rate(estimate):
-                    sources.append(("backend estimate", estimate))
+                    sources.append(
+                        (
+                            "backend estimate",
+                            estimate,
+                            f"the fee estimate for a {block_target}-block target "
+                            "(min_fee_block_target)",
+                        )
+                    )
                 else:
                     logger.warning("Ignoring invalid fee estimate for minimum miner-fee policy")
         except Exception as exc:
             logger.warning(f"Could not resolve fee estimate for minimum miner-fee policy: {exc}")
 
-    source, minimum_fee_rate = max(sources, key=lambda source_and_rate: source_and_rate[1])
+    if not sources:
+        logger.debug("No source imposes a minimum CoinJoin miner fee rate")
+        return MinimumFeeRate(0.0, None)
+    source, minimum_fee_rate, description = max(sources, key=lambda entry: entry[1])
     if minimum_fee_rate > max_fee_rate:
         raise MinimumFeeRateExceedsCapError(source=source, fee_rate=minimum_fee_rate)
     logger.debug(
@@ -142,4 +171,4 @@ async def resolve_min_fee_rate(
         source,
         block_target,
     )
-    return minimum_fee_rate
+    return MinimumFeeRate(minimum_fee_rate, description)

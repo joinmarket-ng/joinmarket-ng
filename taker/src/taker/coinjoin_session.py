@@ -1263,7 +1263,7 @@ class CoinJoinSession:
         budget = self._sweep_tx_fee_budget
         if budget <= 0:
             return []
-        fee_rate_floor = self._minimum_fee_rate_sat_vb or self.config.min_fee_rate_sat_vb
+        fee_rate_floor = self._minimum_fee_rate_sat_vb or 0.0
         tolerance = self.config.max_sweep_fee_change
         reserved_maker_fees = sum(u.value for u in self.preselected_utxos) - self.cj_amount - budget
         kept = sorted(self.maker_sessions, key=lambda nick: len(self.maker_sessions[nick].utxos))
@@ -1621,7 +1621,7 @@ class CoinJoinSession:
                 # Defensively verify the finalized shape against the relay floor.
                 # A normal-case budget need not fund the selected target for
                 # unusually large input sets, but must still clear this floor.
-                fee_rate_floor = self._minimum_fee_rate_sat_vb or self.config.min_fee_rate_sat_vb
+                fee_rate_floor = self._minimum_fee_rate_sat_vb or 0.0
                 if not fee_rate_meets_minimum(actual_mining_fee, actual_tx_vsize, fee_rate_floor):
                     self.last_failure_reason = (
                         f"Sweep fee rate {actual_fee_rate:.2f} sat/vB is below the required "
@@ -1896,8 +1896,9 @@ class CoinJoinSession:
         3. Default 3-block estimation if backend supports it
         4. Fallback to 1 sat/vB
 
-        The resolved fee rate is also checked against mempool minimum fee
-        (if available) to ensure transactions are accepted.
+        The resolved fee rate is also checked against the node-derived minimum
+        (mempool minimum fee and the min_fee_block_target estimate, when
+        available) to ensure transactions are accepted.
 
         Returns:
             Fee rate in sat/vB (cached in self._fee_rate)
@@ -1912,7 +1913,6 @@ class CoinJoinSession:
         try:
             minimum_fee_rate = await resolve_min_fee_rate(
                 self.backend,
-                static_floor=self.config.min_fee_rate_sat_vb,
                 block_target=self.config.min_fee_block_target,
                 max_fee_rate=self.config.max_fee_rate_sat_vb,
             )
@@ -1923,9 +1923,11 @@ class CoinJoinSession:
                 source=exc.source,
             )
             raise
-        self._minimum_fee_rate_sat_vb = minimum_fee_rate
+        self._minimum_fee_rate_sat_vb = minimum_fee_rate.rate
+        minimum_source = minimum_fee_rate.source or "no available source"
         logger.bind(sensitive=True).info(
-            f"Resolved minimum CoinJoin miner fee rate: {self._minimum_fee_rate_sat_vb:.2f} sat/vB"
+            f"Resolved minimum CoinJoin miner fee rate: {self._minimum_fee_rate_sat_vb:.2f} "
+            f"sat/vB from {minimum_source}"
         )
 
         # 1. Manual fee rate takes priority
@@ -1934,7 +1936,7 @@ class CoinJoinSession:
             if self._fee_rate < self._minimum_fee_rate_sat_vb:
                 raise ValueError(
                     f"Manual fee rate {self._fee_rate:.2f} sat/vB is below the required "
-                    f"minimum {self._minimum_fee_rate_sat_vb:.2f} sat/vB"
+                    f"minimum {self._minimum_fee_rate_sat_vb:.2f} sat/vB set by {minimum_source}"
                 )
             enforce_fee_rate_cap(self._fee_rate, self.config.max_fee_rate_sat_vb, source="manual")
             logger.bind(sensitive=True).info("Using manual fee rate: {:.2f} sat/vB", self._fee_rate)
@@ -1987,7 +1989,8 @@ class CoinJoinSession:
             return self._fee_rate
 
         # 4. Neutrino backend without manual fee - fall back to 1.0 sat/vB
-        fallback_rate = self._minimum_fee_rate_sat_vb
+        fallback_rate = max(1.0, self._minimum_fee_rate_sat_vb)
+        self._minimum_fee_rate_sat_vb = fallback_rate
         logger.bind(sensitive=True).warning(
             f"Fee estimation is not available with the neutrino backend and no --fee-rate "
             f"was specified. Falling back to {fallback_rate} sat/vB."

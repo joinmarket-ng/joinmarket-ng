@@ -169,12 +169,6 @@ class TakerConfig(WalletConfig):
             "also respect this cap, protecting against runaway-fee bugs and malicious fee oracles."
         ),
     )
-    min_fee_rate_sat_vb: float = Field(
-        default=1.0,
-        gt=0.0,
-        allow_inf_nan=False,
-        description="Minimum CoinJoin miner fee rate in sat/vB",
-    )
     min_fee_block_target: int = Field(
         default=10,
         ge=1,
@@ -352,8 +346,6 @@ class TakerConfig(WalletConfig):
                 "Cannot specify both fee_rate and fee_block_target. "
                 "Use fee_rate for manual rate, or fee_block_target for estimation."
             )
-        if self.min_fee_rate_sat_vb > self.max_fee_rate_sat_vb:
-            raise ValueError("min_fee_rate_sat_vb must not exceed max_fee_rate_sat_vb")
         return self
 
 
