@@ -557,6 +557,10 @@ async def wallet_change_password(
     the same retry delay as failed unlocks.
     """
     new_password = body.new_password.get_secret_value()
+
+    def remember_new_password() -> None:
+        state.wallet_password = new_password
+
     async with state.wallet_lifecycle_lock:
         require_wallet_session(state, token, walletname)
         if state.unlock_retry_delay(walletname) > 0:
@@ -566,6 +570,7 @@ async def wallet_change_password(
                 wallet_path=state.wallets_dir / walletname,
                 password=body.password.get_secret_value(),
                 new_password=new_password,
+                on_replaced=remember_new_password,
             )
         except FileNotFoundError:
             raise WalletNotFound() from None
@@ -576,7 +581,6 @@ async def wallet_change_password(
             state.record_unlock_failure(walletname)
             raise InvalidWalletPassword() from None
         state.reset_unlock_failures(walletname)
-        state.wallet_password = new_password
     return ChangePasswordResponse(walletname=walletname)
 
 
