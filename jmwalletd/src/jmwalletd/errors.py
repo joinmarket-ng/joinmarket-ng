@@ -39,6 +39,13 @@ class InvalidCredentials(JMWalletDaemonError):
     detail = "Invalid credentials."
 
 
+class InvalidWalletPassword(JMWalletDaemonError):
+    """403 - Wrong wallet password on a request that already carries a valid token."""
+
+    status_code = 403
+    detail = "Invalid wallet password."
+
+
 class UnlockBackoff(JMWalletDaemonError):
     """429 - Password retry delay is active for this wallet file."""
 

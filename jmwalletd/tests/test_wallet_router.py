@@ -838,7 +838,8 @@ class TestWalletChangePassword:
             self.URL, json={"password": "old", "new_password": "new"}, headers=headers
         )
 
-        assert wrong.status_code == 401
+        assert wrong.status_code == 403
+        assert "invalid_token" not in wrong.headers.get("WWW-Authenticate", "")
         assert retry.status_code == 429
         assert daemon_state_with_wallet.wallet_password == "old"
         _load_wallet_file(wallet_path=wallet_file, password="old")
