@@ -28,6 +28,7 @@ from jmwalletd.errors import (
     InvalidCredentials,
     InvalidRequestFormat,
     InvalidToken,
+    InvalidWalletPassword,
     LockExists,
     ServiceAlreadyStarted,
     UnlockBackoff,
@@ -573,7 +574,7 @@ async def wallet_change_password(
         except ValueError:
             logger.info("Failed wallet password change")
             state.record_unlock_failure(walletname)
-            raise InvalidCredentials() from None
+            raise InvalidWalletPassword() from None
         state.reset_unlock_failures(walletname)
         state.wallet_password = new_password
     return ChangePasswordResponse(walletname=walletname)

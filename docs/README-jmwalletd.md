@@ -106,6 +106,8 @@ unlocked wallet. The body takes the current `password` and a nonempty
 `new_password`. Sessions and running services continue. The BIP39 passphrase and
 the seed do not change, and an older PBKDF2 file is upgraded to Argon2id.
 
+A wrong current password returns 403 and counts toward the unlock retry delay.
+
 Existing copies and backups of the file still open with the old password. If that
 password was exposed, move the funds to a new wallet.
 
