@@ -121,9 +121,9 @@ can be raised over time without breaking older wallets.
 Wallet files written by older builds use a legacy layout with no magic
 header (raw 16-byte salt followed by a Fernet token whose key was
 derived via PBKDF2-HMAC-SHA256 with 600,000 iterations). These files
-remain loadable. They are not silently re-encrypted: to migrate an
-existing wallet to Argon2id, create a new wallet and move funds, or
-trigger a re-save through any future password-change flow.
+remain loadable. They are not silently re-encrypted: [changing the wallet
+password](../README-jmwalletd.md#changing-the-wallet-password) through the
+daemon rewrites the file as Argon2id.
 
 New daemon containers with nonempty BIP39 passphrases use outer format version 2,
 with the same KDF layout and encrypted expected-identity metadata. Older daemons
