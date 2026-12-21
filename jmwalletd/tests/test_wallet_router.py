@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
+import jmwalletd.wallet_ops as wallet_ops
 from jmwalletd.app import create_app
 from jmwalletd.deps import get_daemon_state, set_daemon_state
 from jmwalletd.errors import (
@@ -19,7 +22,7 @@ from jmwalletd.errors import (
     WalletAlreadyUnlocked,
     WalletLifecycleQueueFull,
 )
-from jmwalletd.models import CreateWalletRequest, UnlockWalletRequest
+from jmwalletd.models import ChangePasswordRequest, CreateWalletRequest, UnlockWalletRequest
 from jmwalletd.routers import wallet as wallet_router
 from jmwalletd.state import CoinjoinState, DaemonState
 from jmwalletd.wallet_ops import _load_wallet_file, _save_wallet_file
@@ -843,6 +846,43 @@ class TestWalletChangePassword:
         assert retry.status_code == 429
         assert daemon_state_with_wallet.wallet_password == "old"
         _load_wallet_file(wallet_path=wallet_file, password="old")
+
+    async def test_cancelled_request_keeps_session_password_in_step_with_file(
+        self,
+        daemon_state_with_wallet: DaemonState,
+        wallet_file: Path,
+    ) -> None:
+        token = daemon_state_with_wallet.token_authority.issue("test_wallet.jmdat").token
+        started = threading.Event()
+        release = threading.Event()
+        real_reencrypt = wallet_ops._reencrypt_wallet_file
+
+        def blocked_reencrypt(**kwargs: Any) -> None:
+            started.set()
+            release.wait(10)
+            real_reencrypt(**kwargs)
+
+        with patch("jmwalletd.wallet_ops._reencrypt_wallet_file", blocked_reencrypt):
+            task = asyncio.create_task(
+                wallet_router.wallet_change_password(
+                    walletname="test_wallet.jmdat",
+                    body=ChangePasswordRequest(
+                        password=SecretStr("old"), new_password=SecretStr("new")
+                    ),
+                    _auth={},
+                    _wallet=None,
+                    state=daemon_state_with_wallet,
+                    token=token,
+                )
+            )
+            await asyncio.to_thread(started.wait, 10)
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        _load_wallet_file(wallet_path=wallet_file, password="new")
+        assert daemon_state_with_wallet.wallet_password == "new"
 
     @pytest.mark.parametrize(
         ("url", "new_password", "authorized", "status"),

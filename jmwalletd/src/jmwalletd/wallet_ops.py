@@ -451,20 +451,29 @@ async def verify_wallet_password(
     )
 
 
-async def change_wallet_password(*, wallet_path: Path, password: str, new_password: str) -> None:
+async def change_wallet_password(
+    *, wallet_path: Path, password: str, new_password: str, on_replaced: Callable[[], None]
+) -> None:
     """Re-encrypt a wallet file with a new password.
+
+    ``on_replaced`` runs in the worker thread as soon as the file holds the new
+    password, so a caller that remembers the password stays in step with the file
+    even when the call is cancelled (cancellation only surfaces after the worker
+    has finished).
 
     Raises:
         FileNotFoundError: If the wallet file doesn't exist.
         FileExistsError: If another wallet operation is in progress.
         ValueError: If the current password is wrong or the file is corrupted.
     """
-    await _run_wallet_file_operation(
-        _reencrypt_wallet_file,
-        wallet_path=wallet_path,
-        password=password,
-        new_password=new_password,
-    )
+
+    def reencrypt_and_notify() -> None:
+        _reencrypt_wallet_file(
+            wallet_path=wallet_path, password=password, new_password=new_password
+        )
+        on_replaced()
+
+    await _run_wallet_file_operation(reencrypt_and_notify)
 
 
 async def open_wallet(
@@ -599,17 +608,26 @@ def _reencrypt_wallet_file(*, wallet_path: Path, password: str, new_password: st
     The decrypted data is written back unchanged. This keeps fields that
     :func:`_load_wallet_file` does not return, and leaves an unconfirmed BIP39
     identity unconfirmed instead of binding it to a guess.
+
+    Returns normally whenever the file was replaced, including when a directory
+    sync error left its durability unconfirmed.
     """
     if not wallet_path.exists():
         raise FileNotFoundError(f"Wallet file not found: {wallet_path}")
     with _wallet_file_lock(wallet_path):
         raw = read_private_file(wallet_path)
-        _write_encrypted_wallet_data(
-            wallet_path=wallet_path,
-            wallet_data=_decrypt_wallet_file(raw, password=password),
-            password=new_password,
-            version=raw[4] if raw.startswith(_WALLET_MAGIC) else _WALLET_FORMAT_VERSION,
-        )
+        wallet_data = _decrypt_wallet_file(raw, password=password)
+        try:
+            _write_encrypted_wallet_data(
+                wallet_path=wallet_path,
+                wallet_data=wallet_data,
+                password=new_password,
+                version=raw[4] if raw.startswith(_WALLET_MAGIC) else _WALLET_FORMAT_VERSION,
+            )
+        except OSError:
+            if read_private_file(wallet_path) == raw:
+                raise
+            logger.warning("Replaced the wallet file, but could not confirm that it is durable")
 
 
 def _load_wallet_file(

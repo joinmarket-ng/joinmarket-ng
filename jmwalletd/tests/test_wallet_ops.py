@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import errno
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from cryptography.fernet import Fernet
@@ -280,11 +281,13 @@ class TestChangeWalletPassword:
         )
         before = wallet_path.read_bytes()
         data = wallet_ops._decrypt_wallet_file(before, password="old")
+        on_replaced = Mock()
 
         await wallet_ops.change_wallet_password(
-            wallet_path=wallet_path, password="old", new_password="new"
+            wallet_path=wallet_path, password="old", new_password="new", on_replaced=on_replaced
         )
 
+        on_replaced.assert_called_once_with()
         after = wallet_path.read_bytes()
         assert wallet_ops._decrypt_wallet_file(after, password="new") == data
         assert after[4] == before[4]
@@ -299,11 +302,13 @@ class TestChangeWalletPassword:
         data = json.dumps({"mnemonic": self.MNEMONIC, "wallet_type": "sw"}).encode()
         key, _ = wallet_ops._derive_key_legacy_pbkdf2(salt, password="old")
         wallet_path.write_bytes(salt + Fernet(base64.urlsafe_b64encode(key)).encrypt(data))
+        on_replaced = Mock()
 
         await wallet_ops.change_wallet_password(
-            wallet_path=wallet_path, password="old", new_password="new"
+            wallet_path=wallet_path, password="old", new_password="new", on_replaced=on_replaced
         )
 
+        on_replaced.assert_called_once_with()
         raw = wallet_path.read_bytes()
         assert raw[:5] == b"JMNG\x01"
         # No identity is added: the legacy file never recorded one.
@@ -327,18 +332,56 @@ class TestChangeWalletPassword:
             context = patch("jmcore.secure_files.os.replace", side_effect=OSError("disk error"))
             expected = OSError
 
+        on_replaced = Mock()
+
         with context, pytest.raises(expected):
             await wallet_ops.change_wallet_password(
-                wallet_path=wallet_path, password=password, new_password="new"
+                wallet_path=wallet_path,
+                password=password,
+                new_password="new",
+                on_replaced=on_replaced,
             )
 
         assert wallet_path.read_bytes() == before
+        on_replaced.assert_not_called()
+
+    async def test_directory_sync_error_after_replace_counts_as_changed(
+        self, tmp_path: Path
+    ) -> None:
+        wallet_path = tmp_path / "wallet.jmdat"
+        _save_wallet_file(
+            wallet_path=wallet_path, mnemonic=self.MNEMONIC, password="old", wallet_type="sw"
+        )
+        on_replaced = Mock()
+
+        with patch(
+            "jmcore.secure_files._sync_directory", side_effect=OSError(errno.EIO, "io error")
+        ):
+            await wallet_ops.change_wallet_password(
+                wallet_path=wallet_path,
+                password="old",
+                new_password="new",
+                on_replaced=on_replaced,
+            )
+
+        raw = wallet_path.read_bytes()
+        wallet_ops._decrypt_wallet_file(raw, password="new")
+        with pytest.raises(ValueError, match="Wrong password"):
+            wallet_ops._decrypt_wallet_file(raw, password="old")
+        on_replaced.assert_called_once_with()
 
     async def test_missing_file(self, tmp_path: Path) -> None:
+        on_replaced = Mock()
+
         with pytest.raises(FileNotFoundError):
             await wallet_ops.change_wallet_password(
-                wallet_path=tmp_path / "missing.jmdat", password="old", new_password="new"
+                wallet_path=tmp_path / "missing.jmdat",
+                password="old",
+                new_password="new",
+                on_replaced=on_replaced,
             )
+
+        on_replaced.assert_not_called()
 
 
 class TestCreateWallet:
