@@ -513,6 +513,8 @@ if [[ "$REPRODUCE" == true ]]; then
         built_layers=$(jq -r '.layers[].digest' "$manifest_file" | sort)
         built_layers_file="$WORK_DIR/${image}-built-layers.txt"
         echo "$built_layers" > "$built_layers_file"
+        built_config=$(jq -r '.config.digest' "$manifest_file")
+        expected_config=$(sed -n "/^### ${image}-${CURRENT_ARCH}-config\$/,/^###/{/^sha256:/p}" "$MANIFEST_FILE")
 
         # Extract expected layers from manifest file
         # Look for section starting with "### ${image}-${CURRENT_ARCH}-layers"
@@ -533,6 +535,11 @@ if [[ "$REPRODUCE" == true ]]; then
         if $skip_verify; then
             log_warn "  Skipping layer verification for $image (non-reproducible upstream build)"
             REPRODUCE_SUCCESS=$((REPRODUCE_SUCCESS + 1))
+        elif [[ -n "$expected_config" && "$expected_config" != "$built_config" ]]; then
+            log_error "  Image config digest mismatch (entrypoint, user or environment differ)!"
+            log_error "    Expected: $expected_config"
+            log_error "    Built:    $built_config"
+            REPRODUCE_ERRORS=$((REPRODUCE_ERRORS + 1))
         elif [[ -s "$expected_layers_file" ]]; then
             if diff -q "$expected_layers_file" "$built_layers_file" > /dev/null 2>&1; then
                 layer_count=$(wc -l < "$built_layers_file")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -14,6 +15,47 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 TEST_FINGERPRINT = "111122223333444455556666777788889999AAAA"
+LAYER_DIGEST = "sha256:" + "a" * 64
+CONFIG_DIGEST = "sha256:" + "c" * 64
+
+
+def sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def image_index(
+    layer: str = LAYER_DIGEST, config: str = CONFIG_DIGEST
+) -> tuple[str, str]:
+    """Raw index and platform manifest of a published linux/amd64 image."""
+    platform = json.dumps({"config": {"digest": config}, "layers": [{"digest": layer}]})
+    index = json.dumps(
+        {
+            "manifests": [
+                {
+                    "digest": f"sha256:{sha256_hex(platform)}",
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                }
+            ]
+        }
+    )
+    return index, platform
+
+
+def publish_image(registry: Path, index: str, platform: str) -> None:
+    """Serve an image by digest and under the version tag from the docker mock."""
+    registry.mkdir(exist_ok=True)
+    for content in (index, platform):
+        (registry / sha256_hex(content)).write_text(content)
+    (registry / "tag").write_text(index)
+
+
+def image_sections(
+    layer: str = LAYER_DIGEST, config: str | None = CONFIG_DIGEST
+) -> str:
+    sections = f"\n### example-amd64-layers\n{layer}\n"
+    if config is not None:
+        sections += f"\n### example-amd64-config\n{config}\n"
+    return sections
 
 
 def write_executable(path: Path, content: str) -> None:
@@ -421,7 +463,7 @@ case "$1" in
                 tmpd=$(mktemp -d)
                 mkdir -p "$tmpd/blobs/sha256"
                 # Empty manifest with no layers; jq '.layers[].digest' yields nothing
-                manifest_body='{{"layers":[]}}'
+                manifest_body='{{"config":{{"digest":"{CONFIG_DIGEST}"}},"layers":[]}}'
                 manifest_digest=$(printf '%s' "$manifest_body" | sha256sum | cut -d' ' -f1)
                 printf '%s' "$manifest_body" > "$tmpd/blobs/sha256/$manifest_digest"
                 printf '{{"manifests":[{{"digest":"sha256:%s"}}]}}' "$manifest_digest" \\
@@ -703,9 +745,8 @@ def _setup_verify_release(
     for fingerprint, contents in installer_sig_contents.items():
         (signatures_dir / f"{fingerprint}.install.sh.sig").write_text(contents)
 
-    # No trailing newline: the docker mock emits this via printf '%s', which
-    # does not interpret escape sequences.
-    raw_manifest = "raw-manifest"
+    index, platform = image_index()
+    publish_image(data_dir / "registry", index, platform)
     (data_dir / "manifest.txt").write_text(
         textwrap.dedent(
             f"""# JoinMarket NG Release Manifest
@@ -715,9 +756,10 @@ commit: {commit}
 source_date_epoch: 1234567890
 
 ## Docker Images
-example-manifest: sha256:{hashlib.sha256(raw_manifest.encode()).hexdigest()}
+example-manifest: sha256:{sha256_hex(index)}
 """
         )
+        + image_sections()
     )
     if installer_asset is not None:
         (data_dir / "install.sh.asset").write_text(installer_asset)
@@ -786,15 +828,15 @@ exit 0
             f"""#!/usr/bin/env bash
 set -euo pipefail
 if [[ "$1" == "buildx" && "$2" == "imagetools" && "$3" == "inspect" ]]; then
-    printf '%s' {raw_manifest!r}
-    exit 0
+    case "$4" in
+        *@sha256:*) exec cat "{data_dir}/registry/${{4##*@sha256:}}" ;;
+        *) exec cat "{data_dir}/registry/tag" ;;
+    esac
 fi
 exit 1
 """
         ),
     )
-    write_executable(bin_dir / "jq", "#!/usr/bin/env bash\nexit 0\n")
-
     return repo_dir, bin_dir
 
 
@@ -1263,8 +1305,8 @@ def test_verify_release_flatpak_binds_local_manifest_attestation_to_release(
     local_manifest = (
         f"# JoinMarket NG Release Manifest\n# Version: {version}\n## Git Commit\n"
         f"commit: {commit}\nsource_date_epoch: 1234567890\n\n## Flatpak\n"
-        + f"flatpak-x86_64-commit: {ATTESTED_COMMIT}\n"
-        * attestations
+        + f"flatpak-x86_64-commit: {ATTESTED_COMMIT}\n" * attestations
+        + image_sections()
     )
     sigs = repo_dir / "signatures" / "1.2.3"
     (sigs / f"{SECOND_FINGERPRINT}-manifest.txt").write_text(local_manifest)
@@ -1286,7 +1328,7 @@ def test_verify_release_flatpak_binds_local_manifest_attestation_to_release(
 
 
 def _verify_release_with_registry(
-    tmp_path: Path, *, tag_bytes: str | None, digest_bytes: str = "raw-manifest"
+    tmp_path: Path, *, tag_bytes: str | None, digest_bytes: str | None = None
 ) -> tuple[Path, Path]:
     repo_dir, bin_dir = _setup_verify_release(
         tmp_path,
@@ -1294,24 +1336,13 @@ def _verify_release_with_registry(
         installer_sig_contents={},
         committed_installer=None,
     )
-    tag_branch = (
-        f"printf '%s' {tag_bytes!r}; exit 0" if tag_bytes is not None else "exit 1"
-    )
-    write_executable(
-        bin_dir / "docker",
-        textwrap.dedent(
-            f"""#!/usr/bin/env bash
-set -euo pipefail
-if [[ "$1" == "buildx" && "$2" == "imagetools" && "$3" == "inspect" ]]; then
-    case "$4" in
-        *@sha256:*) printf '%s' {digest_bytes!r}; exit 0 ;;
-        *:1.2.3) {tag_branch} ;;
-    esac
-fi
-exit 1
-"""
-        ),
-    )
+    registry = tmp_path / "data" / "registry"
+    if tag_bytes is None:
+        (registry / "tag").unlink()
+    else:
+        (registry / "tag").write_text(tag_bytes)
+    if digest_bytes is not None:
+        (registry / sha256_hex(image_index()[0])).write_text(digest_bytes)
     return repo_dir, bin_dir
 
 
@@ -1367,6 +1398,121 @@ def test_verify_release_writes_no_manifest_when_signatures_fail(
     )
     out = tmp_path / "verified.txt"
 
+    result = _run_verify_release(
+        repo_dir, bin_dir, "--write-verified-manifest", str(out)
+    )
+
+    assert result.returncode != 0
+    assert not out.exists()
+
+
+OTHER_DIGEST = "sha256:" + "b" * 64
+
+
+@pytest.mark.parametrize(
+    ("published", "ci_sections", "signed_sections", "error"),
+    [
+        (image_index(), image_sections(), image_sections(), None),
+        (image_index(), image_sections(config=None), image_sections(config=None), None),
+        (
+            image_index(layer=OTHER_DIGEST),
+            image_sections(),
+            image_sections(),
+            "layers do not match the manifest",
+        ),
+        (
+            image_index(config=OTHER_DIGEST),
+            image_sections(),
+            image_sections(),
+            "config does not match the manifest",
+        ),
+        (
+            image_index(config=OTHER_DIGEST),
+            image_sections(config=OTHER_DIGEST),
+            image_sections(),
+            "Digest mismatch for example-amd64-config",
+        ),
+        (
+            image_index(config=OTHER_DIGEST),
+            image_sections(config=None),
+            image_sections(),
+            "Digest mismatch for example-amd64-config",
+        ),
+        (
+            image_index(layer=OTHER_DIGEST),
+            "",
+            image_sections(),
+            "Digest mismatch for example-amd64-layers",
+        ),
+        (
+            image_index(),
+            image_sections(),
+            image_sections(config=None),
+            "no example-amd64-config section",
+        ),
+        (image_index(), image_sections(), "", "does not cover example"),
+    ],
+    ids=[
+        "honest",
+        "honest-before-config-digests",
+        "swapped-layers",
+        "swapped-config",
+        "swapped-config-named-in-ci-manifest",
+        "swapped-config-section-removed",
+        "swapped-layers-section-removed",
+        "signer-did-not-sign-config",
+        "signer-did-not-build-image",
+    ],
+)
+def test_verify_release_binds_local_signatures_to_published_images(
+    tmp_path: Path,
+    published: tuple[str, str],
+    ci_sections: str,
+    signed_sections: str,
+    error: str | None,
+) -> None:
+    repo_dir, bin_dir = _setup_verify_release(
+        tmp_path,
+        installer_asset=None,
+        installer_sig_contents={},
+        committed_installer=None,
+    )
+    ci_manifest = tmp_path / "data" / "manifest.txt"
+    head = ci_manifest.read_text().split("example-manifest:")[0]
+    publish_image(tmp_path / "data" / "registry", *published)
+    ci_manifest.write_text(
+        f"{head}example-manifest: sha256:{sha256_hex(published[0])}\n{ci_sections}"
+    )
+    signed = head + signed_sections
+    for fingerprint in (TEST_FINGERPRINT, SECOND_FINGERPRINT):
+        signatures = repo_dir / "signatures" / "1.2.3"
+        (signatures / f"{fingerprint}-manifest.txt").write_text(signed)
+        (signatures / f"{fingerprint}.sig").write_text(
+            f"GOODSIG {fingerprint} {fingerprint} {sha256_hex(signed)}\n"
+        )
+    out = tmp_path / "verified.txt"
+
+    result = _run_verify_release(
+        repo_dir, bin_dir, "--write-verified-manifest", str(out)
+    )
+
+    if error is None:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert out.exists()
+    else:
+        assert result.returncode != 0
+        assert error in result.stdout
+        assert not out.exists()
+
+
+def test_verify_release_writes_no_manifest_when_registry_is_unreachable(
+    tmp_path: Path,
+) -> None:
+    repo_dir, bin_dir = _verify_release_with_registry(tmp_path, tag_bytes=None)
+    (tmp_path / "data" / "registry" / sha256_hex(image_index()[1])).unlink()
+    out = tmp_path / "verified.txt"
+
+    assert _run_verify_release(repo_dir, bin_dir).returncode == 0
     result = _run_verify_release(
         repo_dir, bin_dir, "--write-verified-manifest", str(out)
     )

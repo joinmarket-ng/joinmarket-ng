@@ -111,8 +111,6 @@ jobs:
             suffix=${{ matrix.tag_suffix || '' }}
           tags: |
             type=raw,value=release-candidate-${{ github.sha }}
-          labels: |
-            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
 
       - name: Build and push Docker image
         id: build
@@ -123,7 +121,8 @@ jobs:
           target: ${{ matrix.target || '' }}
           platforms: linux/amd64,linux/arm64,linux/arm/v7
           tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          # No labels here: they come from the Dockerfiles, because the action would
+          # add a build time and signers could not reproduce the image config.
           # Use outputs with rewrite-timestamp for reproducible builds
           # rewrite-timestamp clamps all file timestamps inside the image to SOURCE_DATE_EPOCH
           # This ensures files created by apt-get, pip, etc. have consistent timestamps
@@ -216,15 +215,15 @@ jobs:
           for platform in linux/amd64 linux/arm64 linux/arm/v7; do
             arch=$(echo "$platform" | sed 's|linux/||; s|/|-|')
 
-            echo "Extracting layer digests for $platform..."
-            layers=$(docker buildx imagetools inspect "${DIGEST_IMAGE}" --raw | \
+            echo "Extracting layer and config digests for $platform..."
+            platform_digest=$(docker buildx imagetools inspect "${DIGEST_IMAGE}" --raw | \
               jq -r --arg os "linux" --arg arch "${arch%-*}" --arg variant "${arch#*-}" \
                 '.manifests[] | select(.platform.os == $os and .platform.architecture == $arch and (.platform.variant // "") == (if $variant == $arch then "" else $variant end)) | .digest' | \
-              head -1 | \
-              xargs -I{} docker buildx imagetools inspect "${IMAGE}@{}" --raw | \
-              jq -r '.layers[].digest' | sort)
+              head -1)
+            platform_manifest=$(docker buildx imagetools inspect "${IMAGE}@${platform_digest}" --raw)
 
-            echo "${layers}" > "/tmp/digests/${IMAGE_NAME}-${arch}-layers.txt"
+            jq -er '.layers[].digest' <<< "${platform_manifest}" | sort > "/tmp/digests/${IMAGE_NAME}-${arch}-layers.txt"
+            jq -er '.config.digest' <<< "${platform_manifest}" > "/tmp/digests/${IMAGE_NAME}-${arch}-config.txt"
           done
 
       - name: Upload digest artifact
@@ -361,8 +360,8 @@ jobs:
           echo "" >> release-manifest-${VERSION}.txt
           echo "## Per-Platform Layer Digests (for reproducibility verification)" >> release-manifest-${VERSION}.txt
 
-          # Add layer digests per platform
-          for digest_file in /tmp/digests/*-layers.txt; do
+          # Add layer and config digests per platform
+          for digest_file in /tmp/digests/*-layers.txt /tmp/digests/*-config.txt; do
             if [ -f "$digest_file" ]; then
               image_name=$(basename "$digest_file" .txt)
               echo "" >> release-manifest-${VERSION}.txt

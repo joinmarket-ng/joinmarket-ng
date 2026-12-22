@@ -135,6 +135,14 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 ENTRYPOINT ["tini", "--"]
 CMD ["jm-directory-server"]
 
+# Fixed labels only: the image config must be identical in every build of a commit.
+ARG VERSION
+ARG JOINMARKET_BUILD_COMMIT
+LABEL org.opencontainers.image.source="https://github.com/joinmarket-ng/joinmarket-ng"
+LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.revision="${JOINMARKET_BUILD_COMMIT}"
+LABEL org.opencontainers.image.version="${VERSION}"
+
 # =============================================================================
 # Debug stage: Full Python image with debug symbols and tools
 # =============================================================================
@@ -257,3 +265,11 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 # orphaned processes. A bare PID 1 ignores signals it has no handler for.
 ENTRYPOINT ["tini", "--"]
 CMD ["jm-directory-server"]
+
+# Fixed labels only: the image config must be identical in every build of a commit.
+ARG VERSION
+ARG JOINMARKET_BUILD_COMMIT
+LABEL org.opencontainers.image.source="https://github.com/joinmarket-ng/joinmarket-ng"
+LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.revision="${JOINMARKET_BUILD_COMMIT}"
+LABEL org.opencontainers.image.version="${VERSION}"

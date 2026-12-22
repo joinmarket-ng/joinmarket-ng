@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import hashlib
+import json
 import shutil
 import stat
 import subprocess
@@ -125,9 +126,31 @@ def test_deduplicated_manifest_signatures_work_with_existing_consumers(
         "".join(f"{fingerprint} Test Signer\n" for fingerprint in fingerprints)
     )
     manifest = tmp_path / "release-manifest-1.2.3.txt"
+    layer = "sha256:" + "a" * 64
+    config = "sha256:" + "c" * 64
+    platform_image = tmp_path / "platform.json"
+    platform_image.write_text(
+        json.dumps({"config": {"digest": config}, "layers": [{"digest": layer}]})
+    )
+    platform_digest = hashlib.sha256(platform_image.read_bytes()).hexdigest()
+    index = tmp_path / "index.json"
+    index.write_text(
+        json.dumps(
+            {
+                "manifests": [
+                    {
+                        "digest": f"sha256:{platform_digest}",
+                        "platform": {"os": "linux", "architecture": "amd64"},
+                    }
+                ]
+            }
+        )
+    )
     manifest.write_text(
         f"# Version: 1.2.3\ncommit: {commit}\nsource_date_epoch: 1234567890\n"
-        f"example-manifest: sha256:{hashlib.sha256(b'raw-manifest').hexdigest()}\n"
+        f"example-manifest: sha256:{hashlib.sha256(index.read_bytes()).hexdigest()}\n"
+        f"\n### example-amd64-layers\n{layer}\n"
+        f"\n### example-amd64-config\n{config}\n"
     )
     curl_log = tmp_path / "curl-log"
     write_executable(
@@ -156,9 +179,16 @@ def test_deduplicated_manifest_signatures_work_with_existing_consumers(
             """
         ),
     )
-    write_executable(bin_dir / "jq", "#!/usr/bin/env bash\nexit 0\n")
     write_executable(
-        bin_dir / "docker", "#!/usr/bin/env bash\nprintf '%s' raw-manifest\n"
+        bin_dir / "docker",
+        textwrap.dedent(
+            f"""#!/usr/bin/env bash
+            case "$4" in
+                *@sha256:{platform_digest}) cat "{platform_image}" ;;
+                *) cat "{index}" ;;
+            esac
+            """
+        ),
     )
     bundle = tmp_path / "org.joinmarketng.JamNG-1.2.3-x86_64.flatpak"
     bundle.write_bytes(b"reviewed bundle")

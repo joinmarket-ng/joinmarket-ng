@@ -329,6 +329,8 @@ build_image() {
 
     # Extract layer digests from the manifest
     jq -r '.layers[].digest' "$manifest_file" | sort > "$DIGEST_DIR/${image}-${CURRENT_ARCH}-layers.txt"
+    # The config holds what the layers do not: entrypoint, user, environment.
+    jq -er '.config.digest' "$manifest_file" > "$DIGEST_DIR/${image}-${CURRENT_ARCH}-config.txt"
 
     # Clean up OCI files to save disk space
     rm -rf "$oci_tar" "$oci_extract"
@@ -472,8 +474,8 @@ log_info "Generating release manifest: $MANIFEST_FILE"
     printf '## Per-Platform Layer Digests (for reproducibility verification)\n'
 } > "$MANIFEST_FILE"
 
-# Add layer digests per platform (sorted by filename for deterministic order)
-for digest_file in $(ls "$DIGEST_DIR"/*-layers.txt 2>/dev/null | sort); do
+# Add layer and config digests per platform (sorted by filename for deterministic order)
+for digest_file in $(ls "$DIGEST_DIR"/*-layers.txt "$DIGEST_DIR"/*-config.txt 2>/dev/null | sort); do
     if [ -f "$digest_file" ]; then
         image_name=$(basename "$digest_file" .txt)
         echo "" >> "$MANIFEST_FILE"

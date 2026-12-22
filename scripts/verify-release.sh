@@ -106,11 +106,11 @@ sha256_of_file() {
 }
 
 section_image_name() {
-    local section="$1"
-    section="${section%-amd64-layers}"
-    section="${section%-arm64-layers}"
-    section="${section%-arm-v7-layers}"
-    echo "$section"
+    sed -E 's/-(amd64|arm64|arm-v7)-(layers|config)$//' <<< "$1"
+}
+
+manifest_section() {
+    sed -n "/^### $1\$/,/^###/{/^sha256:/p}" "$2" | sort
 }
 
 is_skipped_section() {
@@ -125,6 +125,85 @@ is_skipped_section() {
     done
 
     return 1
+}
+
+# A signer's local manifest has no published digests, only what they built. It
+# supports the CI manifest when every section they signed is there unchanged and
+# no published image is missing from it.
+local_manifest_matches_ci() {
+    local local_manifest="$1" section image sibling matches=true
+
+    while IFS= read -r section; do
+        if is_skipped_section "$section"; then
+            log_warn "  Skipping local-vs-CI check for $section (currently non-deterministic)"
+            continue
+        fi
+        if [[ -z "$(manifest_section "$section" "$local_manifest")" ]] ||
+            [[ "$(manifest_section "$section" "$local_manifest")" != "$(manifest_section "$section" "$MANIFEST_FILE")" ]]; then
+            log_error "  Digest mismatch for $section!"
+            matches=false
+        fi
+        sibling="${section%-layers}-config"
+        if [[ "$section" == *-layers ]] && grep -q "^### ${sibling}\$" "$MANIFEST_FILE" &&
+            ! grep -q "^### ${sibling}\$" "$local_manifest"; then
+            log_error "  Signer manifest has no $sibling section!"
+            matches=false
+        fi
+    done < <(sed -n 's/^### //p' "$local_manifest")
+
+    while IFS= read -r image; do
+        is_skipped_section "$image" && continue
+        if ! grep -qE "^### ${image}-(amd64|arm64|arm-v7)-layers\$" "$local_manifest"; then
+            log_error "  Signer manifest does not cover $image!"
+            matches=false
+        fi
+    done < <(sed -nE 's/^(.+)-manifest: sha256:.*$/\1/p' "$MANIFEST_FILE")
+
+    [[ "$matches" == true ]]
+}
+
+fetch_raw_manifest() {
+    local reference="$1" dest="$2"
+    docker buildx imagetools inspect "$reference" --raw > "$dest" 2>/dev/null && [[ -s "$dest" ]]
+}
+
+# The published digest names an index. Follow it to each platform image and
+# compare what the registry serves with the sections that were signed.
+# Returns 1 on a mismatch and 2 when the registry could not be read.
+verify_platform_images() {
+    local image="$1" index_file="$2" ref="${REGISTRY}/${REPO}/$1"
+    local platforms digest platform arch served="$WORK_DIR/platform.json" expected section
+
+    if ! platforms=$(jq -er '.manifests | select(length > 0) | .[] | [.digest,
+        .platform.os + "/" + .platform.architecture + (.platform.variant // "" | if . == "" then "" else "-" + . end)]
+        | @tsv' "$index_file" 2>/dev/null); then
+        log_error "  $image is not a multi-platform image index"
+        return 1
+    fi
+
+    while IFS=$'\t' read -r digest platform; do
+        arch="${platform#linux/}"
+        [[ "$arch" == "arm64-v8" ]] && arch="arm64"
+        section="${image}-${arch}"
+        expected=$(manifest_section "${section}-layers" "$MANIFEST_FILE")
+        if [[ -z "$expected" ]]; then
+            log_error "  Published platform $platform has no layer digests in the manifest"
+            return 1
+        fi
+        fetch_raw_manifest "${ref}@${digest}" "$served" || return 2
+        if [[ "sha256:$(sha256_of_file "$served")" != "$digest" ]] ||
+            [[ "$(jq -r '.layers[].digest' "$served" | sort)" != "$expected" ]]; then
+            log_error "  Published $platform layers do not match the manifest"
+            return 1
+        fi
+        expected=$(manifest_section "${section}-config" "$MANIFEST_FILE")
+        if [[ -z "$expected" ]]; then
+            UNCOVERED_CONFIGS=$((UNCOVERED_CONFIGS + 1))
+        elif [[ "$(jq -r '.config.digest' "$served")" != "$expected" ]]; then
+            log_error "  Published $platform config does not match the manifest"
+            return 1
+        fi
+    done <<< "$platforms"
 }
 
 usage() {
@@ -161,7 +240,8 @@ matching the OSTree commit the bundle installs (needs python3 with PyGObject).
 Docker images are checked by digest (IMAGE@sha256:...) against the signed
 manifest. A version tag that already exists must resolve to the same digest;
 a missing version tag is fine because stable tags are only published after the
-signature quorum. Unreachable registries only produce warnings.
+signature quorum. Unreachable registries only produce warnings, except with
+--write-verified-manifest.
 
 The --reproduce flag builds images for your current architecture only and
 compares layer digests against the release manifest. Layer digests are
@@ -429,28 +509,15 @@ else
                         log_error "  The signature was made for a different release commit."
                         local_match=false
                     else
-                        while IFS= read -r section; do
-                            if is_skipped_section "$section"; then
-                                log_warn "  Skipping local-vs-CI layer check for $section (currently non-deterministic)"
-                                continue
-                            fi
-
-                            local_layers=$(sed -n "/^### ${section}\$/,/^###/{/^sha256:/p}" "$local_manifest" | sort)
-                            ci_layers=$(sed -n "/^### ${section}\$/,/^###/{/^sha256:/p}" "$MANIFEST_FILE" | sort)
-
-                            if [[ -n "$local_layers" && -n "$ci_layers" && "$local_layers" != "$ci_layers" ]]; then
-                                log_error "  Layer digest mismatch for $section!"
-                                local_match=false
-                            fi
-                        done < <(grep '^### ' "$local_manifest" | sed 's/^### //')
+                        local_manifest_matches_ci "$local_manifest" || local_match=false
                     fi
 
                     if $local_match; then
-                        log_info "  Local manifest layer digests match CI manifest"
+                        log_info "  Local manifest digests match CI manifest"
                         VALID_SIGS=$((VALID_SIGS + 1))
                         SIGNERS+=("$fingerprint")
                     else
-                        log_error "  Local manifest layer digests do NOT match CI manifest!"
+                        log_error "  Local manifest digests do NOT match CI manifest!"
                         log_error "  The signer's local build produced different results than CI."
                     fi
                 else
@@ -679,6 +746,8 @@ while IFS=': ' read -r key value || [[ -n "$key" ]]; do
 done < "$MANIFEST_FILE"
 
 DIGEST_ERRORS=0
+UNREACHABLE=0
+UNCOVERED_CONFIGS=0
 
 for key in "${!EXPECTED_MANIFEST_DIGESTS[@]}"; do
     expected="${EXPECTED_MANIFEST_DIGESTS[$key]}"
@@ -690,10 +759,21 @@ for key in "${!EXPECTED_MANIFEST_DIGESTS[@]}"; do
 
     # Stable tags only exist after the signature quorum, so the signed digest
     # is the primary reference and the version tag is checked when present.
-    if actual=$(docker buildx imagetools inspect "${image_ref}@${expected}" --raw 2>/dev/null | \
-                sha256sum | cut -d' ' -f1 | sed 's/^/sha256:/') && [[ -n "$actual" ]]; then
+    if fetch_raw_manifest "${image_ref}@${expected}" "$WORK_DIR/index.json"; then
+        actual="sha256:$(sha256_of_file "$WORK_DIR/index.json")"
         if [[ "$actual" == "$expected" ]]; then
             log_info "  Manifest digest matches: $expected"
+            platform_status=0
+            is_skipped_section "$image" ||
+                verify_platform_images "$image" "$WORK_DIR/index.json" || platform_status=$?
+            case "$platform_status" in
+                0) log_info "  Published platform images match the manifest" ;;
+                2)
+                    log_warn "  Could not read the platform images of ${image_ref} from registry"
+                    UNREACHABLE=$((UNREACHABLE + 1))
+                    ;;
+                *) DIGEST_ERRORS=$((DIGEST_ERRORS + 1)) ;;
+            esac
         else
             log_error "  Manifest digest mismatch for ${image_ref}@${expected}!"
             log_error "    Expected: $expected"
@@ -703,6 +783,7 @@ for key in "${!EXPECTED_MANIFEST_DIGESTS[@]}"; do
     else
         log_warn "  Could not fetch ${image_ref}@${expected} from registry"
         log_warn "  Image may not exist or you may need to authenticate"
+        UNREACHABLE=$((UNREACHABLE + 1))
     fi
 
     if tag_actual=$(docker buildx imagetools inspect "${image_ref}:${VERSION}" --raw 2>/dev/null | \
@@ -723,6 +804,16 @@ done
 if [[ $DIGEST_ERRORS -gt 0 ]]; then
     log_error "Found $DIGEST_ERRORS digest mismatches!"
     exit 1
+fi
+
+if [[ $UNREACHABLE -gt 0 && -n "$VERIFIED_MANIFEST_OUT" ]]; then
+    log_error "$UNREACHABLE image(s) could not be checked in the registry; not writing a verified manifest."
+    exit 1
+fi
+
+if [[ $UNCOVERED_CONFIGS -gt 0 ]]; then
+    log_warn "This release predates signed image configs: entrypoint, user and environment"
+    log_warn "of the published images were not compared with a signer's build."
 fi
 
 # =============================================================================
@@ -852,6 +943,8 @@ if [[ "$REPRODUCE" == true ]]; then
         built_layers=$(jq -r '.layers[].digest' "$manifest_file" | sort)
         built_layers_file="$WORK_DIR/${image}-built-layers.txt"
         echo "$built_layers" > "$built_layers_file"
+        built_config=$(jq -r '.config.digest' "$manifest_file")
+        expected_config=$(sed -n "/^### ${image}-${CURRENT_ARCH}-config\$/,/^###/{/^sha256:/p}" "$MANIFEST_FILE")
 
         # Extract expected layers from manifest file
         # Look for section starting with "### ${image}-${CURRENT_ARCH}-layers"
@@ -871,6 +964,11 @@ if [[ "$REPRODUCE" == true ]]; then
         if $skip_verify; then
             log_warn "  Skipping layer verification for $image (non-reproducible upstream build)"
             REPRODUCE_SUCCESS=$((REPRODUCE_SUCCESS + 1))
+        elif [[ -n "$expected_config" && "$expected_config" != "$built_config" ]]; then
+            log_error "  Image config digest mismatch (entrypoint, user or environment differ)!"
+            log_error "    Expected: $expected_config"
+            log_error "    Built:    $built_config"
+            REPRODUCE_ERRORS=$((REPRODUCE_ERRORS + 1))
         elif [[ -s "$expected_layers_file" ]]; then
             if diff -q "$expected_layers_file" "$built_layers_file" > /dev/null 2>&1; then
                 layer_count=$(wc -l < "$built_layers_file")

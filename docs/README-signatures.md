@@ -49,8 +49,8 @@ from `releases/latest` and therefore invisible to the installer, the TUI,
 and the update check. When signature commits land on `main`, the
 `promote-release` workflow runs `scripts/verify-release.sh` against every
 pending pre-release and promotes those that reach the quorum (manifest and
-installer signatures, installer asset matching the release commit, registry
-digests) to the published latest release.
+installer signatures, installer asset matching the release commit, published
+images matching the signed digests) to the published latest release.
 
 Promotion also publishes the stable Docker tags (`X.Y.Z`, `X.Y`, `latest`).
 The release workflow only pushes the scanned `release-candidate-<sha>` image;

@@ -300,8 +300,8 @@ point for the installer, the TUI, and the update check) until the trusted
 signature quorum exists. Nothing further is required from the release
 manager: once the remaining signatures land on `main`,
 `promote-release.yaml` runs `verify-release.sh` (manifest signature quorum
-with local-manifest layer cross-check, installer signature quorum, installer
-asset vs release commit, Flatpak signature quorum, registry digests) and automatically promotes the
+with local-manifest cross-check, installer signature quorum, installer
+asset vs release commit, Flatpak signature quorum, published images) and automatically promotes the
 release to the published latest release. The same workflow publishes the stable
 Docker tags (`X.Y.Z`, `X.Y`, `latest`) by digest from the verified manifest;
 the release workflow itself only pushes the scanned `release-candidate-<sha>`
@@ -365,8 +365,8 @@ explicitly only when testing a pre-built `JAM_NG_IMAGE` override.
 
 #### How reproducibility is achieved
 
-Three inputs must match between local builds and CI builds for layer digests
-to be byte-identical:
+Three inputs must match between local builds and CI builds for layer and image
+config digests to be byte-identical:
 
 - `SOURCE_DATE_EPOCH`: derived from the release commit's timestamp.
 - `JOINMARKET_BUILD_COMMIT` / `JOINMARKET_BUILD_REF`: stamped into wheel
@@ -397,6 +397,16 @@ deriving the commit from the manifest and the ref from the tag pointing at
 that commit (falling back to the supplied version). If you invoke
 `docker buildx build` directly you must replicate this manually or
 local/CI digests will diverge.
+
+The manifest lists the layer digests and the config digest of every platform
+image. The config holds what layers do not show: entrypoint, command, user, and
+environment. Image labels are part of it, so they are set in the Dockerfiles
+from build arguments and must never contain a build time. `verify-release.sh`
+follows each published digest to its platform images and compares both with the
+manifest, and it requires every signer's local manifest to agree with CI's.
+Signers usually build only their own architecture (amd64 so far), so images for
+other architectures are compared with the CI manifest but not with an
+independent build. Releases without config digests only produce a warning.
 
 #### Flatpak reproducibility
 
