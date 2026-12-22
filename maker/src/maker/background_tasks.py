@@ -622,11 +622,12 @@ class BackgroundTasksMixin:
         txids get the longer confirmation-monitoring window. Timeouts end local
         monitoring; explicit wallet refresh can still reconcile later confirmation.
         """
-        from datetime import datetime
+        from datetime import UTC, datetime
 
         from jmwallet.history import (
             expire_pending_transaction_monitoring,
             get_pending_transactions,
+            parse_history_timestamp,
             update_pending_transaction_txid,
             update_transaction_confirmation_with_detection,
         )
@@ -654,8 +655,8 @@ class BackgroundTasksMixin:
                     continue
 
                 # Calculate age of the pending transaction
-                timestamp = datetime.fromisoformat(entry.timestamp)
-                age_minutes = (datetime.now() - timestamp).total_seconds() / 60
+                timestamp = parse_history_timestamp(entry.timestamp)
+                age_minutes = (datetime.now(UTC) - timestamp).total_seconds() / 60
 
                 # If entry has no txid, try to discover it from the blockchain
                 if not entry.txid:
