@@ -129,7 +129,9 @@ future protocol fix.
 A plan is stored at `<data_dir>/schedules/<walletname>.yaml`, one file
 per wallet, overwritten in place on every state transition. There is no
 database, no WAL, and no journal; the YAML file is the full source of
-truth.
+truth. A trailing `.jmdat` is dropped from the file name, and the stored
+`wallet_name` must match the wallet exactly: a plan is never read, replaced,
+or deleted for another wallet that maps to the same file.
 
 ```yaml
 plan_id: 01HP5K9K2H3XR0QW0A1B2C3D4E

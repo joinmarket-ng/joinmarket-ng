@@ -34,6 +34,7 @@ from tumbler.maker_policy import apply_tumbler_maker_policy
 from tumbler.persistence import (
     PlanCorruptError,
     PlanNotFoundError,
+    PlanOwnershipError,
     load_plan,
     plan_path,
     save_plan,
@@ -99,6 +100,13 @@ def _load_or_error(wallet_name: str, data_dir: Path) -> Plan:
     except PlanCorruptError as exc:
         logger.error("Tumbler plan is corrupt.")
         logger.bind(sensitive=True).error("Tumbler plan corruption detail: {}", exc)
+        raise typer.Exit(1)
+    except PlanOwnershipError as exc:
+        logger.error(
+            "The tumbler plan file belongs to another wallet. Pass --wallet-name exactly as "
+            "the plan was created (daemon plans use the full wallet file name)."
+        )
+        logger.bind(sensitive=True).error("Tumbler plan ownership detail: {}", exc)
         raise typer.Exit(1)
 
 
@@ -381,6 +389,13 @@ def plan_command(
     except PlanCorruptError as exc:
         logger.error("Tumbler plan is corrupt.")
         logger.bind(sensitive=True).error("Tumbler plan corruption detail: {}", exc)
+        raise typer.Exit(1)
+    except PlanOwnershipError as exc:
+        logger.error(
+            "The tumbler plan file belongs to another wallet. Pass --wallet-name exactly as "
+            "the plan was created (daemon plans use the full wallet file name)."
+        )
+        logger.bind(sensitive=True).error("Tumbler plan ownership detail: {}", exc)
         raise typer.Exit(1)
 
     if existing is not None and existing.status == PlanStatus.RUNNING:

@@ -606,7 +606,8 @@ class DaemonState:
         from tumbler.persistence import (
             SCHEDULES_SUBDIR,
             PlanCorruptError,
-            load_plan,
+            PlanOwnershipError,
+            load_plan_file,
             save_plan,
         )
         from tumbler.plan import (
@@ -623,8 +624,8 @@ class DaemonState:
         reconciled: list[str] = []
         for path in sorted(schedules_dir.glob("*.yaml")):
             try:
-                plan = load_plan(path.stem, self.data_dir)
-            except (PlanCorruptError, OSError) as exc:
+                plan = load_plan_file(path)
+            except (PlanCorruptError, PlanOwnershipError, OSError) as exc:
                 logger.warning("Skipping unreadable plan at {}: {}", path, exc)
                 continue
             if plan.status not in (PlanStatus.RUNNING, PlanStatus.PENDING):

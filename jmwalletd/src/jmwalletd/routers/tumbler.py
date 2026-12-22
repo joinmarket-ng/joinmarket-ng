@@ -35,6 +35,7 @@ from tumbler.builder import PlanBuilder, TumbleParameters
 from tumbler.persistence import (
     PlanCorruptError,
     PlanNotFoundError,
+    PlanOwnershipError,
     delete_plan,
     load_plan,
     plan_path,
@@ -219,6 +220,8 @@ def _reconcile_on_request(state: DaemonState, wallet_name: str) -> Plan | None:
         return None
     except PlanCorruptError as exc:
         raise ActionNotAllowed(f"Tumbler plan is corrupt: {exc}") from exc
+    except PlanOwnershipError as exc:
+        raise ActionNotAllowed(f"Tumbler plan conflict: {exc}") from exc
 
     runner_alive = (
         state.tumble_runner is not None
@@ -402,6 +405,8 @@ async def get_status(
         raise NoWalletFound("No tumbler plan exists for this wallet.") from exc
     except PlanCorruptError as exc:
         raise ActionNotAllowed(f"Tumbler plan is corrupt: {exc}") from exc
+    except PlanOwnershipError as exc:
+        raise ActionNotAllowed(f"Tumbler plan conflict: {exc}") from exc
 
     stale = plan.status == PlanStatus.RUNNING
     if stale:

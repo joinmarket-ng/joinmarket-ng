@@ -11,8 +11,10 @@ from tumbler.builder import PlanBuilder, TumbleParameters
 from tumbler.persistence import (
     PlanCorruptError,
     PlanNotFoundError,
+    PlanOwnershipError,
     delete_plan,
     load_plan,
+    load_plan_file,
     plan_path,
     save_plan,
 )
@@ -131,3 +133,47 @@ class TestDelete:
         save_plan(plan, tmp_path)
         assert delete_plan(plan.wallet_name, tmp_path) is True
         assert delete_plan(plan.wallet_name, tmp_path) is False
+
+
+class TestOwnership:
+    @pytest.mark.parametrize(
+        ("owner", "other"), [("Satoshi", "Satoshi.jmdat"), ("Satoshi.jmdat", "Satoshi")]
+    )
+    def test_other_wallet_cannot_touch_the_plan(
+        self, tmp_path: Path, owner: str, other: str
+    ) -> None:
+        path = save_plan(_build_plan(owner), tmp_path)
+        before = path.read_bytes()
+
+        with pytest.raises(PlanOwnershipError):
+            load_plan(other, tmp_path)
+        with pytest.raises(PlanOwnershipError):
+            save_plan(_build_plan(other), tmp_path)
+        with pytest.raises(PlanOwnershipError):
+            delete_plan(other, tmp_path)
+
+        assert path.read_bytes() == before
+        assert load_plan(owner, tmp_path).wallet_name == owner
+
+    @pytest.mark.parametrize("content", ["not: valid: yaml: [[[", "- a", "status: pending"])
+    def test_plan_without_a_readable_owner_is_preserved(self, tmp_path: Path, content: str) -> None:
+        path = plan_path("Satoshi", tmp_path)
+        path.write_text(content)
+
+        with pytest.raises(PlanCorruptError):
+            save_plan(_build_plan(), tmp_path)
+        with pytest.raises(PlanCorruptError):
+            delete_plan("Satoshi", tmp_path)
+
+        assert path.read_text() == content
+
+    def test_load_by_path_uses_the_stored_name(self, tmp_path: Path) -> None:
+        for name in ("X.jmdat", "X.jmdat.jmdat"):
+            path = save_plan(_build_plan(name), tmp_path)
+            assert load_plan_file(path).wallet_name == name
+
+    def test_load_by_path_rejects_a_misplaced_plan(self, tmp_path: Path) -> None:
+        path = save_plan(_build_plan(), tmp_path)
+        moved = path.rename(path.with_name("Other.yaml"))
+        with pytest.raises(PlanOwnershipError):
+            load_plan_file(moved)

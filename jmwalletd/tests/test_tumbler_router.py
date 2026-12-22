@@ -920,7 +920,58 @@ class TestLegacyScheduleEndpointsGone:
 # ----------------------------------------------------------------------------
 
 
+class TestPlanOfAnotherWallet:
+    @pytest.mark.parametrize(
+        ("method", "action", "body"),
+        [
+            ("GET", "status", None),
+            ("POST", "start", None),
+            ("POST", "plan", {"destinations": ["bcrt1qdestAaaaaa"], "force": True}),
+            ("DELETE", "plan", None),
+        ],
+    )
+    def test_colliding_plan_is_refused_and_preserved(
+        self,
+        app_with_wallet: TestClient,
+        auth_token: str,
+        method: str,
+        action: str,
+        body: dict[str, object] | None,
+    ) -> None:
+        state = get_daemon_state()
+        plan = _build_plan()
+        plan.wallet_name = WALLET.removesuffix(".jmdat")
+        path = save_plan(plan, state.data_dir)
+        assert path == plan_path(WALLET, state.data_dir)
+        before = path.read_bytes()
+
+        resp = app_with_wallet.request(
+            method,
+            f"/api/v1/wallet/{WALLET}/tumbler/{action}",
+            json=body,
+            headers=_auth(auth_token),
+        )
+
+        assert resp.status_code == 400
+        assert "belongs to wallet" in resp.json()["message"]
+        assert path.read_bytes() == before
+        assert state.tumble_runner is None
+
+
 class TestReconcileStaleOnStartup:
+    def test_reconcile_handles_every_file_name(self, tmp_path: Path) -> None:
+        state = DaemonState(data_dir=tmp_path)
+        names = ["bare", "wallet.jmdat", "wallet.jmdat.jmdat"]
+        for name in names:
+            plan = _build_plan()
+            plan.wallet_name = name
+            plan.status = PlanStatus.RUNNING
+            save_plan(plan, tmp_path)
+
+        assert sorted(state.reconcile_stale_tumbler_plans()) == names
+        for name in names:
+            assert load_plan(name, tmp_path).status == PlanStatus.FAILED
+
     def test_reconcile_marks_running_plan_failed(self, tmp_path: Path) -> None:
         state = DaemonState(data_dir=tmp_path)
         plan = _build_plan()

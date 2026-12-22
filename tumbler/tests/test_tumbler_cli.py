@@ -193,6 +193,19 @@ class TestDeleteDefaultsWalletFromMnemonic:
         assert not (tmp_path / "schedules" / f"{wallet_name}.yaml").exists()
 
 
+@pytest.mark.parametrize("command", [["status"], ["delete", "--yes"]])
+def test_other_wallets_plan_is_refused(tmp_path: Path, command: list[str]) -> None:
+    path = save_plan(_build_plan("alice.jmdat"), tmp_path)
+
+    with patch("tumbler.cli.setup_cli", return_value=_FakeSettings(tmp_path)):
+        refused = runner.invoke(app, [*command, "--wallet-name", "alice"])
+        assert refused.exit_code == 1
+        assert path.exists()
+        accepted = runner.invoke(app, [*command, "--wallet-name", "alice.jmdat"])
+
+    assert accepted.exit_code == 0
+
+
 class TestRunFeeOptions:
     def test_rejects_fee_rate_with_block_target(self, tmp_path: Path) -> None:
         settings = _FakeSettings(tmp_path)
