@@ -67,6 +67,13 @@ class _Round:
         signed = self.maker.sign_message(body, ONION_HOSTID)
         return f"{self.maker.nick}!{self.client.nick}!{command} {signed}"
 
+    def establish(self) -> None:
+        taker_crypto = self.session.crypto_session
+        assert taker_crypto is not None
+        self.maker_crypto.setup_encryption(taker_crypto.get_pubkey_hex())
+        taker_crypto.setup_encryption(self.maker_crypto.get_pubkey_hex())
+        self.session.maker_sessions[self.maker.nick].crypto = taker_crypto
+
     async def wait(
         self,
         command: str,
@@ -164,3 +171,31 @@ async def test_sending_fill_records_the_request_to_answer() -> None:
 
     assert r.session.accepts_pubkey(r.maker.nick, r.pubkey_body(oid="7"))
     assert not r.session.accepts_pubkey(r.maker.nick, old_reply)
+
+
+@pytest.mark.asyncio
+async def test_relabelled_message_does_not_displace_ioauth() -> None:
+    r = _Round()
+    r.establish()
+    ioauth = r.maker_crypto.encrypt("txid:0 authpub cjaddr changeaddr btcsig")
+
+    responses = await r.wait("ioauth", [r.pubkey_body(), ioauth], r.session.accepts_ioauth)
+
+    assert _first_field(responses, r.maker.nick) == ioauth
+
+
+@pytest.mark.asyncio
+async def test_relabelled_messages_do_not_count_as_signatures() -> None:
+    r = _Round()
+    r.establish()
+    ioauth = r.maker_crypto.encrypt("txid:0 authpub cjaddr changeaddr btcsig")
+    signatures = [r.maker_crypto.encrypt(s) for s in ("c2lnMQ==", "c2lnMg==")]
+
+    responses = await r.wait(
+        "sig",
+        [r.pubkey_body(), ioauth, *signatures],
+        r.session.accepts_sig,
+        {r.maker.nick: 2},
+    )
+
+    assert [data.split(" ")[0] for data in responses[r.maker.nick]["data"]] == signatures

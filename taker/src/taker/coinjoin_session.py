@@ -484,6 +484,29 @@ class CoinJoinSession:
         )
         return bindings == [expected]
 
+    def _decrypts_in_session(self, nick: str, body: str) -> str | None:
+        """Return the plaintext of a body encrypted for this maker session, else None."""
+        session = self.maker_sessions.get(nick)
+        if session is None or session.crypto is None:
+            return None
+        try:
+            return session.crypto.decrypt(body.split(" ")[0])
+        except Exception:
+            return None
+
+    def accepts_ioauth(self, nick: str, body: str) -> bool:
+        """Return whether a signed ``!ioauth`` body was encrypted for this session."""
+        return self._decrypts_in_session(nick, body) is not None
+
+    def accepts_sig(self, nick: str, body: str) -> bool:
+        """Return whether a signed ``!sig`` body was encrypted for this session.
+
+        ``!ioauth`` is encrypted with the same keys, but only a signature is a
+        single base64 token.
+        """
+        plaintext = self._decrypts_in_session(nick, body)
+        return plaintext is not None and len(plaintext.split()) == 1
+
     def process_pubkey_response(
         self, nick: str, response_data: str, connection_token: object | None = None
     ) -> bool:
@@ -918,6 +941,7 @@ class CoinJoinSession:
             expected_nicks=expected_nicks,
             expected_command="!ioauth",
             timeout=timeout,
+            accept_response=self.accepts_ioauth,
         )
 
         # Track failed makers for potential replacement, seeded with the makers
@@ -2275,6 +2299,7 @@ class CoinJoinSession:
             expected_command="!sig",
             timeout=timeout,
             expected_counts=expected_counts,
+            accept_response=self.accepts_sig,
         )
 
         # Deserialize transaction for signature verification
