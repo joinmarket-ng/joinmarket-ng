@@ -136,7 +136,7 @@ changing private transaction message sizes or signed-input lock policy:
 | --- | --- |
 | Directory pending handshakes | At most 128, or `max_peers` when smaller; separate from established capacity. At the cap, a new connection replaces the one the directory has waited on longest |
 | Public broadcast ingress | 32 KiB/s per connection generation, 256 KiB burst |
-| Public broadcast forwarding | 16 MiB/s across recipients, 64 MiB burst; a sender whose recent fan-out exceeds an equal share of the refill cannot use the lower half of the burst, which stays available to lighter senders |
+| Public broadcast forwarding | 16 MiB/s across recipients, 64 MiB burst; a sender whose recent fan-out exceeds an equal share of the refill cannot use the lower half of the burst, which stays available to lighter senders. That share shrinks for new connections while new connections together are sending a lot, so reconnecting does not reset the limit |
 | Tracked directory offers | 256 per connection generation; order IDs at most 64 characters |
 | Maker direct sockets | 256 across all identity generations; 60-second receive-idle and initial authentication deadlines; at the limit the oldest socket that does not carry an active CoinJoin session is closed to admit the newcomer |
 | Maker active sessions | 128; at the cap, an accepted new `!fill` may expire the oldest idle preauth session, never one with admitted handlers |

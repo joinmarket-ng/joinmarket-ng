@@ -4,6 +4,7 @@ Tests for message router, focusing on failed send cleanup and offer tracking.
 
 import asyncio
 import math
+from unittest.mock import AsyncMock
 
 import pytest
 from jmcore.models import MessageEnvelope, NetworkType, PeerInfo, PeerStatus
@@ -37,6 +38,12 @@ def sample_peers(registry):
         registry.register(peer)
         peers.append(peer)
     return peers
+
+
+class FakeClock:
+    def __init__(self, monkeypatch) -> None:
+        self.now = 1000.0
+        monkeypatch.setattr("time.monotonic", lambda: self.now)
 
 
 class TestMessageRouterFailedSendCleanup:
@@ -1041,6 +1048,35 @@ class TestPublicRoutingLimits:
         router.remove_peer_offers("peer1")
 
         assert {owner[0] for owner in router._public_fanout_rates} == {"peer2"}
+
+    @staticmethod
+    def _announce(router: MessageRouter, sender: str, size: int, recipients: int) -> bool:
+        return router._consume_public_outgoing((sender, "c"), size, recipients)
+
+    def test_reconnecting_senders_cannot_starve_others(self, registry, monkeypatch):
+        clock = FakeClock(monkeypatch)
+        router = MessageRouter(registry, AsyncMock())
+        for i in range(100):
+            assert self._announce(router, f"maker{i}", 300, 100)
+        clock.now += 61
+
+        accepted = 0
+        for second in range(120):
+            clock.now += 1
+            for i in range(6):
+                sender = f"churn{i}-{second}"
+                for _ in range(280):
+                    self._announce(router, sender, 1000, 100)
+                router.remove_peer_offers(sender, "c")
+            accepted += self._announce(router, f"maker{second % 100}", 300, 100)
+            accepted += self._announce(router, f"newmaker{second}", 300, 100)
+        # The first seconds pass before the reconnects stand out.
+        assert accepted >= 230
+
+    def test_all_makers_can_reannounce_after_directory_restart(self, registry, monkeypatch):
+        FakeClock(monkeypatch)
+        router = MessageRouter(registry, AsyncMock())
+        assert all(self._announce(router, f"maker{i}", 300, 300) for i in range(300) for _ in "ab")
 
     def test_fanout_rate_decays_with_time(self):
         rate = _FanoutRate(rate=600.0, updated_at=0.0)

@@ -34,6 +34,12 @@ _PUBLIC_OUTGOING_BURST_BYTES = 64 * 1024 * 1024
 # draw the shared bucket below this reserve, which stays available to light owners.
 _PUBLIC_OUTGOING_RESERVE_BYTES = _PUBLIC_OUTGOING_BURST_BYTES // 2
 _PUBLIC_FANOUT_RATE_WINDOW_SEC = 60.0
+# A new connection has no history, so a client that keeps reconnecting would always
+# look light. While new senders together are this busy, each gets a smaller share:
+# enough for a maker announcing its offers, too little to drain the reserve.
+_PUBLIC_NEW_SENDER_SEC = 60.0
+_PUBLIC_NEW_SENDERS_BYTES_PER_SEC = _PUBLIC_OUTGOING_BYTES_PER_SEC // 8
+_PUBLIC_NEW_SENDER_SHARE_DIVISOR = 8
 _MAX_OFFERS_PER_OWNER = 256
 _MAX_OFFER_ID_LENGTH = 64
 # Every handshaked peer may request the full peerlist. Concurrent requests
@@ -59,6 +65,7 @@ class _FanoutRate:
 
     rate: float
     updated_at: float
+    started_at: float = -math.inf
 
     def decayed(self, now: float) -> float:
         return self.rate * math.exp(-(now - self.updated_at) / _PUBLIC_FANOUT_RATE_WINDOW_SEC)
@@ -105,6 +112,7 @@ class MessageRouter:
         )
         self._public_outgoing_drop_count = 0
         self._public_fanout_rates: dict[tuple[str, str], _FanoutRate] = {}
+        self._new_senders_fanout = _FanoutRate(rate=0.0, updated_at=time.monotonic())
         # Private message outcomes since the last summary. Relays are logged at
         # DEBUG per message and summarized at INFO so a flood cannot grow the
         # log in proportion to its message rate.
@@ -318,15 +326,19 @@ class MessageRouter:
         now = time.monotonic()
         tracker = self._public_fanout_rates.get(owner)
         if tracker is None:
-            tracker = _FanoutRate(rate=0.0, updated_at=now)
+            tracker = _FanoutRate(rate=0.0, updated_at=now, started_at=now)
             self._public_fanout_rates[owner] = tracker
         senders = len(self._public_fanout_rates)
-        heavy = senders > 1 and (
-            tracker.decayed(now) > self._public_outgoing_bucket.refill_rate / senders
-        )
+        is_new = now - tracker.started_at < _PUBLIC_NEW_SENDER_SEC
+        share = self._public_outgoing_bucket.refill_rate / senders
+        if is_new and self._new_senders_fanout.decayed(now) > _PUBLIC_NEW_SENDERS_BYTES_PER_SEC:
+            share /= _PUBLIC_NEW_SENDER_SHARE_DIVISOR
+        heavy = senders > 1 and tracker.decayed(now) > share
         reserve = _PUBLIC_OUTGOING_RESERVE_BYTES if heavy else 0
         if self._public_outgoing_bucket.consume(cost, reserve=reserve):
             tracker.add(now, cost)
+            if is_new:
+                self._new_senders_fanout.add(now, cost)
             return True
 
         self._public_outgoing_drop_count += 1
