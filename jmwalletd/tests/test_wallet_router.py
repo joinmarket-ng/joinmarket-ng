@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from pathlib import Path
 from typing import Any
@@ -260,8 +261,58 @@ class TestListWallets:
         assert "a.jmdat" in wallets
         assert "b.jmdat" in wallets
 
+    def test_undecodable_file_name_is_skipped(
+        self, client: TestClient, daemon_state: DaemonState
+    ) -> None:
+        (daemon_state.wallets_dir / "a.jmdat").touch()
+        (daemon_state.wallets_dir / "x\udcff.jmdat").touch()
+        resp = client.get("/api/v1/wallet/all")
+        assert resp.status_code == 200
+        assert resp.json()["wallets"] == ["a.jmdat"]
+
 
 class TestWalletCreate:
+    @pytest.mark.parametrize("endpoint", ["create", "recover"])
+    def test_name_that_is_not_valid_unicode_is_rejected(
+        self, client: TestClient, daemon_state: DaemonState, endpoint: str
+    ) -> None:
+        resp = client.post(
+            f"/api/v1/wallet/{endpoint}",
+            content=json.dumps(
+                {
+                    "walletname": "x\udcff.jmdat",
+                    "password": "pw",
+                    "seedphrase": "abandon " * 11 + "about",
+                }
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 422
+        assert "valid Unicode" in resp.json()["detail"][0]["msg"]
+        assert list(daemon_state.wallets_dir.iterdir()) == []
+        assert daemon_state.wallet_loaded is False
+
+    @pytest.mark.parametrize("endpoint", ["create", "recover"])
+    def test_wallet_is_closed_when_no_token_can_be_issued(
+        self, client: TestClient, daemon_state: DaemonState, endpoint: str
+    ) -> None:
+        seedphrase = "abandon " * 11 + "about"
+        ws = MagicMock()
+        ws.backend.supports_tx_enumeration = False
+        with (
+            patch(
+                "jmwalletd.routers.wallet.create_wallet", AsyncMock(return_value=(ws, seedphrase))
+            ),
+            patch("jmwalletd.routers.wallet.recover_wallet", AsyncMock(return_value=ws)),
+            patch.object(daemon_state.token_authority, "issue", side_effect=RuntimeError("failed")),
+            pytest.raises(RuntimeError, match="failed"),
+        ):
+            client.post(
+                f"/api/v1/wallet/{endpoint}",
+                json={"walletname": "w.jmdat", "password": "pw", "seedphrase": seedphrase},
+            )
+        assert daemon_state.wallet_loaded is False
+
     @patch("jmwalletd.routers.wallet.create_wallet", new_callable=AsyncMock)
     def test_success(
         self, mock_create: AsyncMock, client: TestClient, daemon_state: DaemonState

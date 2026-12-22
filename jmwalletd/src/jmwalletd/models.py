@@ -11,10 +11,21 @@ from typing import Annotated, Literal
 from pydantic import AfterValidator, BaseModel, Field, SecretStr
 
 
+def is_utf8_encodable(value: str) -> bool:
+    """Return whether ``value`` can appear in a response or a token."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _validate_wallet_name(value: str) -> str:
     """Require a single filename so wallet paths cannot escape wallets/."""
     if not value or value in {".", ".."} or "/" in value or "\\" in value or "\x00" in value:
         raise ValueError("walletname must be a single non-empty filename")
+    if not is_utf8_encodable(value):
+        raise ValueError("walletname must be valid Unicode")
     return value
 
 

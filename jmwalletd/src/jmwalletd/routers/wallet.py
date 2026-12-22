@@ -7,7 +7,9 @@ wallet/{name}/unlock, wallet/{name}/changepassword, wallet/{name}/lock, token re
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
+from collections.abc import AsyncIterator
 from typing import Any
 
 import jwt as pyjwt
@@ -152,6 +154,20 @@ async def _require_tx_monitor_ready(state: DaemonState, *, lock_on_failure: bool
         if lock_on_failure:
             await state._lock_wallet()
         raise BackendNotReady("Transaction monitor baseline is not ready.")
+
+
+@contextlib.asynccontextmanager
+async def _lock_wallet_on_failure(state: DaemonState) -> AsyncIterator[None]:
+    """Close a newly opened wallet if its token cannot be handed out.
+
+    Without a token nobody could use or lock the wallet, and it would block
+    every other wallet until the daemon restarts.
+    """
+    try:
+        yield
+    except BaseException:
+        await state._lock_wallet()
+        raise
 
 
 async def _background_wallet_sync(state: DaemonState, walletname: str) -> None:
@@ -329,10 +345,10 @@ async def wallet_create(
 
         # A generated wallet has no pre-existing history to suppress, so monitoring
         # can become live without risking a readiness error after seed generation.
-        state.start_tx_monitor(baseline_existing=False)
-        await _require_tx_monitor_ready(state)
-
-        tokens = state.token_authority.issue(body.walletname)
+        async with _lock_wallet_on_failure(state):
+            state.start_tx_monitor(baseline_existing=False)
+            await _require_tx_monitor_ready(state)
+            tokens = state.token_authority.issue(body.walletname)
 
     return CreateWalletResponse(
         walletname=body.walletname,
@@ -385,22 +401,23 @@ async def wallet_recover(
         state.wallet_password = body.password
         state.wallet_bip39_passphrase = body.bip39_passphrase.get_secret_value()
 
-        state.start_tx_monitor()
-        try:
-            await _require_tx_monitor_ready(state, lock_on_failure=True)
-        except BackendNotReady:
-            # Recovery is a create operation. Remove the encrypted file so the
-            # caller can retry the same request after a transient backend outage.
+        async with _lock_wallet_on_failure(state):
+            state.start_tx_monitor()
             try:
-                wallet_path.unlink(missing_ok=True)
-            except OSError:
-                logger.error("Failed to roll back wallet recovery")
-                logger.bind(sensitive=True).exception(
-                    "Failed to roll back wallet recovery for {}", body.walletname
-                )
-            raise
+                await _require_tx_monitor_ready(state)
+            except BackendNotReady:
+                # Recovery is a create operation. Remove the encrypted file so the
+                # caller can retry the same request after a transient backend outage.
+                try:
+                    wallet_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.error("Failed to roll back wallet recovery")
+                    logger.bind(sensitive=True).exception(
+                        "Failed to roll back wallet recovery for {}", body.walletname
+                    )
+                raise
 
-        tokens = state.token_authority.issue(body.walletname)
+            tokens = state.token_authority.issue(body.walletname)
 
     return CreateWalletResponse(
         walletname=body.walletname,

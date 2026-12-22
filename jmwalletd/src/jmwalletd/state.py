@@ -27,6 +27,7 @@ from jmcore.tasks import spawn_task
 from jmwalletd.auth import JMTokenAuthority
 from jmwalletd.errors import WalletLifecycleQueueFull
 from jmwalletd.log_buffer import get_log_buffer
+from jmwalletd.models import is_utf8_encodable
 
 
 class CoinjoinState(enum.IntEnum):
@@ -231,7 +232,9 @@ class DaemonState:
     def list_wallets(self) -> list[str]:
         """List all .jmdat wallet files in the wallets directory."""
         d = self.wallets_dir
-        return sorted(f.name for f in d.iterdir() if f.suffix == ".jmdat")
+        return sorted(
+            f.name for f in d.iterdir() if f.suffix == ".jmdat" and is_utf8_encodable(f.name)
+        )
 
     async def lock_wallet(self) -> bool:
         """Serialize and lock the current wallet."""

@@ -10,6 +10,7 @@ Creates the ``FastAPI`` app with:
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -17,8 +18,10 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from loguru import logger
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -174,6 +177,16 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     # ------------------------------------------------------------------
     # Exception handlers.
     # ------------------------------------------------------------------
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(request: Request, exc: RequestValidationError) -> Response:
+        # The rejected input is echoed back and may not be encodable as UTF-8,
+        # so escape it instead of failing while reporting the error.
+        return Response(
+            content=json.dumps({"detail": jsonable_encoder(exc.errors())}),
+            status_code=422,
+            media_type="application/json",
+        )
+
     @app.exception_handler(JMWalletDaemonError)
     async def daemon_error_handler(request: Request, exc: JMWalletDaemonError) -> JSONResponse:
         headers: dict[str, str] = {}
