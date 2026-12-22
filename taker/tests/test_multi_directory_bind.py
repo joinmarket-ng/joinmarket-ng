@@ -120,6 +120,38 @@ async def test_fetch_orderbook_prefers_renewed_certificate_across_directories():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_bond", [True, False])
+async def test_fetch_orderbook_uses_reannounced_terms(with_bond: bool) -> None:
+    first = _offer(901_152)
+    if not with_bond:
+        first = first.model_copy(update={"fidelity_bond_data": None})
+    reannounced = first.model_copy(update={"txfee": 400, "fidelity_bond_data": None})
+    client = MagicMock()
+    client.fetch_orderbooks = AsyncMock(return_value=([first, reannounced], []))
+    mdc = _make_client(clients={"directory": client})
+
+    offers = await mdc.fetch_orderbook(max_wait=0, min_wait=0, quiet_period=0)
+
+    assert [offer.txfee for offer in offers] == [400]
+    assert offers[0].fidelity_bond_data == first.fidelity_bond_data
+
+
+@pytest.mark.asyncio
+async def test_fetch_orderbook_keeps_bonded_terms_over_another_directory() -> None:
+    bonded = _offer(901_152)
+    altered = bonded.model_copy(update={"txfee": 400, "fidelity_bond_data": None})
+    clients = {}
+    for name, offer in (("honest", bonded), ("hostile", altered)):
+        clients[name] = MagicMock()
+        clients[name].fetch_orderbooks = AsyncMock(return_value=([offer], []))
+    mdc = _make_client(clients=clients)
+
+    offers = await mdc.fetch_orderbook(max_wait=0, min_wait=0, quiet_period=0)
+
+    assert offers == [bonded]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("directory_order", [("positive", "renewed"), ("renewed", "positive")])
 async def test_fetch_orderbook_merges_positive_feature_evidence(
     directory_order: tuple[str, str],

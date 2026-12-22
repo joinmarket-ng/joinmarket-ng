@@ -82,6 +82,27 @@ class ChannelBinding:
         return self.channel_id == "direct"
 
 
+def _latest_offers(offers: list[Offer]) -> list[Offer]:
+    """Keep the last announced terms of each offer from one directory's messages.
+
+    A maker checks a transaction against its current offer, so a re-announcement
+    replaces the earlier reply. Public announcements may lack the bond proof sent
+    privately, so the proof with the latest certificate is carried over.
+    """
+    latest: dict[tuple[str, int], Offer] = {}
+    for offer in offers:
+        key = (offer.counterparty, offer.oid)
+        previous = latest.get(key)
+        if previous is not None and _cert_expiry(previous) > _cert_expiry(offer):
+            offer = offer.model_copy(update={"fidelity_bond_data": previous.fidelity_bond_data})
+        latest[key] = offer
+    return list(latest.values())
+
+
+def _cert_expiry(offer: Offer) -> int:
+    return (offer.fidelity_bond_data or {}).get("cert_expiry", -1)
+
+
 class MultiDirectoryClient(DirectoryClientPool):
     """
     Wrapper for managing multiple DirectoryClient connections.
@@ -676,13 +697,10 @@ class MultiDirectoryClient(DirectoryClientPool):
                 neutrino_compat_by_key[key] = (
                     neutrino_compat_by_key.get(key, False) or offer.neutrino_compat
                 )
+            for offer in _latest_offers(offers):
+                key = (offer.counterparty, offer.oid)
                 existing = offers_by_key.get(key)
-                if existing is None:
-                    offers_by_key[key] = offer
-                    continue
-                existing_expiry = (existing.fidelity_bond_data or {}).get("cert_expiry", -1)
-                new_expiry = (offer.fidelity_bond_data or {}).get("cert_expiry", -1)
-                if new_expiry > existing_expiry:
+                if existing is None or _cert_expiry(offer) > _cert_expiry(existing):
                     offers_by_key[key] = offer
 
         return [
