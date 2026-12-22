@@ -18,6 +18,7 @@ from jmcore.models import Offer
 from jmcore.notifications import get_notifier
 from jmcore.tasks import spawn_task
 from jmwallet.backends.base import BlockchainBackend
+from jmwallet.wallet.utxo_metadata import WalletMetadataError
 from loguru import logger
 
 from maker.config import MakerConfig
@@ -125,7 +126,7 @@ class BackgroundTasksMixin:
             except asyncio.CancelledError:
                 logger.debug("Periodic rescan task cancelled")
                 break
-            except ExpiredFidelityBondCertificateError as e:
+            except (ExpiredFidelityBondCertificateError, WalletMetadataError) as e:
                 self._abort_for_fatal_error(e)
                 break
             except Exception as e:
@@ -807,7 +808,7 @@ class BackgroundTasksMixin:
             await asyncio.sleep(2)
             logger.debug("Performing deferred wallet resync after CoinJoin...")
             await self._resync_wallet_and_update_offers()
-        except ExpiredFidelityBondCertificateError as e:
+        except (ExpiredFidelityBondCertificateError, WalletMetadataError) as e:
             self._abort_for_fatal_error(e)
         except Exception as e:
             logger.error("Error in deferred wallet resync")

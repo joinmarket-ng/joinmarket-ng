@@ -33,6 +33,7 @@ from jmwallet.wallet.utxo_metadata import (
     DEFAULT_COINJOIN_LOCK_TTL,
     AddressReservationError,
     UTXOMetadataStore,
+    WalletMetadataError,
     load_metadata_store,
 )
 
@@ -604,12 +605,16 @@ class WalletService(
             raise TransactionSigningError("Each generated output must appear exactly once")
 
         funded_addresses = set(self.addresses_with_history)
+        metadata_error: WalletMetadataError | None = None
         if self.metadata_store is not None:
             funded_addresses.update(self.metadata_store.get_used_addresses())
-            # Read a detached snapshot: load() clears live reservations and other
-            # metadata even on read failure. Keep all previously known positives.
+            # Read a detached snapshot: load() replaces live reservations and other
+            # metadata. Keep all previously known positives.
             snapshot = UTXOMetadataStore(self.metadata_store.path)
-            snapshot.load()
+            try:
+                snapshot.load()
+            except WalletMetadataError as exc:
+                metadata_error = exc
             funded_addresses.update(snapshot.get_used_addresses())
         funded_scripts: set[bytes] = set()
         for utxos in self.utxo_cache.values():
@@ -623,6 +628,10 @@ class WalletService(
                 raise TransactionSigningError(
                     "Refusing to sign: a generated output has known funding history"
                 )
+        if metadata_error is not None:
+            raise TransactionSigningError(
+                "Refusing to sign: address history could not be read"
+            ) from metadata_error
 
     def get_key_for_address(self, address: str) -> HDKey | None:
         """Get HD key for a known address"""
@@ -1268,8 +1277,14 @@ class WalletService(
         if self.metadata_store is None:
             return
 
-        # Re-read from disk to pick up changes from other processes
-        self.metadata_store.load()
+        # Re-read from disk to pick up changes from other processes. The cache may
+        # already hold fresh UTXOs, so mark them from the last good state before
+        # reporting a failed read; otherwise frozen coins would look spendable.
+        load_error: WalletMetadataError | None = None
+        try:
+            self.metadata_store.load()
+        except WalletMetadataError as exc:
+            load_error = exc
 
         frozen_outpoints = self.metadata_store.get_frozen_outpoints()
         coinjoin_output_outpoints = self.metadata_store.get_coinjoin_output_outpoints()
@@ -1289,6 +1304,8 @@ class WalletService(
 
         if frozen_count > 0:
             logger.debug(f"Applied frozen state to {frozen_count} UTXO(s)")
+        if load_error is not None:
+            raise load_error
 
     def freeze_utxo(self, outpoint: str) -> None:
         """Freeze a UTXO by outpoint (persisted to disk).

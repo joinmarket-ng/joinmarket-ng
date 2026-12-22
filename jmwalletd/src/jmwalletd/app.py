@@ -27,6 +27,8 @@ from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from jmcore.settings import get_settings
+from jmwallet.wallet.bond_registry import BondRegistryError
+from jmwallet.wallet.utxo_metadata import WalletMetadataError
 from jmwalletd.deps import get_daemon_state, set_daemon_state
 from jmwalletd.errors import (
     InsufficientScope,
@@ -185,6 +187,19 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             content=json.dumps({"detail": jsonable_encoder(exc.errors())}),
             status_code=422,
             media_type="application/json",
+        )
+
+    @app.exception_handler(WalletMetadataError)
+    @app.exception_handler(BondRegistryError)
+    async def damaged_wallet_data_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.error("Refused a request because a wallet data file cannot be read")
+        logger.bind(sensitive=True).error("{}", exc)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "message": "A wallet data file cannot be read, so it was left unchanged. "
+                "Check its permissions or restore a backup; see the daemon log."
+            },
         )
 
     @app.exception_handler(JMWalletDaemonError)

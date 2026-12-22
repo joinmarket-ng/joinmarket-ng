@@ -16,7 +16,7 @@ from jmwallet.wallet.models import UTXOInfo
 from jmwallet.wallet.service import WalletService
 from jmwallet.wallet.signing import TransactionSigningError
 from jmwallet.wallet.spend import DirectTxOutput, build_and_sign_direct_tx, prepare_direct_send
-from jmwallet.wallet.utxo_metadata import UTXOMetadataStore
+from jmwallet.wallet.utxo_metadata import UTXOMetadataStore, WalletMetadataError
 
 
 @pytest.fixture
@@ -116,6 +116,29 @@ def test_failed_refresh_retains_positive_evidence(
         with pytest.raises(TransactionSigningError, match="known funding history"):
             output_wallet.validate_generated_outputs(_tx([script]), [script])
     assert address in store.get_used_addresses()
+
+
+def test_unreadable_history_rejects_unknown_output(output_wallet: WalletService) -> None:
+    script = address_to_scriptpubkey(output_wallet.get_address(0, 1, 0))
+    with patch(
+        "jmwallet.wallet.utxo_metadata.read_sensitive_file", side_effect=OSError("unavailable")
+    ):
+        with pytest.raises(TransactionSigningError, match="could not be read"):
+            output_wallet.validate_generated_outputs(_tx([script]), [script])
+
+
+def test_failed_reload_keeps_refreshed_coins_frozen(output_wallet: WalletService) -> None:
+    utxo = _utxo(output_wallet, output_wallet.get_address(0, 0, 0))
+    output_wallet.utxo_cache = {0: [utxo]}
+    output_wallet.freeze_utxo(utxo.outpoint)
+    refreshed = _utxo(output_wallet, utxo.address)
+    output_wallet.utxo_cache = {0: [refreshed]}
+    with patch(
+        "jmwallet.wallet.utxo_metadata.read_sensitive_file", side_effect=OSError("unavailable")
+    ):
+        with pytest.raises(WalletMetadataError):
+            output_wallet._apply_frozen_state()
+    assert refreshed.frozen
 
 
 def test_reservations_and_pending_history_allow_unbroadcast_retry(

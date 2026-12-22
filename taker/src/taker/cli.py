@@ -22,6 +22,7 @@ from jmcore.paths import remove_nick_state, write_nick_state
 from jmcore.settings import JoinMarketSettings, ensure_config_file
 from jmcore.tasks import run_async
 from jmwallet.wallet.service import WalletService
+from jmwallet.wallet.utxo_metadata import WalletMetadataError
 from loguru import logger
 
 from taker.config import (
@@ -439,7 +440,7 @@ def coinjoin(
                 chosen_makers=chosen_makers,
             )
         )
-    except CommitmentHistoryError as exc:
+    except (CommitmentHistoryError, WalletMetadataError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1)
     except RuntimeError as e:

@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 import jmwalletd.wallet_ops as wallet_ops
+from jmwallet.wallet.utxo_metadata import WalletMetadataError
 from jmwalletd.app import create_app
 from jmwalletd.deps import get_daemon_state, set_daemon_state
 from jmwalletd.errors import (
@@ -584,6 +585,26 @@ class TestWalletUnlock:
         assert state._wallet_generation == active_generation
         assert state._wallet_sync_task is active_sync_task
         state.token_authority.verify_access(tokens.token)
+
+    def test_unreadable_metadata_is_not_a_wrong_password(
+        self, client: TestClient, daemon_state: DaemonState
+    ) -> None:
+        wallet_name = "damaged.jmdat"
+        (daemon_state.wallets_dir / wallet_name).touch()
+        error = WalletMetadataError("cannot read /secret/path")
+
+        with patch.object(
+            wallet_router, "open_wallet_with_mnemonic", new=AsyncMock(side_effect=error)
+        ):
+            response = client.post(
+                f"/api/v1/wallet/{wallet_name}/unlock", json={"password": "correct"}
+            )
+
+        assert response.status_code == 500
+        assert "left unchanged" in response.json()["message"]
+        assert "/secret/path" not in response.text
+        assert wallet_name not in daemon_state._unlock_failures
+        assert daemon_state.wallet_service is None
 
     async def test_unlock_backoff_grows_and_success_resets(self, daemon_state: DaemonState) -> None:
         wallet_name = "backoff.jmdat"

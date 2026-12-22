@@ -18,7 +18,9 @@ from jmcore.models import NetworkType, Offer, OfferType
 from jmcore.network import ONION_HOSTID, TCPConnection
 from jmcore.nick_auth import NickAuthMode
 from jmcore.protocol import JM_VERSION, MessageType, create_handshake_request
+from jmwallet.wallet.bond_registry import BondRegistryError
 from jmwallet.wallet.models import UTXOInfo
+from jmwallet.wallet.utxo_metadata import WalletMetadataError
 
 from maker.bot import MakerBot, _get_fidelity_bond_linkable_utxos
 from maker.coinjoin import CoinJoinState
@@ -1439,6 +1441,18 @@ class TestWalletRescanAndOfferUpdate:
         maker_bot.offer_manager.create_offers.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_start_refuses_damaged_bond_registry(self, maker_bot, mock_wallet, tmp_path):
+        maker_bot.config.data_dir = tmp_path
+        mock_wallet.data_dir = tmp_path
+        mock_wallet.wallet_fingerprint = "deadbeef"
+        (tmp_path / "fidelity_bonds_deadbeef.json").write_text("{broken")
+
+        with pytest.raises(BondRegistryError):
+            await maker_bot.start()
+
+        mock_wallet.sync_all.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_start_filters_registry_bonds_by_wallet_network(
         self,
         maker_bot,
@@ -1482,8 +1496,14 @@ class TestWalletRescanAndOfferUpdate:
         )
 
     @pytest.mark.asyncio
-    async def test_periodic_rescan_aborts_on_expired_certificate(self, maker_bot):
-        error = ExpiredFidelityBondCertificateError("renew the certificate")
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ExpiredFidelityBondCertificateError("renew the certificate"),
+            WalletMetadataError("unreadable"),
+        ],
+    )
+    async def test_periodic_rescan_aborts_on_fatal_error(self, maker_bot, error):
         maker_bot._resync_wallet_and_update_offers = AsyncMock(side_effect=error)
         maker_bot.running = True
         blocked_listener = asyncio.create_task(asyncio.Event().wait())
@@ -1498,8 +1518,14 @@ class TestWalletRescanAndOfferUpdate:
         assert blocked_listener.cancelled()
 
     @pytest.mark.asyncio
-    async def test_deferred_rescan_aborts_on_expired_certificate(self, maker_bot):
-        error = ExpiredFidelityBondCertificateError("renew the certificate")
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ExpiredFidelityBondCertificateError("renew the certificate"),
+            WalletMetadataError("unreadable"),
+        ],
+    )
+    async def test_deferred_rescan_aborts_on_fatal_error(self, maker_bot, error):
         maker_bot._resync_wallet_and_update_offers = AsyncMock(side_effect=error)
         maker_bot.running = True
         blocked_listener = asyncio.create_task(asyncio.Event().wait())

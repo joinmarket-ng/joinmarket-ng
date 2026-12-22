@@ -1086,6 +1086,7 @@ class MakerBot(BackgroundTasksMixin, ProtocolHandlersMixin, DirectConnectionMixi
                     resolved_data_dir,
                     self.wallet.wallet_fingerprint,
                     allow_legacy_fallback=False,
+                    fail_closed=True,
                 )
                 # Registry entries describe the Bitcoin address network. The
                 # protocol network can intentionally differ (reference clients

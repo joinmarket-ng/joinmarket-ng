@@ -31,6 +31,7 @@ from jmcore.settings import (
 from jmcore.tasks import run_async
 from jmcore.wallet_metadata import WalletIdentity, selected_identity
 from jmwallet.wallet.service import WalletService
+from jmwallet.wallet.utxo_metadata import WalletMetadataError
 from loguru import logger
 from pydantic import SecretStr
 
@@ -819,7 +820,11 @@ def start(
     logger.bind(sensitive=True).info(f"Tor SOCKS: {config.socks_host}:{config.socks_port}")
     logger.info(f"Directory servers: {len(config.directory_servers)} configured")
 
-    wallet = create_wallet_service(config)
+    try:
+        wallet = create_wallet_service(config)
+    except WalletMetadataError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1)
 
     def _publish_maker_nick(_old_nick: str, new_nick: str) -> None:
         write_nick_state(config.data_dir, "maker", new_nick)

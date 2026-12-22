@@ -100,6 +100,33 @@ DEFAULT_COINJOIN_LOCK_TTL = 600.0
 MAX_COINJOIN_LOCK_TTL = 31 * 24 * 60 * 60.0
 
 
+class WalletMetadataError(RuntimeError):
+    """The wallet metadata file exists but its contents cannot be read.
+
+    Never treated as "no metadata": frozen coins would look spendable, used
+    addresses would look new, and the next save would make the loss permanent.
+    """
+
+
+def _read_metadata_text(path: Path) -> str | None:
+    """Return the file contents, or ``None`` only when there is no file."""
+    try:
+        return read_sensitive_file(path).decode("utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise WalletMetadataError(
+            f"Cannot read wallet metadata {path}: {exc}. It holds frozen coins and used "
+            "addresses, so the wallet will not run without it. Check the owner and "
+            "permissions of the file; it was not changed."
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise WalletMetadataError(
+            f"Wallet metadata {path} is damaged: {exc}. Restore it from a backup; "
+            "it was not changed."
+        ) from exc
+
+
 class AddressReservationError(Exception):
     """Raised when an address reservation cannot be durably persisted."""
 
@@ -395,6 +422,8 @@ class UTXOMetadataStore:
         foreign_addr_lines: Verbatim BIP-329 ``addr`` records written by
             other tools (Sparrow user labels, etc.). Preserved on save so we
             do not silently drop interoperable metadata we did not create.
+        unparsed_lines: Lines we could not interpret, written back unchanged so
+            a save never deletes something the user may still repair.
     """
 
     path: Path
@@ -403,27 +432,29 @@ class UTXOMetadataStore:
     reserved_records: dict[str, ReservedAddressRecord] = field(default_factory=dict)
     funded_addresses: set[str] = field(default_factory=set)
     foreign_addr_lines: list[dict[str, str | bool]] = field(default_factory=list)
+    unparsed_lines: list[str] = field(default_factory=list)
 
     def load(self) -> None:
         """Load metadata from disk.
 
-        Gracefully handles missing files, empty files, and malformed lines.
-        Lines that cannot be parsed are logged and skipped.
+        Only a missing file means "no metadata". Lines that cannot be parsed
+        are logged, skipped, and kept for the next save.
+
+        Raises:
+            WalletMetadataError: If the file cannot be read. The state from the
+                last successful load is kept.
         """
+        text = _read_metadata_text(self.path)
+
         self.records.clear()
         self.address_records.clear()
         self.reserved_records.clear()
         self.funded_addresses.clear()
         self.foreign_addr_lines.clear()
+        self.unparsed_lines.clear()
 
-        if not self.path.exists():
+        if text is None:
             logger.debug(f"No wallet metadata file at {self.path}")
-            return
-
-        try:
-            text = read_sensitive_file(self.path).decode("utf-8")
-        except OSError as e:
-            logger.error(f"Failed to read wallet metadata: {e}")
             return
 
         for line_no, line in enumerate(text.splitlines(), start=1):
@@ -434,13 +465,21 @@ class UTXOMetadataStore:
                 data = json.loads(line)
             except json.JSONDecodeError as e:
                 logger.warning(f"Malformed JSON at {self.path}:{line_no}: {e}")
+                self.unparsed_lines.append(line)
+                continue
+            if not isinstance(data, dict):
+                logger.warning(f"Unexpected value at {self.path}:{line_no}")
+                self.unparsed_lines.append(line)
                 continue
 
-            record_type = data.get("type") if isinstance(data, dict) else None
+            understood = True
+            record_type = data.get("type")
             if record_type == "output":
                 record = OutputRecord.from_dict(data)
                 if record is not None:
                     self.records[record.ref] = record
+                else:
+                    understood = False
             elif record_type == "addr":
                 # Only our ``jm:used`` labels count as used-address markers.
                 # Foreign addr records (Sparrow address-book labels etc.) are
@@ -450,22 +489,29 @@ class UTXOMetadataStore:
                     rec = AddressRecord.from_dict(data)
                     if rec is not None:
                         self.address_records[rec.ref] = rec
+                    else:
+                        understood = False
                 elif isinstance(label, str) and label.startswith(RESERVED_LABEL_PREFIX):
                     reserved = ReservedAddressRecord.from_dict(data)
                     if reserved is not None:
                         self.reserved_records[reserved.ref] = reserved
+                    else:
+                        understood = False
                 elif isinstance(label, str) and label.startswith(FUNDED_LABEL_PREFIX):
                     ref = data.get("ref")
                     if isinstance(ref, str) and ref:
                         self.funded_addresses.add(ref)
+                    else:
+                        understood = False
                 else:
-                    if isinstance(data, dict):
-                        self.foreign_addr_lines.append(data)
+                    self.foreign_addr_lines.append(data)
             else:
                 # BIP-329 says ignore unknown types -- but preserve them so we
                 # do not silently drop interoperable data.
-                if isinstance(data, dict):
-                    self.foreign_addr_lines.append(data)
+                self.foreign_addr_lines.append(data)
+            if not understood:
+                logger.warning(f"Invalid {record_type} record at {self.path}:{line_no}")
+                self.unparsed_lines.append(line)
 
         frozen_count = sum(1 for r in self.records.values() if r.is_frozen)
         if self.records or self.address_records:
@@ -511,6 +557,7 @@ class UTXOMetadataStore:
             and not reserved_records_to_write
             and not funded_addresses_to_write
             and not self.foreign_addr_lines
+            and not self.unparsed_lines
         ):
             if self.path.exists():
                 try:
@@ -540,6 +587,7 @@ class UTXOMetadataStore:
             key=lambda d: (str(d.get("type", "")), str(d.get("ref", ""))),
         ):
             lines.append(json.dumps(foreign, separators=(",", ":")))
+        lines.extend(self.unparsed_lines)
 
         try:
             atomic_write_sensitive_file(self.path, ("\n".join(lines) + "\n").encode("utf-8"))
@@ -1268,6 +1316,9 @@ def load_metadata_store(
 
     Returns:
         Loaded UTXOMetadataStore instance.
+
+    Raises:
+        WalletMetadataError: If existing metadata cannot be read or migrated.
     """
     from jmcore.paths import get_wallet_metadata_path
 
@@ -1311,19 +1362,17 @@ def _migrate_shared_metadata(
     - The shared file is left in place so other wallets opened later in
       the same data dir can run their own migration.
 
-    Best-effort; logs and returns on failure rather than blocking startup.
+    Raises:
+        WalletMetadataError: If the shared file cannot be read or the copy
+            cannot be written. Continuing would create an empty per-wallet file
+            on the next save, after which the migration never runs again.
     """
     owned: set[str] | None = None
     if owned_addresses is not None:
         owned = {addr for addr in owned_addresses if addr}
 
-    try:
-        text = read_sensitive_file(shared_path).decode("utf-8")
-    except OSError as exc:
-        logger.warning(
-            f"Could not read legacy shared metadata {shared_path} for "
-            f"migration into {per_wallet_path.name}: {exc}"
-        )
+    text = _read_metadata_text(shared_path)
+    if text is None:
         return
 
     kept_lines: list[str] = []
@@ -1380,8 +1429,9 @@ def _migrate_shared_metadata(
             ("\n".join(kept_lines) + "\n").encode("utf-8"),
         )
     except OSError as exc:
-        logger.warning(f"Could not write migrated metadata to {per_wallet_path}: {exc}")
-        return
+        raise WalletMetadataError(
+            f"Could not copy wallet metadata from {shared_path} to {per_wallet_path}: {exc}"
+        ) from exc
 
     logger.info(
         f"Migrated {addr_kept} addr + {output_kept} output + "

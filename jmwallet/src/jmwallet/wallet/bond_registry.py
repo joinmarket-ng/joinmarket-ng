@@ -16,10 +16,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from loguru import logger
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 
 if TYPE_CHECKING:
     from jmwallet.wallet.bip32 import HDKey
+
+
+class BondRegistryError(ValueError):
+    """An existing bond registry file could not be read or validated."""
 
 
 class BondUtxo(BaseModel):
@@ -137,6 +141,8 @@ class BondRegistry(BaseModel):
 
     version: int = 1
     bonds: list[FidelityBondInfo] = []
+    # Set when this instance stands in for a file that could not be loaded.
+    _load_error: str | None = PrivateAttr(default=None)
 
     def add_bond(self, bond: FidelityBondInfo) -> None:
         """Add a new bond to the registry."""
@@ -352,10 +358,10 @@ def load_registry(
             wallet's registry (issue #492 regression). Wallet-aware
             migration via :func:`migrate_legacy_registry` is the only safe
             way to move legacy entries into a per-wallet file.
-        fail_closed: When ``True``, raise :class:`ValueError` instead of
+        fail_closed: When ``True``, raise :class:`BondRegistryError` instead of
             returning an empty registry if an existing target file is malformed.
-            Writers use this to avoid replacing a registry whose contents could
-            not be validated.
+            Without it the empty registry is only good for display:
+            :func:`save_registry` refuses to replace the damaged file with it.
 
     Behavior:
         If a per-wallet file is requested but does not exist and
@@ -391,10 +397,12 @@ def load_registry(
         return BondRegistry.model_validate(data)
     except Exception as e:
         logger.error(f"Failed to load bond registry: {e}")
+        message = f"Cannot load invalid bond registry {registry_path}: {e}"
         if fail_closed:
-            raise ValueError(f"Cannot load invalid bond registry {registry_path}: {e}") from e
-        # Return empty registry on error, but don't overwrite the file
-        return BondRegistry()
+            raise BondRegistryError(message) from e
+        registry = BondRegistry()
+        registry._load_error = message
+        return registry
 
 
 def save_registry(registry: BondRegistry, data_dir: Path, fingerprint: str | None = None) -> None:
@@ -407,7 +415,15 @@ def save_registry(registry: BondRegistry, data_dir: Path, fingerprint: str | Non
         fingerprint: Optional 8-char hex wallet fingerprint. When given the
             registry is written to the per-wallet
             ``fidelity_bonds_<fp>.json`` file.
+
+    Raises:
+        BondRegistryError: If ``registry`` stands in for a file that could not
+            be loaded. Saving it would erase every bond recorded there.
     """
+    if registry._load_error is not None:
+        raise BondRegistryError(
+            f"{registry._load_error}. Repair or restore the file first; it was not changed."
+        )
     registry_path = get_registry_path(data_dir, fingerprint)
     registry_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path: Path | None = None
