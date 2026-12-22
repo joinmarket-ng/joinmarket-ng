@@ -792,6 +792,42 @@ class TestStopPlan:
         finally:
             _clear_runner(state)
 
+    def test_taker_stop_stops_the_tumble_and_stays_busy_until_it_ends(
+        self,
+        app_with_wallet: TestClient,
+        auth_token: str,
+        plan_on_disk: Plan,
+    ) -> None:
+        state = get_daemon_state()
+        runner = _mark_runner_alive(state, plan_on_disk)
+        state.activate_coinjoin_state(CoinjoinState.TUMBLER_RUNNING)
+        try:
+            resp = app_with_wallet.get(
+                f"/api/v1/wallet/{WALLET}/taker/stop",
+                headers=_auth(auth_token),
+            )
+            assert resp.status_code == 202
+            runner.request_stop.assert_called_once_with()
+            runner.stop_and_wait.assert_awaited_once()
+
+            assert state.taker_running
+            maker = app_with_wallet.post(
+                f"/api/v1/wallet/{WALLET}/maker/start",
+                json={
+                    "txfee": "0",
+                    "cjfee_a": "0",
+                    "cjfee_r": "0.0001",
+                    "ordertype": "sw0reloffer",
+                    "minsize": "100000",
+                },
+                headers=_auth(auth_token),
+            )
+            assert maker.status_code == 401
+            assert "already running" in maker.json()["message"]
+        finally:
+            _clear_runner(state)
+            state.activate_coinjoin_state(CoinjoinState.NOT_RUNNING)
+
 
 # ----------------------------------------------------------------------------
 # DELETE /tumbler/plan

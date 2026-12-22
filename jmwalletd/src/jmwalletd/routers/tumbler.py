@@ -26,7 +26,6 @@ semantics stay in :mod:`tumbler`.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from typing import Any, cast
 
 from fastapi import APIRouter, Depends, Response
@@ -54,7 +53,6 @@ from tumbler.runner import RunnerContext, TumbleRunner
 
 from jmcore.paths import write_nick_state
 from jmcore.settings import get_settings
-from jmcore.tasks import spawn_task
 from jmwalletd.deps import (
     get_daemon_state,
     get_optional_token,
@@ -597,26 +595,7 @@ async def stop_plan(
     if not _runner_alive_for(state, walletname):
         raise ServiceNotStarted("No tumbler is running for this wallet.")
 
-    runner = state.tumble_runner
-    task = state.tumble_task
-    assert runner is not None and task is not None  # noqa: S101  -- invariant
-    # Keep stop responsive: signal cancellation and let the runner finish in
-    # the background. Waiting inline here can exceed client/read timeouts when
-    # the active phase is in network I/O.
-    runner.request_stop()
-
-    async def _finish_stop() -> None:
-        try:
-            await runner.stop_and_wait(task)
-        except Exception:
-            logger.error("Error while stopping tumbler runner")
-            logger.bind(sensitive=True).exception("Error while stopping tumbler runner")
-            if not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
-
-    spawn_task(_finish_stop())
+    state.request_tumble_stop()
     return JSONResponse(content={}, status_code=202)
 
 

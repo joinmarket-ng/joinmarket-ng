@@ -352,6 +352,9 @@ async def stop_coinjoin(
     if not state.taker_running:
         raise ServiceNotStarted()
 
+    if state.request_tumble_stop():
+        return JSONResponse(content={}, status_code=202)
+
     taker = state._taker_ref
     task = state._taker_task
     # Only stop the captured operation, never one installed during an await.

@@ -23,6 +23,7 @@ from loguru import logger
 
 from jmcore.paths import get_default_data_dir
 from jmcore.secure_files import ensure_private_directory
+from jmcore.tasks import spawn_task
 from jmwalletd.auth import JMTokenAuthority
 from jmwalletd.errors import WalletLifecycleQueueFull
 from jmwalletd.log_buffer import get_log_buffer
@@ -253,6 +254,34 @@ class DaemonState:
                 yield
         finally:
             self._wallet_lifecycle_operations -= 1
+
+    def request_tumble_stop(self) -> bool:
+        """Signal a running tumble to stop and finish the teardown in the background.
+
+        The runner clears the shared state itself once it has really ended, so
+        no other service can start while it is still tearing down.
+
+        Returns whether a tumble was running.
+        """
+        runner = self.tumble_runner
+        task = self.tumble_task
+        if runner is None or task is None or task.done():
+            return False
+        runner.request_stop()
+
+        async def _finish_stop() -> None:
+            try:
+                await runner.stop_and_wait(task)
+            except Exception:
+                logger.error("Error while stopping tumbler runner")
+                logger.bind(sensitive=True).exception("Error while stopping tumbler runner")
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+
+        spawn_task(_finish_stop())
+        return True
 
     async def _lock_wallet(self) -> bool:
         """Lock the current wallet, stopping any running maker/taker first.
