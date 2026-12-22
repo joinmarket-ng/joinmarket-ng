@@ -14,6 +14,7 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from jmcore.models import MessageEnvelope, NetworkType, PeerInfo, PeerStatus
+from jmcore.network import ConnectionError as PeerConnectionError
 from jmcore.network import ConnectionPool, TCPConnection
 from jmcore.nick_auth import (
     NickAuthChallenge,
@@ -72,7 +73,9 @@ class DirectoryServer:
 
         self.peer_registry = PeerRegistry(max_peers=settings.max_peers)
         self._pending_handshake_cap = min(settings.max_peers, _MAX_PENDING_HANDSHAKES)
-        self._pending_handshakes = 0
+        self._pending_handshakes: set[str] = set()
+        # Pending connections that owe us a message, longest wait first.
+        self._awaited_connections: dict[str, TCPConnection] = {}
         self._pending_handshake_rejections = 0
         self.connections = ConnectionPool(
             max_connections=settings.max_peers + self._pending_handshake_cap
@@ -260,7 +263,10 @@ class DirectoryServer:
         connection = TCPConnection(reader, writer, self.settings.max_message_size)
         peer_key: str | None = None
 
-        if self._pending_handshakes >= self._pending_handshake_cap:
+        if (
+            len(self._pending_handshakes) >= self._pending_handshake_cap
+            and not self._evict_longest_awaited_connection()
+        ):
             self._pending_handshake_rejections += 1
             if self._pending_handshake_rejections % 50 == 1:
                 logger.debug("Rejecting connection because pending handshake capacity is full")
@@ -269,14 +275,14 @@ class DirectoryServer:
             return
 
         # Reserve before the first await so concurrent callbacks cannot over-admit.
-        self._pending_handshakes += 1
+        self._pending_handshakes.add(conn_id)
 
         try:
             try:
                 self.connections.add(conn_id, connection)
                 peer_key = await self._perform_handshake(connection, conn_id)
             finally:
-                self._pending_handshakes -= 1
+                self._pending_handshakes.discard(conn_id)
             if not peer_key:
                 return
 
@@ -288,10 +294,33 @@ class DirectoryServer:
         finally:
             await self._cleanup_peer(connection, conn_id, peer_key)
 
+    def _evict_longest_awaited_connection(self) -> bool:
+        """Free one handshake slot held by a peer that is not talking to us.
+
+        Holding a slot costs a peer nothing, so refusing newcomers instead would
+        let a few idle sockets lock everyone out.
+        """
+        conn_id = next(iter(self._awaited_connections), None)
+        if conn_id is None:
+            return False
+        self._awaited_connections.pop(conn_id).abort()
+        self._pending_handshakes.discard(conn_id)
+        self.connections.remove(conn_id)
+        return True
+
+    async def _receive_while_pending(
+        self, connection: TCPConnection, conn_id: str, timeout: float
+    ) -> bytes:
+        self._awaited_connections[conn_id] = connection
+        try:
+            return await asyncio.wait_for(connection.receive(), timeout=timeout)
+        finally:
+            self._awaited_connections.pop(conn_id, None)
+
     async def _perform_handshake(self, connection: TCPConnection, conn_id: str) -> str | None:
         try:
             logger.bind(sensitive=True).trace(f"[{conn_id}] Waiting for handshake message...")
-            data = await asyncio.wait_for(connection.receive(), timeout=30.0)
+            data = await self._receive_while_pending(connection, conn_id, 30.0)
             logger.bind(sensitive=True).trace(f"[{conn_id}] Received {len(data)} handshake bytes")
 
             envelope = MessageEnvelope.from_bytes(
@@ -424,6 +453,9 @@ class DirectoryServer:
         except TimeoutError:
             logger.bind(sensitive=True).warning(f"[{conn_id}] Handshake timeout (30s)")
             return None
+        except PeerConnectionError as e:
+            logger.bind(sensitive=True).debug(f"[{conn_id}] Closed during handshake: {e}")
+            return None
         except Exception as e:
             logger.error("Peer handshake error")
             logger.bind(sensitive=True).error(f"[{conn_id}] Handshake error: {e}", exc_info=True)
@@ -456,10 +488,7 @@ class DirectoryServer:
         )
 
         try:
-            data = await asyncio.wait_for(
-                connection.receive(),
-                timeout=self.nick_auth_timeout,
-            )
+            data = await self._receive_while_pending(connection, conn_id, self.nick_auth_timeout)
         except TimeoutError:
             logger.bind(sensitive=True).info(f"[{conn_id}] Nick authentication timed out")
             await self._send_nick_auth_result(connection, "expired", safe=True)
