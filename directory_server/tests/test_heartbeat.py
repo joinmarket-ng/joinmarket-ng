@@ -157,6 +157,25 @@ class TestHeartbeatSweep:
         evict_cb.assert_any_await(key, "idle timeout", connection_id)
 
     @pytest.mark.anyio
+    async def test_failed_eviction_does_not_stop_the_sweep(
+        self,
+        registry: PeerRegistry,
+        manager: HeartbeatManager,
+        evict_cb: AsyncMock,
+        config: HeartbeatConfig,
+    ) -> None:
+        old_time = datetime.now(UTC) - timedelta(seconds=config.hard_evict_sec + 10)
+        keys = [
+            _register_and_handshake(registry, _make_peer(nick), last_seen=old_time)
+            for nick in ("first", "second")
+        ]
+        evict_cb.side_effect = RecursionError
+
+        await manager._sweep()
+
+        assert [call.args[0] for call in evict_cb.await_args_list] == keys
+
+    @pytest.mark.anyio
     async def test_hard_evict_clears_pong_pending(
         self,
         registry: PeerRegistry,

@@ -592,7 +592,7 @@ class DirectoryServer:
 
             was_visible = peer.status is PeerStatus.HANDSHAKED
             if was_visible:
-                disconnect_snapshot = peer.model_copy(deep=True)
+                disconnect_snapshot = peer.model_copy()
             self.peer_registry.update_status(peer_key, PeerStatus.DISCONNECTED, connection_id)
             self.peer_registry.unregister(peer_key, connection_id)
             self.message_router.remove_peer_offers(peer_key, connection_id)

@@ -79,6 +79,18 @@ class TestHandleSendFailed:
         assert server.peer_registry.get_by_nick(sample_peer.nick) is None
 
     @pytest.mark.anyio
+    async def test_cleanup_removes_peer_with_deeply_nested_features(self, server, sample_peer):
+        nested: list = []
+        for _ in range(5_000):
+            nested = [nested]
+        sample_peer.features = {"x": nested}
+        server.peer_registry.register(sample_peer)
+
+        await server._handle_send_failed(sample_peer.nick)
+
+        assert server.peer_registry.get_by_key(sample_peer.nick) is None
+
+    @pytest.mark.anyio
     async def test_handle_send_failed_handles_missing_peer(self, server):
         """_handle_send_failed should handle non-existent peer gracefully."""
         # Should not raise for non-existent peer

@@ -261,4 +261,8 @@ class HeartbeatManager:
         await self.send_callback(peer_key, data, connection_id)
 
     async def _call_evict(self, peer_key: str, reason: str, connection_id: str) -> None:
-        await self.evict_callback(peer_key, reason, connection_id)
+        try:
+            await self.evict_callback(peer_key, reason, connection_id)
+        except Exception as e:
+            logger.error("Heartbeat: failed to evict a peer")
+            logger.bind(sensitive=True).error(f"Heartbeat: failed to evict {peer_key}: {e!r}")

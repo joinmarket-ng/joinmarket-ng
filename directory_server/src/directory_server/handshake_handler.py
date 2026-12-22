@@ -94,6 +94,8 @@ class HandshakeHandler:
                 )
             except ValueError as exc:
                 raise HandshakeError(f"Invalid feature identifier: {exc}") from exc
+            if any(isinstance(value, (dict, list)) for value in features.values()):
+                raise HandshakeError("Invalid feature value")
 
             if app_name.lower() != "joinmarket":
                 raise HandshakeError(f"Invalid app name: {app_name}")
@@ -164,7 +166,7 @@ class HandshakeHandler:
 
             return (peer_info, response)
 
-        except (json.JSONDecodeError, KeyError, ValueError) as e:
+        except (json.JSONDecodeError, KeyError, ValueError, RecursionError) as e:
             logger.warning("Invalid handshake")
             logger.bind(sensitive=True).warning(f"Invalid handshake: {e}")
             raise HandshakeError(f"Invalid handshake format: {e}") from e

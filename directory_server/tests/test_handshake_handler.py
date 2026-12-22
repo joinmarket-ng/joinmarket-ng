@@ -327,6 +327,27 @@ def test_handshake_accepts_feature_set_at_limits(handler):
     assert response["accepted"] is True
 
 
+@pytest.mark.parametrize("value", [[], {}, [[[]]], {"nested": True}])
+def test_handshake_rejects_container_feature_values(handler, value):
+    with pytest.raises(HandshakeError, match="Invalid feature value"):
+        handler.process_handshake(_valid_handshake(features={"x": value}), "127.0.0.1:12345")
+
+
+def test_handshake_rejects_json_nested_beyond_the_parser_limit(handler):
+    depth = 200_000
+    nested = _valid_handshake(features={"x": 0}).replace(
+        '"x": 0', f'"x": {"[" * depth}{"]" * depth}'
+    )
+    with pytest.raises(HandshakeError):
+        handler.process_handshake(nested, "127.0.0.1:12345")
+
+
+@pytest.mark.parametrize("value", [True, False, None, 1, "v2"])
+def test_handshake_accepts_scalar_feature_values(handler, value):
+    peer, _ = handler.process_handshake(_valid_handshake(features={"x": value}), "127.0.0.1:12345")
+    assert peer.features == {"x": value}
+
+
 def test_handshake_accepts_safe_unknown_feature_identifier(handler):
     peer_info, response = handler.process_handshake(
         _valid_handshake(features={"future-feature.v1": True}), "127.0.0.1:12345"
