@@ -2,19 +2,28 @@ name: Fast-forward merge
 
 on:
   issue_comment:
-    types: [created, edited]
+    types: [created]
+
+permissions: {}
 
 jobs:
   fast-forward:
-    if: ${{ contains(github.event.comment.body, '/fast-forward') && github.event.issue.pull_request }}
+    if: ${{ startsWith(github.event.comment.body, '/fast-forward') && github.event.issue.pull_request }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
       issues: write
     steps:
-      - name: Fast-forward pull request
-        uses: sequoia-pgp/fast-forward@ea7628bedcb0b0b96e94383ada458d812fca4979 # v1.0.0
+      # Comment events check out the default branch, never pull request code.
+      - name: Checkout
+        uses: actions/checkout@v7
         with:
-          merge: true
-          comment: always
+          fetch-depth: 0
+      - name: Fast-forward to the commit named in the comment
+        run: .github/scripts/fast-forward.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          PR_NUMBER: ${{ github.event.issue.number }}
