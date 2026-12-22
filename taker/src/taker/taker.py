@@ -2336,6 +2336,7 @@ class Taker(TakerMonitoringMixin):
             expected_nicks=new_maker_nicks,
             expected_command="!pubkey",
             timeout=self.config.maker_timeout_sec,
+            accept_response=self._session.accepts_pubkey,
         )
 
         for nick in new_maker_nicks:

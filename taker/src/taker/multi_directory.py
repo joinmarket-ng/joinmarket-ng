@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -838,6 +839,7 @@ class MultiDirectoryClient(DirectoryClientPool):
         expected_command: str,
         timeout: float = 60.0,
         expected_counts: dict[str, int] | None = None,
+        accept_response: Callable[[str, str], bool] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Wait for responses from multiple makers at once.
 
@@ -871,6 +873,10 @@ class MultiDirectoryClient(DirectoryClientPool):
             expected_command: Command to wait for (e.g., "!pubkey", "!sig")
             timeout: Maximum time to wait in seconds
             expected_counts: For !sig, dict of nick -> expected signature count
+            accept_response: Called with the nick and the signed body of each
+                expected response. A rejected one is skipped and the wait goes
+                on, because the signature does not cover the command and a relay
+                may present another message the maker signed.
         """
         # Track if this command expects multiple messages per maker
         accumulate_responses = expected_command == "!sig"
@@ -882,6 +888,7 @@ class MultiDirectoryClient(DirectoryClientPool):
         # For !sig accumulation: track seen data per nick to drop cross-directory
         # duplicates (the same signature relayed by multiple directory servers).
         seen_sig_data: dict[str, set[str]] = {}
+        rejected_nicks: set[str] = set()
         loop = asyncio.get_event_loop()
         start_time = loop.time()
         # Servers whose unexpected listen failures were already reported at warning
@@ -948,6 +955,16 @@ class MultiDirectoryClient(DirectoryClientPool):
                 return
 
             if command != expected_command.lstrip("!"):
+                return
+
+            if accept_response is not None and not accept_response(from_nick, _data):
+                level = "DEBUG" if from_nick in rejected_nicks else "WARNING"
+                rejected_nicks.add(from_nick)
+                logger.log(
+                    level,
+                    f"Ignoring {expected_command} from {from_nick} via {source}: "
+                    "it does not belong to this session",
+                )
                 return
 
             if not accumulate_responses:

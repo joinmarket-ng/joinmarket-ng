@@ -53,6 +53,8 @@ class MakerSession:
     # key-only body can be another signed message re-labelled, so it is not
     # trusted for !auth over a relayed channel (see BarePubkeyPolicy).
     pubkey_extended: bool = False
+    # The !fill body last sent to this maker, which its !pubkey must answer.
+    fill_request: str = ""
     fill_connection: object | None = Field(default=None, repr=False, exclude=True)
     pubkey_connection: object | None = Field(default=None, repr=False, exclude=True)
     # Communication channel used for this session (must be consistent throughout)

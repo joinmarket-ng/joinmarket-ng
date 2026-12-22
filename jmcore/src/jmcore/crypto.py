@@ -395,6 +395,18 @@ def nick_from_pubkey_hex(pubkey_hex: str, version: int = JM_VERSION) -> str:
     return f"J{version}{nick_pkh}"
 
 
+def compute_pubkey_binding(taker_nick: str, fill_request: str, maker_pubkey: str) -> str:
+    """Return the ``bind`` value tying a ``!pubkey`` reply to one ``!fill``.
+
+    A message signature covers neither its recipient nor the request it answers,
+    so a relay could present a maker's older reply as the current one, or hand a
+    maker the request meant for another. ``fill_request`` is the text
+    ``<oid> <amount> <taker_nacl_pubkey> <commitment>`` as the taker signed it.
+    """
+    transcript = f"jm-pubkey-bind-v1|{taker_nick}|{fill_request}|{maker_pubkey}"
+    return hashlib.sha256(transcript.encode()).hexdigest()
+
+
 def verify_signed_privmsg(
     from_nick: str, rest: str, hostid: str = "onion-network"
 ) -> tuple[bool, str, str]:

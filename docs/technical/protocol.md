@@ -76,7 +76,9 @@ Before connecting to any directory server, the taker syncs the wallet and verifi
 2. Selected makers respond with `!pubkey <nacl_pubkey_hex> [fields...]`
 3. From here, all messages are NaCl encrypted
 
-Fields after the key are separated by single ASCII spaces; a reply with any other whitespace or an empty field is invalid. joinmarket-ng makers always append `features=...`, while reference makers send the key alone. A key-only reply carries no field that only a `!pubkey` would contain, and its key is not confirmed until `!ioauth`.
+Fields after the key are separated by single ASCII spaces; a reply with any other whitespace or an empty field is invalid. joinmarket-ng makers always append `features=...` and `bind=<hex>`, while reference makers send the key alone. A key-only reply carries no field that only a `!pubkey` would contain, and its key is not confirmed until `!ioauth`.
+
+`bind` ties the reply to one request. It is the lowercase hex SHA256 of `jm-pubkey-bind-v1|<taker_nick>|<oid> <amount> <taker_nacl_pubkey> <commitment>|<maker_nacl_pubkey>`, where the middle part is the text of the four `!fill` fields as the taker signed them, including the commitment's `P` prefix. The maker's signature covers it, so a relay can neither alter nor remove it. A taker ignores a reply whose `bind` does not match its `!fill` and keeps waiting, which stops a directory from presenting an older reply as the current one. Replies without `bind` come from makers that predate it and are still accepted. Takers that predate it ignore the field, and directories never read it.
 
 The taker's `bare_pubkey_policy` controls how such makers are authenticated.
 `direct` (default) sends `!auth` only over a direct connection to a location

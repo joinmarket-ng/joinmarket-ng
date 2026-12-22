@@ -24,7 +24,7 @@ from jmcore.commitment_blacklist import (
     check_commitment,
     validate_commitment_hex,
 )
-from jmcore.crypto import NickIdentity, verify_signed_privmsg
+from jmcore.crypto import NickIdentity, compute_pubkey_binding, verify_signed_privmsg
 from jmcore.deduplication import MessageDeduplicator
 from jmcore.directory_client import DirectoryClient
 from jmcore.encryption import NaclError, init_pubkey
@@ -805,6 +805,9 @@ class ProtocolHandlersMixin:
                     )
                 )
 
+                response["bind"] = compute_pubkey_binding(
+                    taker_nick, " ".join(parts[1:5]), response["nacl_pubkey"]
+                )
                 await self._send_response(
                     taker_nick, "pubkey", response, generation_id=generation_id
                 )
@@ -1517,12 +1520,14 @@ class ProtocolHandlersMixin:
                 return
 
             if command == "pubkey":
-                # !pubkey <nacl_pubkey_hex> [features=<comma-separated>] - NOT encrypted
-                # Features are optional and backwards compatible with legacy takers
+                # !pubkey <nacl_pubkey_hex> [features=<comma-separated>] [bind=<hex>], plaintext
+                # Takers ignore fields they do not know, so both are backwards compatible
                 msg_content = data["nacl_pubkey"]
                 features = data.get("features", [])
                 if features:
                     msg_content += f" features={','.join(features)}"
+                if binding := data.get("bind"):
+                    msg_content += f" bind={binding}"
             else:
                 # Fallback to JSON for unknown commands
                 msg_content = json.dumps(data)

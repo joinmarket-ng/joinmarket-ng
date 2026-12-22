@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from jmcore.constants import DUST_THRESHOLD
+from jmcore.crypto import compute_pubkey_binding
+from jmcore.encryption import CryptoSession
 from jmcore.models import NetworkType, Offer, OfferType
 from loguru import logger
 
@@ -628,6 +630,25 @@ class TestMakerBotMultiOfferFill:
         call_kwargs = mock_session_class.call_args[1]
         assert call_kwargs["offer"].oid == 1
         assert call_kwargs["offer"].ordertype == OfferType.SW0_ABSOLUTE
+
+    @pytest.mark.asyncio
+    async def test_pubkey_reply_is_bound_to_the_request_as_the_taker_wrote_it(self, maker_bot):
+        """The taker checks ``bind`` against its own text, so parsing must not alter it."""
+        client = MagicMock()
+        client.send_private_message = AsyncMock()
+        request = f"1 200000 {CryptoSession().get_pubkey_hex()} P{'AB' * 32}"
+
+        with (
+            patch("maker.protocol_handlers.check_commitment", return_value=True),
+            patch.object(maker_bot, "_generation_clients", return_value={"dir:5222": client}),
+        ):
+            await maker_bot._handle_fill("J5Taker", f"fill {request} signingkey signature")
+
+        _, command, body = client.send_private_message.await_args.args
+        key, features, bind = body.split(" ")
+        assert command == "pubkey"
+        assert features == "features=neutrino_compat"
+        assert bind == f"bind={compute_pubkey_binding('J5Taker', request, key)}"
 
     @pytest.mark.asyncio
     async def test_fill_reserves_commitment_across_local_sessions(self, maker_bot):

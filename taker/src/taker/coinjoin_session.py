@@ -31,6 +31,7 @@ from jmcore.bitcoin import (
     pubkey_to_p2wpkh_script,
 )
 from jmcore.constants import BITCOIN_DUST_THRESHOLD, DUST_THRESHOLD
+from jmcore.crypto import compute_pubkey_binding
 from jmcore.encryption import CryptoSession
 from jmcore.fee_policy import (
     MinimumFeeRateExceedsCapError,
@@ -87,8 +88,10 @@ def parse_pubkey_fields(payload: str) -> list[str] | None:
     (for example a commitment a legacy maker echoed back) pose as an extended
     reply with a ``features=`` field.
     """
-    tokens = payload.split(" ")
-    fields = tokens[:-2]
+    return _parse_pubkey_body(payload.split(" ")[:-2])
+
+
+def _parse_pubkey_body(fields: list[str]) -> list[str] | None:
     if not fields or not _NACL_PUBKEY_RE.fullmatch(fields[0]):
         return None
     if any(not field or any(ch.isspace() for ch in field) for field in fields):
@@ -460,6 +463,27 @@ class CoinJoinSession:
             del self.maker_sessions[nick]
         return dropped
 
+    def accepts_pubkey(self, nick: str, body: str) -> bool:
+        """Return whether a signed ``!pubkey`` body can answer our ``!fill``.
+
+        A reply carrying ``bind`` fields must match this exact request. Makers
+        that predate the field send none and are still accepted; an upgraded
+        maker never signs a reply without it, so it cannot be downgraded.
+        """
+        fields = _parse_pubkey_body(body.split(" "))
+        if fields is None:
+            return False
+        bindings = [f.removeprefix("bind=") for f in fields[1:] if f.startswith("bind=")]
+        if not bindings:
+            return True
+        session = self.maker_sessions.get(nick)
+        if session is None or not session.fill_request:
+            return False
+        expected = compute_pubkey_binding(
+            self.directory_client.nick, session.fill_request, fields[0]
+        )
+        return bindings == [expected]
+
     def process_pubkey_response(
         self, nick: str, response_data: str, connection_token: object | None = None
     ) -> bool:
@@ -519,6 +543,7 @@ class CoinJoinSession:
 
     async def send_fill(self, nick: str, data: str) -> None:
         session = self.maker_sessions[nick]
+        session.fill_request = data
         peer = (
             self.directory_client.get_connected_peer(nick)
             if session.comm_channel == "direct"
@@ -648,6 +673,7 @@ class CoinJoinSession:
             expected_nicks=expected_nicks,
             expected_command="!pubkey",
             timeout=timeout,
+            accept_response=self.accepts_pubkey,
         )
 
         # Track failed makers and blacklist errors
