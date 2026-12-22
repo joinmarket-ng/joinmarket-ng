@@ -1147,9 +1147,14 @@ class TestMakerBotMultiOfferFill:
             await maker_bot._handle_fill(
                 "J5RepeatedTaker", f"fill 0 500000 taker_pk_hex P{'ae' * 32}"
             )
+            second_session = maker_bot.active_sessions[_session_key("J5RepeatedTaker")]
+            # A relay replays the first fill after the taker moved on.
+            await maker_bot._handle_fill(
+                "J5RepeatedTaker", f"fill 0 500000 taker_pk_hex P{'ad' * 32}"
+            )
 
-        assert mock_session_class.call_count == 2
-        assert maker_bot.active_sessions[_session_key("J5RepeatedTaker")] is not first_session
+        assert second_session is not first_session
+        assert maker_bot.active_sessions[_session_key("J5RepeatedTaker")] is second_session
         assert "ad" * 32 not in maker_bot._reserved_commitments
         assert "ae" * 32 in maker_bot._reserved_commitments
         first_session.release_input_locks.assert_called_once_with()

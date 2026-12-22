@@ -96,6 +96,7 @@ class MakerSession:
         self.generation_id = generation_id
         self.lock = asyncio.Lock()
         self.podle_outpoint: tuple[str, int] | None = None
+        self.superseded_commitments: frozenset[str] = frozenset()
         # This is deliberately independent of an event loop so sessions remain
         # safe to construct in synchronous tests and embedding contexts.
         self.deadline = time.monotonic() + inner.session_timeout_sec

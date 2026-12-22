@@ -770,9 +770,24 @@ class ProtocolHandlersMixin:
                             "session authentication already started"
                         )
                         return
+                    # A taker only moves on to unused commitments. Going back
+                    # to an earlier one is a relay replaying an old !fill,
+                    # which would swap out the key the taker is about to use.
+                    if commitment in previous_session.superseded_commitments:
+                        self._release_commitment_reservation(commitment)
+                        reservation_owned = False
+                        logger.warning(
+                            f"Ignoring repeated !fill from {taker_nick}: "
+                            "a later one already replaced it"
+                        )
+                        return
+                    previous_commitment = previous_session.commitment.hex()
+                    session.superseded_commitments = previous_session.superseded_commitments | {
+                        previous_commitment
+                    }
                     previous_session.release_input_locks()
                     self._release_podle_outpoint(previous_session)
-                    self._release_commitment_reservation(previous_session.commitment.hex())
+                    self._release_commitment_reservation(previous_commitment)
                 elif len(self.active_sessions) >= MAX_ACTIVE_MAKER_SESSIONS:
                     # Shedding a handler-free PUBKEY_SENT session cannot suspend
                     # in expiration cleanup. Keep the following install atomic,
