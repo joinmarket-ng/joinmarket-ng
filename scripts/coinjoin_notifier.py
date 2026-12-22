@@ -39,6 +39,7 @@ import json
 import logging
 import os
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -216,6 +217,21 @@ def create_notification_message(entry: dict[str, str]) -> tuple[str, str, int]:
     return title, message, priority
 
 
+def get_entry_id(entry: dict[str, str]) -> str:
+    """Identify an entry state regardless of the zone its timestamp is stored in.
+
+    Rows written with local time are converted to UTC when the wallet rewrites
+    the history file, which must not look like a new entry.
+    """
+    timestamp = entry.get("timestamp", "")
+    try:
+        timestamp = datetime.fromisoformat(timestamp).astimezone(UTC).isoformat()
+    except (ValueError, OverflowError, OSError):
+        pass
+    confirmations = int(entry.get("confirmations", 0) or 0)
+    return f"{entry.get('txid', '')}:{timestamp}:{confirmations}"
+
+
 def should_notify(entry: dict[str, str], seen_entries: set[str]) -> bool:
     """
     Determine if we should send a notification for this entry.
@@ -227,13 +243,11 @@ def should_notify(entry: dict[str, str], seen_entries: set[str]) -> bool:
     Returns:
         True if notification should be sent
     """
-    txid = entry.get("txid", "")
-    timestamp = entry.get("timestamp", "")
     success = entry.get("success", "True").lower() == "true"
     confirmations = int(entry.get("confirmations", 0) or 0)
 
     # Create unique identifier for this entry state
-    entry_id = f"{txid}:{timestamp}:{confirmations}"
+    entry_id = get_entry_id(entry)
 
     # Skip if already seen
     if entry_id in seen_entries:
@@ -373,11 +387,7 @@ def watch_history_file() -> None:
             with open(HISTORY_FILE, newline="", encoding="utf-8") as f:
                 reader = csv.DictReader(f)
                 for row in reader:
-                    txid = row.get("txid", "")
-                    timestamp = row.get("timestamp", "")
-                    confirmations = int(row.get("confirmations", 0) or 0)
-                    entry_id = f"{txid}:{timestamp}:{confirmations}"
-                    seen_entries.add(entry_id)
+                    seen_entries.add(get_entry_id(row))
             logger.info(f"Found {len(seen_entries)} existing entries")
         except Exception as e:
             logger.error(f"Error during initial scan: {e}")

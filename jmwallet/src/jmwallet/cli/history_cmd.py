@@ -15,6 +15,16 @@ from jmwallet.cli import app
 from jmwallet.cli._wallet_selection import resolve_wallet_fingerprint
 
 
+def _format_local_timestamp(value: str) -> str:
+    """Format a history timestamp in the local time zone for terminal output."""
+    from jmwallet.history import parse_history_timestamp
+
+    try:
+        return parse_history_timestamp(value).astimezone().strftime("%Y-%m-%dT%H:%M:%S")
+    except (ValueError, OverflowError, OSError):
+        return value[:19]
+
+
 @app.command()
 def history(
     limit: Annotated[int | None, typer.Option("--limit", "-n", help="Max entries to show")] = None,
@@ -248,8 +258,10 @@ def history(
             # Mark rows reconstructed from chain data (best-effort guesses).
             role_str = f"{entry.role}*" if entry.source == "onchain" else entry.role
 
+            timestamp = _format_local_timestamp(entry.timestamp)
+
             print(
-                f"{entry.timestamp[:19]:<20} {role_str:<8} {entry.transfer_amount:>12,} "
+                f"{timestamp:<20} {role_str:<8} {entry.transfer_amount:>12,} "
                 f"{peer_str:>6} {fee_str:>12} {txid_full:<64}{status}"
             )
 

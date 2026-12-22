@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import logging
+import time
 from contextlib import nullcontext
 from email.message import Message
 from pathlib import Path
@@ -51,6 +52,31 @@ def test_notification_falls_back_to_legacy_cj_amount() -> None:
     )
 
     assert "(777 sats)" in message
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires time.tzset")
+def test_rewriting_local_timestamp_as_utc_does_not_repeat_notification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notifier = _load_notifier()
+    local = {
+        "txid": "ab" * 32,
+        "timestamp": "2026-12-20T17:40:50",
+        "confirmations": "1",
+    }
+    rewritten = {**local, "timestamp": "2026-12-20T12:10:50+00:00"}
+    later = {**local, "timestamp": "2026-12-20T12:10:51+00:00"}
+
+    with monkeypatch.context() as patched:
+        patched.setenv("TZ", "Asia/Kolkata")
+        time.tzset()
+        seen = {notifier.get_entry_id(local)}
+        repeated = notifier.should_notify(rewritten, seen)
+        new = notifier.should_notify(later, seen)
+    time.tzset()
+
+    assert not repeated
+    assert new
 
 
 def test_gotify_notification_sends_token_in_header_and_payload() -> None:
