@@ -20,6 +20,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from jmwallet.history import append_history_entry, create_taker_history_entry
 from taker.podle_manager import CommitmentHistoryError
 
 from tumbler.builder import PlanBuilder, TumbleParameters
@@ -30,6 +31,7 @@ from tumbler.plan import (
     Plan,
     PlanStatus,
     TakerCoinjoinPhase,
+    reset_plan_for_resume,
 )
 from tumbler.runner import RunnerContext, TumbleRunner
 
@@ -167,6 +169,41 @@ class ExplodingTaker(FakeTaker):
         penalized_maker_keys: set[str] | None = None,
     ) -> str | None:
         raise RuntimeError("simulated failure")
+
+
+def _record_tx_sent(destination: str, data_dir: Path) -> None:
+    """Write the row the real taker stores right before it sends ``!tx``."""
+    append_history_entry(
+        create_taker_history_entry(
+            maker_nicks=["J5evil"],
+            cj_amount=1_000_000,
+            total_maker_fees=0,
+            mining_fee=0,
+            destination=destination,
+            change_address="",
+            source_mixdepth=0,
+            selected_utxos=[("aa" * 32, 0)],
+            txid="",
+        ),
+        data_dir=data_dir,
+    )
+
+
+class SilentMakerTaker(FakeTaker):
+    """Sends ``!tx`` for external destinations, then never gets all signatures."""
+
+    def __init__(self, phase: Any, data_dir: Path, observed: list[str]) -> None:
+        super().__init__(phase)
+        self.config = SimpleNamespace(taker_utxo_age=0, data_dir=data_dir)
+        self.observed = observed
+
+    async def do_coinjoin(self, amount: int, destination: str, **kwargs: Any) -> str | None:
+        self.observed.append(destination)
+        if self.phase.destination == "INTERNAL":
+            return f"txid-{self.phase.index}"
+        _record_tx_sent(destination, self.config.data_dir)
+        self.state = "failed"
+        return None
 
 
 class FakeMaker:
@@ -514,6 +551,76 @@ class TestRunnerRetry:
         # Both attempts targeted the external address; no INTERNAL swap.
         assert observed == [original_destination, original_destination]
         assert result.phases[target_index].destination == original_destination
+
+    @pytest.mark.parametrize("taker_dir", [".", "taker"])
+    async def test_retry_never_pays_a_destination_makers_saw(
+        self, tmp_path: Path, taker_dir: str
+    ) -> None:
+        plan = _plan(tmp_path, n_destinations=2)
+        first, last = (
+            p
+            for p in plan.phases
+            if isinstance(p, TakerCoinjoinPhase) and p.destination != "INTERNAL"
+        )
+        first_exit, last_exit = first.destination, last.destination
+        data_dir = tmp_path / taker_dir
+        data_dir.mkdir(exist_ok=True)
+        observed: list[str] = []
+
+        async def make_taker(phase: Any) -> FakeTaker:
+            if phase.index == last.index:
+                return FakeTaker(phase)
+            return SilentMakerTaker(phase, data_dir, observed)
+
+        result = await TumbleRunner(plan, _ctx(tmp_path, taker_factory=make_taker)).run()
+
+        assert result.status == PlanStatus.COMPLETED
+        assert observed.count(first_exit) == 1
+        assert result.phases[first.index].destination == "INTERNAL"
+        assert result.phases[first.index].attempt_count == 1
+        assert result.phases[last.index].destination == last_exit
+
+    async def test_final_sweep_stops_once_makers_saw_its_destination(self, tmp_path: Path) -> None:
+        plan = _plan(tmp_path)
+        exit_address = plan.phases[-1].destination  # type: ignore[union-attr]
+        observed: list[str] = []
+
+        async def make_taker(phase: Any) -> FakeTaker:
+            return SilentMakerTaker(phase, tmp_path, observed)
+
+        result = await TumbleRunner(plan, _ctx(tmp_path, taker_factory=make_taker)).run()
+        assert result.status == PlanStatus.FAILED
+        assert "new address" in (result.error or "")
+
+        resumed = load_plan("RunnerTest", tmp_path)
+        reset_plan_for_resume(resumed)
+        result = await TumbleRunner(resumed, _ctx(tmp_path, taker_factory=make_taker)).run()
+        assert result.status == PlanStatus.FAILED
+        assert "new address" in (result.error or "")
+        assert observed.count(exit_address) == 1
+
+    async def test_resume_avoids_destination_from_interrupted_round(self, tmp_path: Path) -> None:
+        plan = _plan(tmp_path, n_destinations=2)
+        target = next(
+            p
+            for p in plan.phases
+            if isinstance(p, TakerCoinjoinPhase) and p.destination != "INTERNAL"
+        )
+        exit_address = target.destination
+        # The process died after sending !tx, so no attempt was counted.
+        _record_tx_sent(exit_address, tmp_path)
+        takers: list[FakeTaker] = []
+
+        async def make_taker(phase: Any) -> FakeTaker:
+            takers.append(FakeTaker(phase))
+            return takers[-1]
+
+        result = await TumbleRunner(plan, _ctx(tmp_path, taker_factory=make_taker)).run()
+
+        assert result.status == PlanStatus.COMPLETED
+        paid = [t.do_coinjoin_kwargs["destination"] for t in takers if t.do_coinjoin_kwargs]
+        assert len(paid) == len(takers)
+        assert exit_address not in paid
 
     async def test_retry_keeps_counterparty_count_unchanged(self, tmp_path: Path) -> None:
         plan = _plan(tmp_path)
