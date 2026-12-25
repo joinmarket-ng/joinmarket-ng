@@ -200,6 +200,8 @@ def estimate_plan_costs(
     # caller already snapshotted balances at plan time; we just simulate the
     # builder's amount resolution to size each phase realistically.
     running = dict(balances)
+    # Wrap around at the same mixdepth as the plan builder.
+    mixdepth_count = max(balances, default=4) + 1
 
     for phase in plan.phases:
         wait = float(phase.wait_seconds)
@@ -282,7 +284,7 @@ def estimate_plan_costs(
             # sees the inflow. We don't model destination payouts; those
             # leave the wallet entirely.
             if destination == "INTERNAL":
-                next_md = (mixdepth + 1) % max(len(running) or 5, 5)
+                next_md = (mixdepth + 1) % mixdepth_count
                 running[next_md] = running.get(next_md, 0) + spent
 
         elif isinstance(phase, MakerSessionPhase):
