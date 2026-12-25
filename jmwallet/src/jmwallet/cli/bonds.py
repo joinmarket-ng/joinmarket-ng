@@ -141,6 +141,8 @@ def _list_bonds_offline(
     json_output: bool = False,
 ) -> None:
     """List bonds from the local registry without blockchain access."""
+    from jmcore.timenumber import format_locktime_date
+
     from jmwallet.wallet.bond_registry import get_registry_path, load_registry
 
     registry = load_registry(data_dir, fingerprint)
@@ -189,7 +191,7 @@ def _list_bonds_offline(
 
         value_str = f"{bond.value:,} sats" if bond.value else "-"
         print(
-            f"{bond.address:<64} {bond.locktime_human:<20} {status:<15} "
+            f"{bond.address:<64} {format_locktime_date(bond.locktime):<20} {status:<15} "
             f"{value_str:>15} {bond.index:>6}"
         )
         # Surface additional UTXOs locked at the same bond address. A bond is
@@ -281,7 +283,7 @@ def generate_bond_address(
     resolved_data_dir = data_dir if data_dir is not None else settings.get_data_dir()
 
     # Parse and validate locktime
-    from jmcore.timenumber import is_valid_locktime, parse_locktime_date
+    from jmcore.timenumber import format_locktime_date, is_valid_locktime, parse_locktime_date
 
     if locktime_date:
         try:
@@ -302,12 +304,11 @@ def generate_bond_address(
         from jmcore.timenumber import get_nearest_valid_locktime
 
         suggested = get_nearest_valid_locktime(locktime, round_up=True)
-        suggested_dt = datetime.fromtimestamp(suggested)
         logger.warning(
             f"Locktime {locktime} is not a valid fidelity bond locktime "
             f"(must be 1st of month at midnight UTC)"
         )
-        logger.info(f"Suggested locktime: {suggested} ({suggested_dt.strftime('%Y-%m-%d')})")
+        logger.info(f"Suggested locktime: {suggested} ({format_locktime_date(suggested)})")
         logger.info("Use --locktime-date YYYY-MM for correct format")
         raise typer.Exit(1)
 
@@ -348,7 +349,6 @@ def generate_bond_address(
     witness_script = mk_freeze_script(pubkey_hex, locktime)
     address = script_to_p2wsh_address(witness_script, resolved_network)
 
-    locktime_dt = datetime.fromtimestamp(locktime)
     disassembled = disassemble_script(witness_script)
 
     # Save to registry unless --no-save
@@ -387,7 +387,7 @@ def generate_bond_address(
     print("FIDELITY BOND ADDRESS")
     print("=" * 80)
     print(f"\nAddress:      {address}")
-    print(f"Locktime:     {locktime} ({locktime_dt.strftime('%Y-%m-%d %H:%M:%S')})")
+    print(f"Locktime:     {locktime} ({format_locktime_date(locktime)} UTC)")
     print(f"Timenumber:   {timenumber}")
     print(f"Network:      {resolved_network}")
     print(f"Path:         {path}")

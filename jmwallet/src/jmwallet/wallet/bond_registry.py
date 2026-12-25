@@ -11,7 +11,7 @@ import json
 import os
 import tempfile
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -528,7 +528,7 @@ def create_bond_info(
     Returns:
         FidelityBondInfo instance
     """
-    locktime_dt = datetime.fromtimestamp(locktime)
+    locktime_dt = datetime.fromtimestamp(locktime, tz=UTC)
     return FidelityBondInfo(
         address=address,
         locktime=locktime,

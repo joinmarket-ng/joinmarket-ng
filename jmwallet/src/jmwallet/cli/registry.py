@@ -68,6 +68,7 @@ def registry_show(
     settings = setup_cli(log_level, data_dir=data_dir, config_file=config_file)
 
     from jmcore.btc_script import disassemble_script
+    from jmcore.timenumber import format_locktime_date
 
     from jmwallet.cli._wallet_selection import resolve_wallet_fingerprint
     from jmwallet.wallet.bond_registry import (
@@ -121,7 +122,7 @@ def registry_show(
     print(f"Path:             {bond.path}")
     print(f"Public Key:       {bond.pubkey}")
     print()
-    print(f"Locktime:         {bond.locktime} ({bond.locktime_human})")
+    print(f"Locktime:         {bond.locktime} ({format_locktime_date(bond.locktime)} UTC)")
     if bond.is_expired:
         print("Status:           EXPIRED (can be spent)")
     else:

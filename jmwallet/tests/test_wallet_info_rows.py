@@ -9,8 +9,6 @@ legacy display), and the pipeline stages (filter/sort/group/summarize).
 
 from __future__ import annotations
 
-from datetime import datetime
-
 from jmwallet.wallet.constants import FIDELITY_BOND_BRANCH
 from jmwallet.wallet.models import AddressInfo, AddressStatus, UTXOInfo
 from jmwallet.wallet.rows import (
@@ -510,5 +508,4 @@ class TestSummaries:
 
     def test_fb_date_str_format(self) -> None:
         """YY-MM-DD keeps the fb-date column narrow."""
-        locktime = NOW + 86_400
-        assert fb_date_str(locktime) == datetime.fromtimestamp(locktime).strftime("%y-%m-%d")
+        assert fb_date_str(1735689600) == "25-01-01"
