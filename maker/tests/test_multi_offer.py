@@ -16,7 +16,7 @@ import pytest
 from jmcore.constants import DUST_THRESHOLD
 from jmcore.crypto import compute_pubkey_binding
 from jmcore.encryption import CryptoSession
-from jmcore.models import NetworkType, Offer, OfferType
+from jmcore.models import NetworkType, Offer, OfferType, calculate_cj_fee
 from loguru import logger
 
 from maker.bot import MakerBot
@@ -2518,7 +2518,7 @@ class TestDualOfferAutoSplit:
 
     @pytest.mark.asyncio
     async def test_seam_exact_with_txfee_deduction(self, wallet_10m):
-        """abs.maxsize stays at (or just below) the intersection with txfee_contribution > 0.
+        """Both offers net the maker the same at the seam with txfee_contribution > 0.
 
         When ``tx_fee_contribution`` is non-zero the effective ``max_available``
         inside ``_create_single_offer`` is ``max_balance - txfee``, which is
@@ -2526,6 +2526,10 @@ class TestDualOfferAutoSplit:
         guard ``max_available == max_size_override`` would silently miss the
         pin and let size_factor randomization scatter the seam.  The corrected
         guard ``max_size_override is not None`` must fire regardless.
+
+        The relative offer pays its txfee out of the CJ fee, so the seam has to
+        account for it: at ``abs_fee / rel_fee`` (1M sats here) the maker would
+        earn 1000 sats and contribute 5000.
         """
         cfg = MakerConfig(
             mnemonic="test " * 12,
@@ -2552,7 +2556,6 @@ class TestDualOfferAutoSplit:
                 ),
             ],
         )
-        intersection = 1_000_000  # unrandomized value, used only as upper bound
         for _ in range(30):
             manager = OfferManager(wallet_10m, cfg, "J5TestMaker")
             with patch("maker.offers.get_best_fidelity_bond", new=AsyncMock(return_value=None)):
@@ -2562,8 +2565,10 @@ class TestDualOfferAutoSplit:
             rel = next(o for o in offers if o.ordertype == OfferType.SW0_RELATIVE)
             # Seam must be contiguous (both sides pinned to the same value).
             assert abs_.maxsize == rel.minsize
-            # With txfee deduction the seam is at or below the nominal intersection.
-            assert abs_.maxsize <= intersection
+            seam = rel.minsize
+            for offer in offers:
+                net = calculate_cj_fee(offer.ordertype, offer.cjfee, seam) - offer.txfee
+                assert net == pytest.approx(1000, abs=1)
 
     @pytest.mark.asyncio
     async def test_outer_edges_are_randomized(self, wallet_10m):
