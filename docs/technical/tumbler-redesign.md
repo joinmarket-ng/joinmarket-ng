@@ -234,13 +234,15 @@ Current retry behavior is intentionally narrow:
 - The runner does not lower `counterparty_count` on retry. Maker selection,
   replacement, and any reduction to available offers are handled inside the
   taker against the live orderbook.
-- If the phase originally targeted an external destination, the destination is
-  rewritten to `"INTERNAL"`. The retry still happens at the same mixdepth and a
-  later phase is responsible for actually paying the external address. The
-  rewrite is skipped when no later pending taker phase spends from the mixdepth
-  the `INTERNAL` deposit would land in (notably the plan's final external
-  sweep): diverting there would strand the funds in the wallet and leave the
-  destination unpaid.
+- An external destination is kept as long as no maker has seen it. Once a round
+  fails after the taker sent `!tx`, a maker that withheld its signature knows
+  every output of that round, and paying the same address later would tell it
+  which output belongs to the taker. The destination is then rewritten to
+  `"INTERNAL"`: the funds leave through the remaining exits and the plan no
+  longer pays that address. If no later pending taker phase spends from the
+  mixdepth the `INTERNAL` deposit would land in (notably the plan's final
+  external sweep), the plan fails instead and asks for a new address. The
+  taker's transaction history decides this, so it also holds for resumed plans.
 - A configurable retry delay is applied before the next attempt. Confirmation-
   age style failures such as `No eligible UTXOs in mixdepth` and PoDLE age
   failures are surfaced through taker failure text so the operator can tell the

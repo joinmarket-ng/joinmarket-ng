@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 from jmcore.settings import get_settings
+from jmwallet.history import read_history
 from jmwallet.wallet.service import WalletService
 from loguru import logger
 from taker.orderbook import maker_nick_selection_key
@@ -58,6 +59,11 @@ _LOW_CONFIRMATION_HINTS = (
 # ``taker.eligibility.NO_ELIGIBLE_PREFIX``). Combined with a zero spendable
 # balance it identifies a phase that can never succeed and should be skipped.
 _UNFUNDED_HINT = "No eligible UTXOs in mixdepth"
+
+_SHOWN_DESTINATION_ERROR = (
+    "Makers saw this exit address in a CoinJoin that did not complete, so paying it now "
+    "would link it to your coins. Start a new plan with a new address."
+)
 
 
 def _accepts_maker_penalty(do_coinjoin: Callable[..., Any]) -> bool:
@@ -172,6 +178,8 @@ class TumbleRunner:
         self._stop_requested = asyncio.Event()
         self._active_taker: Any | None = None
         self._active_maker: Any | None = None
+        # The taker's data directory can differ from the plan's.
+        self._history_dir = ctx.data_dir
         # Public nickname and fidelity-bond identities in the previous
         # successful taker phase. The next phase probabilistically penalizes
         # them by 0.8 per avoidable overlap. Persisting only the preceding
@@ -441,8 +449,8 @@ class TumbleRunner:
         like insufficient confirmations on the source mixdepth.
 
         Retries preserve every sampled phase attribute, including its external
-        destination, so a failed attempt cannot silently remove a requested
-        exit from the persisted schedule.
+        destination unless makers already saw it (see
+        ``_avoid_shown_destination``).
         """
         if not isinstance(phase, TakerCoinjoinPhase):
             return False
@@ -457,6 +465,10 @@ class TumbleRunner:
                 phase.index,
                 phase.attempt_count + 1,
             )
+            return False
+
+        if not self._avoid_shown_destination(phase):
+            phase.error = _SHOWN_DESTINATION_ERROR
             return False
 
         phase.attempt_count += 1
@@ -488,6 +500,48 @@ class TumbleRunner:
                 )
             await self._wait_interruptibly(wait_seconds)
         return True
+
+    def _avoid_shown_destination(self, phase: TakerCoinjoinPhase) -> bool:
+        """Keep ``phase`` from paying an address makers saw in a failed round.
+
+        A maker that receives ``!tx`` and withholds ``!sig`` knows every output
+        of that round. Paying the same address later tells it which output is
+        ours. The taker records the destination before sending ``!tx``, so the
+        history also covers crashes and resumed plans.
+
+        The phase moves to ``INTERNAL`` when a later phase spends the deposit.
+        Returns ``False`` when it cannot continue without a new address.
+        """
+        destination = phase.destination
+        if destination == "INTERNAL" or not any(
+            entry.destination_address == destination and not entry.success
+            for entry in read_history(self._history_dir, role_filter="taker")
+        ):
+            return True
+        if not self._later_phase_spends_internal_deposit(phase):
+            return False
+        logger.warning(
+            "tumbler phase {}: makers saw its exit address in a failed CoinJoin; "
+            "sending to the next mixdepth instead",
+            phase.index,
+        )
+        logger.bind(sensitive=True).warning(
+            "tumbler phase {}: this plan will not pay {}; do not use that address again",
+            phase.index,
+            destination,
+        )
+        phase.destination = "INTERNAL"
+        return True
+
+    def _later_phase_spends_internal_deposit(self, phase: TakerCoinjoinPhase) -> bool:
+        next_mixdepth = (phase.mixdepth + 1) % self.ctx.wallet_service.mixdepth_count
+        return any(
+            isinstance(p, TakerCoinjoinPhase)
+            and p.index > phase.index
+            and p.status == PhaseStatus.PENDING
+            and p.mixdepth == next_mixdepth
+            for p in self.plan.phases
+        )
 
     # ------------------------------------------- skip unfunded (taker) ------
 
@@ -556,7 +610,11 @@ class TumbleRunner:
     async def _run_taker_phase(self, phase: TakerCoinjoinPhase) -> None:
         taker = await self.ctx.taker_factory(phase)
         self._active_taker = taker
+        taker_config = getattr(taker, "config", None)
+        self._history_dir = getattr(taker_config, "data_dir", self.ctx.data_dir)
         try:
+            if not self._avoid_shown_destination(phase):
+                raise TakerPhaseError(_SHOWN_DESTINATION_ERROR)
             await taker.start()
             destination = await self._resolve_destination(phase)
             amount = await self._resolve_amount(phase, taker)
