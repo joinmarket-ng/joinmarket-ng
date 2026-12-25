@@ -364,7 +364,7 @@ async def stop_coinjoin(
     # Only stop the captured operation, never one installed during an await.
     if taker is not None:
         try:
-            await taker.stop()
+            await taker.stop(close_wallet=False)
         except Exception:
             logger.error("Error stopping taker")
             logger.bind(sensitive=True).exception("Error stopping taker")

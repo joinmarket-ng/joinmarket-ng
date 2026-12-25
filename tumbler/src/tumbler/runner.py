@@ -373,16 +373,20 @@ class TumbleRunner:
                 grace_period,
             )
         except asyncio.CancelledError:
-            # The stop caller may disappear while shutdown is in progress.
-            # Cancel both child operations, briefly reap them, and persist a
-            # terminal state only when the actual runner has stopped.
-            teardown_task.cancel()
-            task.cancel()
-            cancel_timeout = max(min(grace_period, 5.0), 0.1)
-            await asyncio.wait({teardown_task, task}, timeout=cancel_timeout)
-            if task.done():
-                self._record_cancelled_plan()
-            raise
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                # The stop caller may disappear while shutdown is in progress.
+                # Cancel both child operations, briefly reap them, and persist a
+                # terminal state only when the actual runner has stopped.
+                teardown_task.cancel()
+                task.cancel()
+                cancel_timeout = max(min(grace_period, 5.0), 0.1)
+                await asyncio.wait({teardown_task, task}, timeout=cancel_timeout)
+                if task.done():
+                    self._record_cancelled_plan()
+                raise
+            # Otherwise the runner itself was cancelled, for example by another
+            # stop request. Reap it and normalize its plan below.
         except Exception:
             # The runner ended with an error. Normalize its plan below.
             pass
@@ -639,9 +643,15 @@ class TumbleRunner:
         taker_config = getattr(taker, "config", None)
         self._history_dir = getattr(taker_config, "data_dir", self.ctx.data_dir)
         try:
+            self._raise_if_stopped()
             if not self._avoid_shown_destination(phase):
                 raise TakerPhaseError(_SHOWN_DESTINATION_ERROR)
-            await taker.start()
+            try:
+                await taker.start()
+            except Exception:
+                self._raise_if_stopped()
+                raise
+            self._raise_if_stopped()
             destination = await self._resolve_destination(phase)
             amount = await self._resolve_amount(phase, taker)
             # ``Taker.do_coinjoin(amount, destination, mixdepth, counterparty_count)``
@@ -700,6 +710,10 @@ class TumbleRunner:
                     self._set_previous_phase_maker_keys(())
         finally:
             await self._teardown_taker()
+
+    def _raise_if_stopped(self) -> None:
+        if self._stop_requested.is_set():
+            raise _StopRequestedError()
 
     def _set_previous_phase_maker_keys(self, keys: Any) -> None:
         """Keep the in-memory selection penalty and persisted resume state aligned."""

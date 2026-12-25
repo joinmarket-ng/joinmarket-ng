@@ -280,6 +280,7 @@ class Taker(TakerMonitoringMixin):
 
         # Background task tracking
         self.running = False
+        self._stopped = False
         self._background_tasks: list[asyncio.Task[None]] = []
 
     async def _request_confirmation(
@@ -404,8 +405,17 @@ class Taker(TakerMonitoringMixin):
         This should be called after sync_wallet() and any fund validation.
         """
         # Connect to directory servers
+        if self._stopped:
+            raise RuntimeError("Taker was stopped")
         logger.info("Connecting to directory servers...")
-        connected = await self.directory_client.connect_all()
+        try:
+            connected = await self.directory_client.connect_all()
+        finally:
+            # stop() may have closed the client before these connections existed.
+            if self._stopped:
+                await self.directory_client.close_all()
+        if self._stopped:
+            raise RuntimeError("Taker was stopped")
         connection_result = self.directory_client.last_connection_result
 
         if connected == 0:
@@ -827,7 +837,7 @@ class Taker(TakerMonitoringMixin):
             excluded |= newly_rejected
 
     async def stop(self, *, close_wallet: bool = True) -> None:
-        """Stop the taker and close connections.
+        """Stop the taker and close connections. A stopped taker cannot connect again.
 
         Args:
             close_wallet: If ``True`` (the default), also close the wallet's
@@ -838,6 +848,7 @@ class Taker(TakerMonitoringMixin):
                 still-in-use wallet.
         """
         logger.info("Stopping taker...")
+        self._stopped = True
         self.running = False
 
         # Cancel all background tasks

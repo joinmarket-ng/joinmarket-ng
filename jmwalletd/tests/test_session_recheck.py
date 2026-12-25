@@ -505,7 +505,7 @@ async def test_stale_service_stop_cannot_cancel_replacement(
     running_state = CoinjoinState.MAKER_RUNNING if kind == "maker" else CoinjoinState.TAKER_RUNNING
     state.activate_coinjoin_state(running_state)
 
-    def switch() -> None:
+    def switch(**_kwargs: object) -> None:
         _replace_wallet(state)
         state.activate_coinjoin_state(running_state)
         setattr(state, f"_{kind}_ref", replacement_ref)

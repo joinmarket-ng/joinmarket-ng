@@ -1040,6 +1040,64 @@ class TestRunnerCancellation:
         assert task.done()
         assert load_plan("RunnerTest", tmp_path).status == PlanStatus.CANCELLED
 
+    async def test_second_stop_is_not_cancelled_by_the_first(self, tmp_path: Path) -> None:
+        plan = _plan(tmp_path)
+        started = asyncio.Event()
+
+        async def make_taker(phase: Any) -> FakeTaker:
+            t = FakeTaker(phase)
+
+            async def hang() -> None:
+                started.set()
+                await asyncio.sleep(3600)
+
+            t.start = hang  # type: ignore[method-assign]
+            return t
+
+        runner = TumbleRunner(plan, _ctx(tmp_path, taker_factory=make_taker))
+        task = asyncio.create_task(runner.run())
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+
+        first = asyncio.create_task(runner.stop_and_wait(task, grace_period=0.1))
+        second = await asyncio.wait_for(runner.stop_and_wait(task, grace_period=30.0), timeout=2.0)
+
+        assert second.status == PlanStatus.CANCELLED
+        assert (await first).status == PlanStatus.CANCELLED
+
+    async def test_stop_during_taker_start_ends_the_phase_without_a_coinjoin(
+        self, tmp_path: Path
+    ) -> None:
+        plan = _plan(tmp_path)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        coinjoins = 0
+
+        async def make_taker(phase: Any) -> FakeTaker:
+            t = FakeTaker(phase)
+
+            async def slow_start() -> None:
+                started.set()
+                await release.wait()
+
+            async def do_coinjoin(*args: Any, **kwargs: Any) -> str | None:
+                nonlocal coinjoins
+                coinjoins += 1
+                return None
+
+            t.start = slow_start  # type: ignore[method-assign]
+            t.do_coinjoin = do_coinjoin  # type: ignore[assignment]
+            return t
+
+        runner = TumbleRunner(plan, _ctx(tmp_path, taker_factory=make_taker))
+        task = asyncio.create_task(runner.run())
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        stop = asyncio.create_task(runner.stop_and_wait(task, grace_period=5.0))
+        await asyncio.sleep(0)
+        release.set()
+
+        assert (await asyncio.wait_for(stop, timeout=2.0)).status == PlanStatus.CANCELLED
+        assert coinjoins == 0
+
     async def test_cancelling_stop_persists_cancelled_after_runner_stops(
         self, tmp_path: Path
     ) -> None:

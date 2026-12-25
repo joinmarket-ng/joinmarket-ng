@@ -816,6 +816,11 @@ class TestStopCoinjoin:
             assert final["status"] == "cancelled"
             assert final["run_id"] == run_id
 
+        # The taker shares the open wallet, which must survive a stop.
+        assert mock_taker.stop.await_args_list
+        for stop_call in mock_taker.stop.await_args_list:
+            assert stop_call.kwargs == {"close_wallet": False}
+
         assert state.last_taker_status == "cancelled"
         assert state.last_taker_txid is None
 

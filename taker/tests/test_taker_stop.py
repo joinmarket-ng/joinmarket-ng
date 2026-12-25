@@ -67,3 +67,29 @@ async def test_stop_skips_wallet_close_when_opted_out(
     mock_wallet.close.assert_not_called()
     taker.directory_client.close_all.assert_awaited_once()
     assert taker.running is False
+
+
+@pytest.mark.asyncio
+async def test_stop_while_connecting_is_final(
+    mock_wallet: AsyncMock, mock_backend: AsyncMock, mock_config: MagicMock
+) -> None:
+    taker = Taker(mock_wallet, mock_backend, mock_config)
+    taker.directory_client = AsyncMock()
+
+    async def stopped_meanwhile() -> int:
+        await taker.stop(close_wallet=False)
+        taker.directory_client.close_all.reset_mock()
+        return 1
+
+    taker.directory_client.connect_all = AsyncMock(side_effect=stopped_meanwhile)
+
+    with pytest.raises(RuntimeError, match="stopped"):
+        await taker.connect()
+
+    taker.directory_client.close_all.assert_awaited_once()
+    assert taker.running is False
+    assert taker._background_tasks == []
+
+    with pytest.raises(RuntimeError, match="stopped"):
+        await taker.connect()
+    taker.directory_client.connect_all.assert_awaited_once()
