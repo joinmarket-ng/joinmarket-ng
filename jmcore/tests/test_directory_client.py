@@ -978,7 +978,6 @@ def test_update_offer_features_updates_cached_offers():
     This tests the fix for the race condition where offers are stored before
     peerlist response arrives with features.
     """
-    from jmcore.directory_client import OfferWithTimestamp
     from jmcore.models import Offer, OfferType
 
     client = DirectoryClient("host", 1234, "mainnet")
@@ -1016,9 +1015,9 @@ def test_update_offer_features_updates_cached_offers():
     )
 
     # Store offers in cache
-    client.offers[("maker1", 0)] = OfferWithTimestamp(offer=offer1, received_at=1.0)
-    client.offers[("maker1", 1)] = OfferWithTimestamp(offer=offer2, received_at=2.0)
-    client.offers[("maker2", 0)] = OfferWithTimestamp(offer=offer3, received_at=3.0)
+    client._store_offer(("maker1", 0), offer1)
+    client._store_offer(("maker1", 1), offer2)
+    client._store_offer(("maker2", 0), offer3)
 
     # Update features for maker1
     updated_count = client._update_offer_features(
@@ -1048,7 +1047,6 @@ def test_update_offer_features_no_matching_offers():
 
 def test_update_offer_features_only_sets_true_values():
     """Test that _update_offer_features only sets features with True values."""
-    from jmcore.directory_client import OfferWithTimestamp
     from jmcore.models import Offer, OfferType
 
     client = DirectoryClient("host", 1234, "mainnet")
@@ -1064,7 +1062,7 @@ def test_update_offer_features_only_sets_true_values():
         cjfee="0.001",
         features={"existing_feature": True},
     )
-    client.offers[("maker1", 0)] = OfferWithTimestamp(offer=offer, received_at=1.0)
+    client._store_offer(("maker1", 0), offer)
 
     # Update with mixed true/false features
     client._update_offer_features("maker1", {"neutrino_compat": True, "disabled_feature": False})
@@ -1123,7 +1121,6 @@ def test_peerlist_response_updates_cached_offer_features():
 
     This tests the full fix for the race condition bug.
     """
-    from jmcore.directory_client import OfferWithTimestamp
     from jmcore.models import Offer, OfferType
     from jmcore.protocol import FEATURE_NEUTRINO_COMPAT
 
@@ -1140,7 +1137,7 @@ def test_peerlist_response_updates_cached_offer_features():
         cjfee="0.0001",
         features={},  # Empty - offer stored before peerlist arrived
     )
-    client.offers[("J57wPBk1VfjSP5Te", 0)] = OfferWithTimestamp(offer=offer, received_at=1.0)
+    client._store_offer(("J57wPBk1VfjSP5Te", 0), offer)
 
     # Simulate peerlist response with features
     peerlist_str = f"J57wPBk1VfjSP5Te;maker.onion:62780;F:{FEATURE_NEUTRINO_COMPAT}"

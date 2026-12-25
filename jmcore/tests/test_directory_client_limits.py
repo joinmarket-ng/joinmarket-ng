@@ -279,8 +279,7 @@ def test_retained_state_limits_preserve_existing_updates(
     assert client._active_peers == {maker: "updated.onion:5222"}
     assert client.peer_features == {maker: {FEATURE_NEUTRINO_COMPAT: True}}
 
-    with pytest.raises(DirectoryClientError, match="offer cache limit"):
-        client._store_offer((other_maker, 0), _offer(other_maker, 0))
+    assert not client._store_offer((other_maker, 0), _offer(other_maker, 0))
     with pytest.raises(DirectoryClientError, match="peer feature cache limit"):
         client._merge_peer_features(other_maker, {})
     with pytest.raises(DirectoryClientError, match="peer feature limit"):
@@ -288,6 +287,19 @@ def test_retained_state_limits_preserve_existing_updates(
 
     assert set(client.offers) == {(maker, 0)}
     assert set(client.peer_features) == {maker}
+
+
+def test_full_offer_cache_accepts_new_offers_once_a_peer_leaves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("jmcore.directory_client.MAX_RETAINED_OFFERS", 1)
+    client = DirectoryClient("host", 1234, "mainnet")
+    maker, other_maker = VALID_MAKER_NICKS
+
+    assert client._store_offer((maker, 0), _offer(maker, 0))
+    assert not client._store_offer((other_maker, 0), _offer(other_maker, 0))
+    assert client.remove_offers_for_nick(maker) == 1
+    assert client._store_offer((other_maker, 0), _offer(other_maker, 0))
 
 
 def test_per_nick_offer_cap_ignores_excess_and_reclaims_capacity(

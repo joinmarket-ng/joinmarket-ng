@@ -374,7 +374,8 @@ class TestDirectoryClientStalenessCleanup:
             cjfee="0.001",
         )
         old_timestamp = time.time() - 2000  # 33+ minutes ago
-        client.offers[("J5stale", 0)] = OfferWithTimestamp(offer, old_timestamp)
+        client._store_offer(("J5stale", 0), offer)
+        client.offers[("J5stale", 0)].received_at = old_timestamp
 
         # Add a fresh offer
         fresh_offer = Offer(
@@ -420,8 +421,8 @@ class TestDirectoryClientStalenessCleanup:
         )
         bond_key = "stalebond:0"
         old_timestamp = time.time() - 2000  # 33+ minutes ago
-        client.offers[("J5stale", 0)] = OfferWithTimestamp(offer, old_timestamp, bond_key)
-        client._bond_to_offers[bond_key] = {("J5stale", 0)}
+        client._store_offer(("J5stale", 0), offer, bond_key)
+        client.offers[("J5stale", 0)].received_at = old_timestamp
 
         # Verify bond mapping exists
         assert bond_key in client._bond_to_offers

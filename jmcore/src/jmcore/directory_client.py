@@ -16,7 +16,6 @@ import contextlib
 import json
 import struct
 import time
-from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
@@ -309,7 +308,8 @@ class DirectoryClient:
         self.hostid = host
         # Offers indexed by (counterparty, oid) with timestamp metadata
         self.offers: dict[tuple[str, int], OfferWithTimestamp] = {}
-        self._offer_counts: Counter[str] = Counter()
+        self._offers_by_nick: dict[str, set[tuple[str, int]]] = {}
+        self._offer_limit_reported = False
         # Bonds indexed by outpoint, locktime, and UTXO public key claim.
         self.bonds: dict[str, FidelityBond] = {}
         # Reverse index: bond claim key -> set of (counterparty, oid) keys that use this bond
@@ -2156,16 +2156,21 @@ class DirectoryClient:
 
         if (
             old_offer_data is None
-            and self._offer_counts[offer_key[0]] >= MAX_RETAINED_OFFERS_PER_NICK
+            and len(self._offers_by_nick.get(offer_key[0], ())) >= MAX_RETAINED_OFFERS_PER_NICK
         ):
             return False
 
         # Never evict an unrelated cached offer to make room for a newly seen
-        # one. Existing keys remain updateable at the limit.
+        # one, and keep the connection: ordinary peers can fill the cache, and
+        # reconnecting would drop every offer of this directory. Existing keys remain updateable at the limit.
         if old_offer_data is None and len(self.offers) >= MAX_RETAINED_OFFERS:
-            raise _DirectoryClientLimitError(
-                f"Directory offer cache limit exceeded: maximum {MAX_RETAINED_OFFERS} offers"
-            )
+            if not self._offer_limit_reported:
+                self._offer_limit_reported = True
+                logger.warning(
+                    f"Directory offer cache is full ({MAX_RETAINED_OFFERS} offers); "
+                    "ignoring new offers until others are removed"
+                )
+            return False
 
         # An offer can rotate from one bond claim to another. Remove its old
         # reverse index before processing deduplication for the replacement.
@@ -2219,8 +2224,7 @@ class DirectoryClient:
         self.offers[offer_key] = OfferWithTimestamp(
             offer=offer, received_at=current_time, bond_utxo_key=bond_utxo_key
         )
-        if old_offer_data is None:
-            self._offer_counts[offer_key[0]] += 1
+        self._offers_by_nick.setdefault(offer_key[0], set()).add(offer_key)
         return True
 
     def _remove_offer(self, offer_key: tuple[str, int]) -> bool:
@@ -2228,9 +2232,10 @@ class DirectoryClient:
         offer_data = self.offers.pop(offer_key, None)
         if offer_data is None:
             return False
-        self._offer_counts[offer_key[0]] -= 1
-        if self._offer_counts[offer_key[0]] <= 0:
-            del self._offer_counts[offer_key[0]]
+        nick_offers = self._offers_by_nick[offer_key[0]]
+        nick_offers.discard(offer_key)
+        if not nick_offers:
+            del self._offers_by_nick[offer_key[0]]
 
         bond_utxo_key = offer_data.bond_utxo_key
         if bond_utxo_key is not None:
@@ -2258,7 +2263,7 @@ class DirectoryClient:
         """
         self._validate_nick_storage(nick)
         self._validated_feature_merge({}, features)
-        matching_offers = [offer_ts for key, offer_ts in self.offers.items() if key[0] == nick]
+        matching_offers = [self.offers[key] for key in self._offers_by_nick.get(nick, ())]
         prospective = [
             self._validated_feature_merge(offer_ts.offer.features, features)
             for offer_ts in matching_offers
@@ -2331,7 +2336,7 @@ class DirectoryClient:
         Returns:
             Number of offers removed
         """
-        keys_to_remove = [key for key in self.offers if key[0] == nick]
+        keys_to_remove = list(self._offers_by_nick.get(nick, ()))
         removed = 0
 
         for key in keys_to_remove:
@@ -2346,11 +2351,6 @@ class DirectoryClient:
         # Also remove from peer_features and active_peers
         self.peer_features.pop(nick, None)
         self._active_peers.pop(nick, None)
-
-        # Remove any bonds from this nick
-        bonds_to_remove = [k for k, v in self.bonds.items() if v.counterparty == nick]
-        for bond_key in bonds_to_remove:
-            del self.bonds[bond_key]
 
         return removed
 
