@@ -1499,8 +1499,7 @@ class TestMakerRepeatPenalty:
                 mixdepth: int = 0,
                 counterparty_count: int | None = None,
             ) -> str | None:
-                # No ``penalized_maker_keys`` kwarg: TypeError on first attempt
-                # forces the runner's fallback path.
+                # No ``penalized_maker_keys`` kwarg, so the runner must omit it.
                 seen_kwargs.append(
                     {
                         "amount": amount,
@@ -1519,6 +1518,51 @@ class TestMakerRepeatPenalty:
         result = await TumbleRunner(plan, _ctx(tmp_path, taker_factory=make_taker)).run()
         assert result.status == PlanStatus.COMPLETED
         assert seen_kwargs, "legacy taker should still have been invoked"
+
+
+class TestNoSecondRoundAfterBroadcast:
+    async def test_type_error_inside_round_is_not_repeated(self, tmp_path: Path) -> None:
+        plan = _plan(tmp_path)
+        plan.parameters.max_phase_retries = 0
+        plan.previous_phase_maker_keys = ["nick:previous"]
+        calls = 0
+
+        class BrokenTaker(FakeTaker):
+            async def do_coinjoin(self, *args: Any, **kwargs: Any) -> str | None:
+                nonlocal calls
+                calls += 1
+                raise TypeError("raised inside the round")
+
+        async def make_taker(phase: Any) -> BrokenTaker:
+            return BrokenTaker(phase)
+
+        result = await TumbleRunner(plan, _ctx(tmp_path, taker_factory=make_taker)).run()
+        assert calls == 1
+        assert result.status == PlanStatus.FAILED
+        assert result.phases[0].error == "TypeError: raised inside the round"
+
+    async def test_failure_after_broadcast_keeps_txid(self, tmp_path: Path) -> None:
+        plan = _plan(tmp_path)
+        plan.phases = plan.phases[:1]
+        calls = 0
+
+        class LateFailureTaker(FakeTaker):
+            txid = ""
+
+            async def do_coinjoin(self, *args: Any, **kwargs: Any) -> str | None:
+                nonlocal calls
+                calls += 1
+                self.txid = f"broadcast-{calls}"
+                return None
+
+        async def make_taker(phase: Any) -> LateFailureTaker:
+            return LateFailureTaker(phase)
+
+        result = await TumbleRunner(plan, _ctx(tmp_path, taker_factory=make_taker)).run()
+        assert calls == 1
+        assert result.status == PlanStatus.COMPLETED
+        assert isinstance(result.phases[0], TakerCoinjoinPhase)
+        assert result.phases[0].txid == "broadcast-1"
 
 
 class TestConfirmationGate:
