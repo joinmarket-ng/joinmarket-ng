@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -57,6 +58,14 @@ _LOW_CONFIRMATION_HINTS = (
 # ``taker.eligibility.NO_ELIGIBLE_PREFIX``). Combined with a zero spendable
 # balance it identifies a phase that can never succeed and should be skipped.
 _UNFUNDED_HINT = "No eligible UTXOs in mixdepth"
+
+
+def _accepts_maker_penalty(do_coinjoin: Callable[..., Any]) -> bool:
+    """Return whether a taker supports the ``penalized_maker_keys`` argument."""
+    parameters = inspect.signature(do_coinjoin).parameters
+    return "penalized_maker_keys" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
 
 
 class _BackendFactory(Protocol):
@@ -555,24 +564,24 @@ class TumbleRunner:
             # returns the broadcast txid as a str, or None on failure.
             # ``penalized_maker_keys`` discourages consecutive phases from
             # sharing makers while retaining a non-zero selection probability.
-            # Older taker implementations may not accept the kwarg, so we
-            # fall back gracefully -- losing the diversity gain but not the
-            # phase.
+            # Older taker implementations may not accept the kwarg, so it is
+            # only passed when supported.
             do_coinjoin_kwargs: dict[str, Any] = {
                 "amount": amount,
                 "destination": destination,
                 "mixdepth": phase.mixdepth,
                 "counterparty_count": phase.counterparty_count,
             }
-            if self._previous_phase_maker_keys:
+            if self._previous_phase_maker_keys and _accepts_maker_penalty(taker.do_coinjoin):
                 do_coinjoin_kwargs["penalized_maker_keys"] = set(self._previous_phase_maker_keys)
-            try:
-                result = await taker.do_coinjoin(**do_coinjoin_kwargs)
-            except TypeError:
-                # Older taker without ``penalized_maker_keys`` support; retry
-                # without the kwarg for reference builds and existing fakes.
-                do_coinjoin_kwargs.pop("penalized_maker_keys", None)
-                result = await taker.do_coinjoin(**do_coinjoin_kwargs)
+            result = await taker.do_coinjoin(**do_coinjoin_kwargs)
+            if result is None:
+                # The taker also returns None when a step after broadcast fails.
+                # Retrying then would start a second CoinJoin.
+                broadcast_txid = getattr(taker, "txid", None)
+                if isinstance(broadcast_txid, str) and broadcast_txid:
+                    logger.warning("tumbler phase {} failed after broadcast", phase.index)
+                    result = broadcast_txid
             if result is None:
                 taker_reason = getattr(taker, "last_failure_reason", None)
                 taker_state = getattr(taker, "state", None)
