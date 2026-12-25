@@ -562,6 +562,7 @@ async def start_plan(
         on_state_changed=_on_state_changed,
         get_confirmations=_get_confirmations,
         min_confirmations_between_phases=jm_settings.tumbler.min_confirmations_between_phases,
+        sweep_min_confirmations=jm_settings.taker.taker_utxo_age,
         confirmation_poll_interval=jm_settings.tumbler.confirmation_poll_interval,
         retry_delay_seconds=jm_settings.tumbler.retry_delay_seconds,
     )

@@ -148,6 +148,11 @@ class RunnerContext:
     # from hitting the Taker's ``taker_utxo_age`` wall when it tries to
     # spend an unconfirmed output. Set to ``0`` to disable.
     min_confirmations_between_phases: int = 6
+    # A sweep only takes coins with at least the taker's ``taker_utxo_age``
+    # confirmations and would leave younger ones behind. Before a sweep the
+    # gate therefore waits for at least this many, even when
+    # ``min_confirmations_between_phases`` is lower or 0.
+    sweep_min_confirmations: int = 0
     # Optional callback returning the current confirmation count of a txid,
     # or ``None`` if the transaction is not (yet) visible to the backend.
     # Required when ``min_confirmations_between_phases > 0``.
@@ -914,6 +919,17 @@ class TumbleRunner:
         )
         await self._wait_interruptibly(seconds)
 
+    def _next_taker_phase_is_sweep(self, phase: Phase) -> bool:
+        following = next(
+            (
+                p
+                for p in self.plan.phases
+                if p.index > phase.index and isinstance(p, TakerCoinjoinPhase)
+            ),
+            None,
+        )
+        return following is not None and following.is_sweep
+
     async def _wait_for_phase_confirmations(self, phase: Phase) -> None:
         """Wait for the phase's broadcast txid(s) to reach the confirmation gate.
 
@@ -928,6 +944,8 @@ class TumbleRunner:
         progressing instead of stalling forever.
         """
         min_conf = self.ctx.min_confirmations_between_phases
+        if self._next_taker_phase_is_sweep(phase):
+            min_conf = max(min_conf, self.ctx.sweep_min_confirmations)
         if min_conf <= 0:
             return
         get_confirmations = self.ctx.get_confirmations

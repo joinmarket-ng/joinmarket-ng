@@ -664,7 +664,8 @@ def run_command(
             "--min-confirmations",
             help=(
                 "Confirmations required before the next phase starts (0 disables "
-                "gating). Defaults to the tumbler.min_confirmations_between_phases "
+                "gating). Sweeps always wait for taker.taker_utxo_age. "
+                "Defaults to the tumbler.min_confirmations_between_phases "
                 "setting (6)."
             ),
         ),
@@ -1115,6 +1116,7 @@ async def _run_plan(
         maker_factory=_maker_factory,
         get_confirmations=_get_confirmations,
         min_confirmations_between_phases=pacing.min_confirmations_between_phases,
+        sweep_min_confirmations=settings.taker.taker_utxo_age,
         confirmation_poll_interval=pacing.confirmation_poll_interval,
         retry_delay_seconds=pacing.retry_delay_seconds,
     )

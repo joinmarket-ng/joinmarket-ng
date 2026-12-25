@@ -256,8 +256,10 @@ pytest tumbler/tests
 │ --min-confirmations             <int>                 Confirmations required │
 │                                                       before the next phase  │
 │                                                       starts (0 disables     │
-│                                                       gating). Defaults to   │
-│                                                       the                    │
+│                                                       gating). Sweeps always │
+│                                                       wait for               │
+│                                                       taker.taker_utxo_age.  │
+│                                                       Defaults to the        │
 │                                                       tumbler.min_confirmat… │
 │                                                       setting (6).           │
 │ --mnemonic-file         -f      <path>                Path to mnemonic file  │

@@ -1333,7 +1333,8 @@ class TumblerSettings(BaseModel):
         ge=0,
         description=(
             "Minimum confirmations on a CoinJoin output before the next "
-            "tumbler phase may spend it. Set to 0 to disable the gate."
+            "tumbler phase may spend it. Set to 0 to disable the gate. "
+            "Sweeps always wait for at least taker_utxo_age."
         ),
     )
     confirmation_poll_interval: float = Field(

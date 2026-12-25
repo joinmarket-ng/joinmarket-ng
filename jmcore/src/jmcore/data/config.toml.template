@@ -669,7 +669,8 @@
 
 [tumbler]
 # Minimum confirmations on a CoinJoin output before the next tumbler phase
-# may spend it. Set to 0 to disable the gate.
+# may spend it. Set to 0 to disable the gate. Before a sweep, the tumbler always
+# waits for at least taker_utxo_age, so that no coins are left behind.
 # min_confirmations_between_phases = 6
 
 # Polling interval (seconds) for the confirmation gate.

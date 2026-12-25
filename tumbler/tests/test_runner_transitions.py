@@ -1781,6 +1781,32 @@ class TestConfirmationGate:
         assert first_txid is not None
         assert polls[first_txid] >= 3
 
+    @pytest.mark.parametrize("configured", [0, 1])
+    async def test_sweep_waits_for_taker_utxo_age(self, tmp_path: Path, configured: int) -> None:
+        plan = _plan(tmp_path)
+        sweeps = [p.is_sweep for p in plan.phases if isinstance(p, TakerCoinjoinPhase)]
+        assert True in sweeps[1:] and False in sweeps[1:]
+        polls: dict[str, int] = {}
+
+        async def get_confirmations(txid: str) -> int | None:
+            polls[txid] = polls.get(txid, 0) + 1
+            return polls[txid]
+
+        async def make_taker(phase: Any) -> FakeTaker:
+            return FakeTaker(phase)
+
+        ctx = _ctx(tmp_path, taker_factory=make_taker)
+        ctx.min_confirmations_between_phases = configured
+        ctx.sweep_min_confirmations = 5
+        ctx.get_confirmations = get_confirmations
+        ctx.confirmation_poll_interval = 0.0
+        result = await TumbleRunner(plan, ctx).run()
+
+        assert result.status == PlanStatus.COMPLETED
+        txids = [p.txid for p in result.phases if isinstance(p, TakerCoinjoinPhase)]
+        waited = [polls.get(txid or "", 0) for txid in txids[:-1]]
+        assert waited == [5 if sweep else configured for sweep in sweeps[1:]]
+
     async def test_last_phase_does_not_gate(self, tmp_path: Path) -> None:
         """No waiting after the final phase — nothing depends on it."""
         plan = _plan(tmp_path)
