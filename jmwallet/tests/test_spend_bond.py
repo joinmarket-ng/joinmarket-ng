@@ -163,6 +163,38 @@ def test_export_authenticates_funding_without_implicit_network_access(
 class TestSpendBondCommand:
     """Tests for the spend-bond CLI command."""
 
+    @pytest.mark.parametrize("network", ["mainnet", "testnet"])
+    def test_destination_on_another_network_is_refused(self, tmp_path: Path, network: str) -> None:
+        from bitcointx import ChainParams
+        from bitcointx.core.script import CScript
+        from bitcointx.wallet import CCoinAddress
+        from jmcore.bitcoin import address_to_scriptpubkey
+
+        address = _create_funded_bond(tmp_path)
+        chain = {"mainnet": "bitcoin", "testnet": "bitcoin/testnet"}[network]
+        with ChainParams(chain):
+            destination = str(
+                CCoinAddress.from_scriptPubKey(CScript(address_to_scriptpubkey(DEST_ADDRESS)))
+            )
+
+        result = runner.invoke(
+            app,
+            [
+                "spend-bond",
+                address,
+                destination,
+                "--data-dir",
+                str(tmp_path),
+                "--wallet-fingerprint",
+                "deadbeef",
+                "--funding-tx-file",
+                str(tmp_path / "funding.hex"),
+            ],
+        )
+
+        assert result.exit_code == 1
+        assert _extract_psbt_from_output(result.stdout.splitlines()) is None
+
     def test_basic_psbt_generation(self) -> None:
         """spend-bond should produce a valid PSBT in base64."""
         with tempfile.TemporaryDirectory() as tmpdir:

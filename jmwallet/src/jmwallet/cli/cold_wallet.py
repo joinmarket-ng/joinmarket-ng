@@ -1342,7 +1342,7 @@ def spend_bond(
         PSBTInput,
         TxInput,
         TxOutput,
-        address_to_scriptpubkey,
+        address_to_scriptpubkey_for_network,
         create_psbt,
         estimate_vsize,
         format_amount,
@@ -1454,7 +1454,7 @@ def spend_bond(
 
     # Validate destination address
     try:
-        dest_scriptpubkey = address_to_scriptpubkey(destination)
+        dest_scriptpubkey = address_to_scriptpubkey_for_network(destination, bond.network)
     except ValueError as e:
         logger.error("Invalid destination address")
         logger.bind(sensitive=True).error(f"Invalid destination address: {e}")
