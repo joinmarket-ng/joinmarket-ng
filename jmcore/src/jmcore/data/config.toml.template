@@ -347,6 +347,9 @@
 # include_nick = true
 # Route notification delivery through Tor. Set to false for a notification server
 # on your LAN. Update checks (below) always use Tor regardless of this setting.
+# With Tor on, only services that use HTTP(S) can deliver. Email (mailto://) cannot
+# use Tor and is refused; it needs use_tor = false, which shows your IP address to
+# the mail server.
 # use_tor = true
 
 # Verify TLS certificates of notification servers. Set to false when your

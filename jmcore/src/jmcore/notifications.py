@@ -15,7 +15,7 @@ Example NOTIFY_URLS:
 - Pushover: pover://user_key@token
 - Discord: discord://webhook_id/webhook_token
 - Slack: slack://hook_id
-- Email: mailto://user:pass@smtp.example.com
+- Email: mailto://user:pass@smtp.example.com (only with use_tor = false)
 - Multiple: gotify://host/token,tgram://bot/chat
 
 For full list of supported services: https://github.com/caronc/apprise#supported-notifications
@@ -59,6 +59,10 @@ from jmcore._notification_worker import (
 
 if TYPE_CHECKING:
     from jmcore.settings import JoinMarketSettings
+
+
+def _is_email_url(url: str) -> bool:
+    return url.strip().lower().startswith(("mailto:", "mailtos:"))
 
 
 class NotificationPriority(StrEnum):
@@ -767,12 +771,23 @@ class Notifier:
             if self._initialized:
                 return self._worker is not None
 
+            urls = [secret_url.get_secret_value() for secret_url in self.config.urls]
+            if self.config.use_tor:
+                reachable = [url for url in urls if not _is_email_url(url)]
+                if len(reachable) < len(urls):
+                    logger.error(
+                        "Email notifications are disabled because email cannot be sent through "
+                        "Tor. Use another notification service, or set use_tor = false under "
+                        "[notifications] to send all notifications without Tor"
+                    )
+                urls = reachable
+            if not urls:
+                self._initialized = True
+                return False
+
             try:
                 worker_config = NotificationWorkerConfig(
-                    urls=tuple(
-                        self._prepare_url(secret_url.get_secret_value())
-                        for secret_url in self.config.urls
-                    ),
+                    urls=tuple(self._prepare_url(url) for url in urls),
                     use_tor=self.config.use_tor,
                     tor_socks_host=self.config.tor_socks_host,
                     tor_socks_port=self.config.tor_socks_port,
@@ -800,7 +815,7 @@ class Notifier:
                         logger.warning(f"Failed to initialize notification worker: {diagnostic}")
                 else:
                     self._worker = worker
-                    logger.info(f"Notifications enabled with {len(self.config.urls)} service(s)")
+                    logger.info(f"Notifications enabled with {len(urls)} service(s)")
             except Exception:
                 logger.warning("Failed to initialize notification worker")
                 self._worker = None

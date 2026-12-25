@@ -14,6 +14,7 @@ import multiprocessing as mp
 import os
 import queue
 import re
+import sys
 import time
 import weakref
 from collections.abc import Callable, MutableMapping
@@ -45,8 +46,12 @@ _INITIALIZATION_TIMEOUT_DIAGNOSTIC = "Notification worker initialization timed o
 _WORKER_STOPPED_DIAGNOSTIC = "Notification worker stopped unexpectedly"
 _GENERIC_INITIALIZATION_DIAGNOSTIC = "Apprise initialization failed"
 _GENERIC_DELIVERY_DIAGNOSTIC = "Apprise notification delivery failed"
+_DIRECT_CONNECTION_DIAGNOSTIC = (
+    "Notification service cannot use Tor; its direct connection was blocked"
+)
 _SAFE_DIAGNOSTICS = frozenset(
     {
+        _DIRECT_CONNECTION_DIAGNOSTIC,
         _APPRISE_UNAVAILABLE_DIAGNOSTIC,
         _INITIALIZATION_TIMEOUT_DIAGNOSTIC,
         _WORKER_STOPPED_DIAGNOSTIC,
@@ -138,6 +143,37 @@ def _configure_worker_environment(
     target_environment["https_proxy"] = proxy_url
 
 
+def _direct_connection_guard(
+    config: NotificationWorkerConfig,
+) -> Callable[[str, tuple[Any, ...]], None]:
+    """Build an audit hook that refuses direct connections by Apprise services.
+
+    The proxy variables only affect services that use HTTP. Others, such as
+    email, would otherwise connect directly and reveal the user's address.
+    The hook covers connections and lookups made through Python's ``socket``
+    module. It is not a sandbox: native libraries and subprocesses bypass it.
+    """
+    # The SOCKS client connects to the proxy by its configured name.
+    proxy_hosts = {config.tor_socks_host, config.tor_socks_host.strip("[]")}
+
+    def guard(event: str, args: tuple[Any, ...]) -> None:
+        if event in {"socket.connect", "socket.sendto", "socket.sendmsg"}:
+            address = args[1]
+            if not isinstance(address, tuple) or (
+                address[0] in proxy_hosts and address[1] == config.tor_socks_port
+            ):
+                return
+        elif event in {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"}:
+            host = args[0].decode("ascii", "replace") if isinstance(args[0], bytes) else args[0]
+            if host is None or host in proxy_hosts:
+                return
+        else:
+            return
+        raise ConnectionRefusedError(_DIRECT_CONNECTION_DIAGNOSTIC)
+
+    return guard
+
+
 def _sanitize_worker_diagnostic(
     detail: str | None,
     fallback: str | None = _GENERIC_DELIVERY_DIAGNOSTIC,
@@ -147,6 +183,9 @@ def _sanitize_worker_diagnostic(
         return None
     if detail in _SAFE_DIAGNOSTICS or _SAFE_HTTP_DIAGNOSTIC_RE.fullmatch(detail):
         return detail
+
+    if _DIRECT_CONNECTION_DIAGNOSTIC in detail:
+        return _DIRECT_CONNECTION_DIAGNOSTIC
 
     normalized = detail.lower()
     if "certificate verify" in normalized or "certificate verification" in normalized:
@@ -226,6 +265,8 @@ def _notification_worker_main(
         apprise_instance = apprise.Apprise()
         for url in config.urls:
             apprise_instance.add(url)
+        if config.use_tor:
+            sys.addaudithook(_direct_connection_guard(config))
         if len(apprise_instance) == 0:
             response_queue.put(
                 NotificationWorkerResult(False, "No valid notification services configured")

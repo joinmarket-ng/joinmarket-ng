@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pydantic import SecretStr
 
 from jmcore._notification_worker import (
     PROXY_ENVIRONMENT_KEYS,
@@ -1054,7 +1055,8 @@ class TestNotifier:
         assert process.is_alive() is False
 
     @pytest.mark.asyncio
-    async def test_apprise_child_routes_through_isolated_socks_proxy(self) -> None:
+    @pytest.mark.parametrize("proxy_host", ["127.0.0.1", "localhost"])
+    async def test_apprise_child_routes_through_isolated_socks_proxy(self, proxy_host: str) -> None:
         """The spawned Apprise process uses its private stream-isolated proxy."""
         captured: dict[str, object] = {}
         request_received = asyncio.Event()
@@ -1108,7 +1110,7 @@ class TestNotifier:
             NotificationWorkerConfig(
                 urls=("json://notification.invalid:18080",),
                 use_tor=True,
-                tor_socks_host="127.0.0.1",
+                tor_socks_host=proxy_host,
                 tor_socks_port=proxy_port,
                 stream_isolation=True,
             )
@@ -1132,6 +1134,81 @@ class TestNotifier:
         assert {
             key: os.environ.get(key) for key in PROXY_ENVIRONMENT_KEYS
         } == parent_proxy_environment
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_tor", [True, False])
+    async def test_email_child_connects_directly_only_without_tor(self, use_tor: bool) -> None:
+        """A service that ignores the proxy settings must not bypass Tor."""
+        connections = 0
+
+        async def fake_smtp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal connections
+            connections += 1
+            writer.close()
+
+        server = await asyncio.start_server(fake_smtp, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        worker = AppriseWorker(
+            NotificationWorkerConfig(
+                urls=(
+                    f"mailto://user:pass@localhost:{port}?smtp=localhost"
+                    "&from=a@example.com&to=b@example.com&mode=insecure",
+                ),
+                use_tor=use_tor,
+                tor_socks_host="127.0.0.1",
+                tor_socks_port=1,
+                stream_isolation=True,
+            )
+        )
+        try:
+            async with server:
+                assert (await asyncio.to_thread(worker.start)).success is True
+                result = await asyncio.to_thread(worker.send, "Test", "Body", "info")
+        finally:
+            await asyncio.to_thread(worker.close)
+
+        assert result.success is False
+        if use_tor:
+            assert connections == 0
+            assert result.diagnostic is not None
+            assert "cannot use Tor" in result.diagnostic
+        else:
+            assert connections == 1
+
+    @pytest.mark.asyncio
+    async def test_email_url_is_refused_with_tor_and_other_services_stay(self) -> None:
+        started: list[NotificationWorkerConfig] = []
+
+        class RecordingWorker:
+            closed = False
+
+            def __init__(self, config: NotificationWorkerConfig) -> None:
+                started.append(config)
+
+            def start(self) -> NotificationWorkerResult:
+                return NotificationWorkerResult(True)
+
+            def send(self, title: str, body: str, priority: str) -> NotificationWorkerResult:
+                return NotificationWorkerResult(True)
+
+            def close(self) -> None:
+                pass
+
+        email = SecretStr("mailtos://user:pass@example.com")
+        gotify = SecretStr("gotify://host/token")
+
+        def notifier(urls: list[SecretStr], use_tor: bool) -> Notifier:
+            return Notifier(
+                NotificationConfig(enabled=True, urls=urls, use_tor=use_tor),
+                worker_factory=RecordingWorker,
+            )
+
+        assert await notifier([email], True)._ensure_initialized() is False
+        assert started == []
+        assert await notifier([email, gotify], True)._ensure_initialized() is True
+        assert [url.split(":")[0] for url in started[-1].urls] == ["gotify"]
+        assert await notifier([email, gotify], False)._ensure_initialized() is True
+        assert [url.split(":")[0] for url in started[-1].urls] == ["mailtos", "gotify"]
 
     @pytest.mark.asyncio
     async def test_cancelled_worker_start_is_closed_after_completion(self) -> None:
