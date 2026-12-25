@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import secrets
 from collections.abc import AsyncGenerator
@@ -22,12 +23,17 @@ from jmcore.bitcoin import PSBTInput, TxInput, TxOutput, create_psbt
 from jmcore.timenumber import timenumber_to_timestamp
 from typer.testing import CliRunner
 
-from jmwallet.backends.descriptor_wallet import DescriptorWalletBackend
+from jmwallet.backends.descriptor_wallet import (
+    DescriptorWalletBackend,
+    generate_wallet_name,
+    get_mnemonic_fingerprint,
+)
 from jmwallet.backends.offline import OfflineBackend
 from jmwallet.cli import app
 from jmwallet.cli.mnemonic import (
     FIDELITY_BOND_RECOVERY_COMPLETE,
     FIDELITY_BOND_RECOVERY_PENDING,
+    generate_mnemonic_secure,
     load_mnemonic_meta,
     save_mnemonic_meta,
 )
@@ -366,5 +372,52 @@ async def test_completed_recovery_does_not_auto_recover_in_fresh_wallet(
 
         assert fresh.wallet_fingerprint == first.wallet_fingerprint
         fresh.discover_fidelity_bonds.assert_not_awaited()
+    finally:
+        await _close_backend(backend)
+
+
+def _open_descriptor_wallet(
+    config: dict[str, str], mnemonic: str, data_dir: Path
+) -> tuple[WalletService, DescriptorWalletBackend]:
+    backend = DescriptorWalletBackend(
+        **config,
+        wallet_name=generate_wallet_name(get_mnemonic_fingerprint(mnemonic, ""), "regtest"),
+    )
+    return WalletService(mnemonic, backend, network="regtest", data_dir=data_dir), backend
+
+
+@pytest.mark.asyncio
+async def test_lost_history_scan_runs_again_until_core_confirms_it(
+    regtest_rpc_config: dict[str, str], tmp_path: Path
+) -> None:
+    mnemonic = generate_mnemonic_secure()
+    wallet, backend = _open_descriptor_wallet(regtest_rpc_config, mnemonic, tmp_path)
+    # Core accepts the full scan but loses it.
+    backend.start_background_rescan = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    try:
+        await wallet.setup_descriptor_wallet(rescan=True)
+        backend.start_background_rescan.assert_awaited_once()
+    finally:
+        await backend.close()
+
+    # Core started after the scan was requested, as it would after a restart.
+    (record_path,) = (tmp_path / "state").glob("pending_scan_*.json")
+    record = json.loads(record_path.read_text())
+    record_path.write_text(json.dumps(record | {"started_at": 1.0}))
+
+    reopened, backend = _open_descriptor_wallet(regtest_rpc_config, mnemonic, tmp_path)
+    rescan = AsyncMock(wraps=backend.start_background_rescan)
+    backend.start_background_rescan = rescan  # type: ignore[method-assign]
+    try:
+        await reopened.setup_descriptor_wallet(rescan=True)
+        await reopened.sync_with_descriptor_wallet()
+        rescan.assert_awaited_once_with(0, track_existing=False)
+
+        assert await backend.wait_for_rescan_complete(
+            poll_interval=0.2, timeout=60.0, assume_started=True
+        )
+        await reopened.sync_with_descriptor_wallet()
+        rescan.assert_awaited_once()
+        assert not record_path.exists()
     finally:
         await _close_backend(backend)

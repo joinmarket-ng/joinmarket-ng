@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import os
+import secrets
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal
 
 from jmcore.secure_files import atomic_write_private, read_private_file
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from jmwallet.backends.base import BlockchainBackend
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 
 
 class ReconstructionCheckpoint(BaseModel):
@@ -103,6 +112,127 @@ def lower_wallet_scan_floor(
     floor = WalletScanFloor(wallet_fingerprint=wallet_fingerprint, network=network, height=stored)
     atomic_write_private(path, floor.model_dump_json(indent=2).encode("utf-8") + b"\n")
     return stored
+
+
+class PendingScan(BaseModel):
+    """A Bitcoin Core history scan that is not yet known to have finished.
+
+    Every field is required, so that an incomplete record is never taken as a
+    reason to scan.
+    """
+
+    model_config = ConfigDict(frozen=True, strict=True, allow_inf_nan=False)
+
+    version: Literal[1]
+    # Tells this record from one that another process wrote in the meantime.
+    record_id: str
+    wallet_fingerprint: str
+    network: str
+    backend_id: str
+    start_height: int = Field(ge=0)
+    # Unix time from which the scan ran without a known interruption, or None
+    # while Core has not confirmed that it started.
+    started_at: float | None
+    # Automatic restarts so far, to stop a scan that never gets confirmed.
+    resumes: int = Field(ge=0)
+
+    def updated(self, *, started_at: float | None, resumes: int) -> PendingScan:
+        return self.model_copy(
+            update={
+                "record_id": secrets.token_hex(8),
+                "started_at": started_at,
+                "resumes": resumes,
+            }
+        )
+
+
+def new_pending_scan(
+    *, wallet_fingerprint: str, network: str, backend: BlockchainBackend, start_height: int
+) -> PendingScan:
+    return PendingScan(
+        version=1,
+        record_id=secrets.token_hex(8),
+        wallet_fingerprint=wallet_fingerprint,
+        network=network,
+        backend_id=_backend_id(backend),
+        start_height=start_height,
+        started_at=None,
+        resumes=0,
+    )
+
+
+def _pending_scan_path(data_dir: Path, wallet_fingerprint: str) -> Path:
+    checkpoint = _checkpoint_path(data_dir, wallet_fingerprint)
+    return checkpoint.with_name(
+        checkpoint.name.replace("history_reconstruction_", "pending_scan_", 1)
+    )
+
+
+def _read_pending_scan(path: Path) -> PendingScan | None:
+    if not path.exists():
+        return None
+    try:
+        return PendingScan.model_validate_json(read_private_file(path))
+    except (OSError, ValidationError, ValueError) as exc:
+        logger.warning("Ignoring invalid pending scan record")
+        logger.bind(sensitive=True).warning(f"Ignoring invalid pending scan record {path}: {exc}")
+        return None
+
+
+def load_pending_scan(
+    data_dir: Path, *, wallet_fingerprint: str, network: str, backend: BlockchainBackend
+) -> PendingScan | None:
+    """Return the unfinished scan of this wallet, or None when none is recorded.
+
+    None does not prove that history was scanned: wallets set up by older
+    versions have no record either.
+    """
+    scan = _read_pending_scan(_pending_scan_path(data_dir, wallet_fingerprint))
+    if scan is None or (
+        scan.wallet_fingerprint != wallet_fingerprint
+        or scan.network != network
+        or scan.backend_id != _backend_id(backend)
+    ):
+        return None
+    return scan
+
+
+@contextmanager
+def _pending_scan_lock(path: Path) -> Iterator[None]:
+    if fcntl is None:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def save_pending_scan(data_dir: Path, scan: PendingScan) -> None:
+    """Durably record a new scan before Bitcoin Core is asked to run it."""
+    path = _pending_scan_path(data_dir, scan.wallet_fingerprint)
+    with _pending_scan_lock(path):
+        _write_pending_scan(path, scan)
+
+
+def replace_pending_scan(data_dir: Path, current: PendingScan, new: PendingScan | None) -> bool:
+    """Update or remove a record unless another process changed it since it was read."""
+    path = _pending_scan_path(data_dir, current.wallet_fingerprint)
+    with _pending_scan_lock(path):
+        if _read_pending_scan(path) != current:
+            return False
+        if new is None:
+            path.unlink(missing_ok=True)
+        else:
+            _write_pending_scan(path, new)
+    return True
+
+
+def _write_pending_scan(path: Path, scan: PendingScan) -> None:
+    atomic_write_private(path, scan.model_dump_json(indent=2).encode("utf-8") + b"\n")
 
 
 def _address_hash(address: str) -> str:

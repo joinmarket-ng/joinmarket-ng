@@ -145,6 +145,10 @@ def clamp_descriptor_range(low: int, high: int) -> tuple[int, int]:
     return low, high
 
 
+class RescanInProgressError(RuntimeError):
+    """Bitcoin Core refused a rescan because another one is running."""
+
+
 class DescriptorWalletBackend(BlockchainBackend):
     supports_descriptor_scan: bool = True
     supports_tx_enumeration: bool = True
@@ -748,6 +752,28 @@ class DescriptorWalletBackend(BlockchainBackend):
             logger.error(f"Failed to create/load wallet: {e}")
             raise
 
+    async def get_smart_scan_height(self, lookback_blocks: int | None = None) -> int:
+        """Return the block height a smart scan starts from."""
+        current_height = await self.get_block_height()
+        if self._scan_start_height is not None:
+            target_height = min(current_height, max(0, self._scan_start_height))
+            logger.info(
+                f"Smart scan using configured start height: {target_height} "
+                f"(current={current_height})"
+            )
+        elif self._wallet_creation_height is not None:
+            target_height = max(0, self._wallet_creation_height)
+            logger.info(
+                f"Smart scan using wallet creation height: {target_height} "
+                f"(current={current_height})"
+            )
+        else:
+            effective_lookback = (
+                self._scan_lookback_blocks if lookback_blocks is None else lookback_blocks
+            )
+            target_height = max(0, current_height - effective_lookback)
+        return target_height
+
     async def _get_smart_scan_timestamp(self, lookback_blocks: int | None = None) -> int:
         """
         Calculate a smart scan timestamp based on current block height.
@@ -768,35 +794,14 @@ class DescriptorWalletBackend(BlockchainBackend):
             Unix timestamp for the target block
         """
         try:
-            current_height = await self.get_block_height()
-
-            if self._scan_start_height is not None:
-                target_height = min(current_height, max(0, self._scan_start_height))
-                logger.info(
-                    f"Smart scan using configured start height: {target_height} "
-                    f"(current={current_height})"
-                )
-            elif self._wallet_creation_height is not None:
-                target_height = max(0, self._wallet_creation_height)
-                logger.info(
-                    f"Smart scan using wallet creation height: {target_height} "
-                    f"(current={current_height})"
-                )
-            else:
-                effective_lookback = (
-                    self._scan_lookback_blocks if lookback_blocks is None else lookback_blocks
-                )
-                target_height = max(0, current_height - effective_lookback)
+            target_height = await self.get_smart_scan_height(lookback_blocks)
 
             # Get block time at target height
             block_hash = await self.get_block_hash(target_height)
             block_header = await self._rpc_call("getblockheader", [block_hash], use_wallet=False)
             timestamp = block_header.get("time", 0)
 
-            logger.debug(
-                f"Smart scan: current height {current_height}, "
-                f"target height {target_height}, timestamp {timestamp}"
-            )
+            logger.debug(f"Smart scan: target height {target_height}, timestamp {timestamp}")
             return timestamp
 
         except Exception as e:
@@ -1244,7 +1249,9 @@ class DescriptorWalletBackend(BlockchainBackend):
 
         return effective_height
 
-    async def start_background_rescan(self, start_height: int = 0) -> bool:
+    async def start_background_rescan(
+        self, start_height: int = 0, *, track_existing: bool = True
+    ) -> bool:
         """
         Trigger a server-side blockchain rescan and return once Bitcoin
         Core has actually started it.
@@ -1272,6 +1279,8 @@ class DescriptorWalletBackend(BlockchainBackend):
                 scanning earlier blocks only wastes time) and clamped into
                 ``[0, chain tip]`` so out-of-range requests do not make
                 Bitcoin Core reject the rescan outright.
+            track_existing: Accept a scan that is already running, which may
+                cover less, in place of the requested one.
 
         Returns:
             True if the rescan already completed synchronously (fast
@@ -1280,6 +1289,8 @@ class DescriptorWalletBackend(BlockchainBackend):
             ``get_rescan_status`` / ``wait_for_rescan_complete``.
 
         Raises:
+            RescanInProgressError: If another scan is running and
+                ``track_existing`` is False.
             RuntimeError: If Bitcoin Core does not start scanning within
                 a reasonable window (10s).
         """
@@ -1321,6 +1332,8 @@ class DescriptorWalletBackend(BlockchainBackend):
                 # confirmation loop and let the caller track the existing scan.
                 if not self._is_wallet_rescanning_error(exc):
                     raise
+                if not track_existing:
+                    raise RescanInProgressError(str(exc)) from exc
                 logger.info(
                     "Bitcoin Core is already rescanning; tracking the existing "
                     "scan instead of starting a new one"
@@ -1459,6 +1472,11 @@ class DescriptorWalletBackend(BlockchainBackend):
             with contextlib.suppress(asyncio.CancelledError):
                 await progress_task
             await recovery_client.aclose()
+
+    async def get_node_start_time(self) -> float:
+        """Return when Bitcoin Core was started, in this host's Unix time."""
+        uptime = await self._rpc_call("uptime", use_wallet=False)
+        return time.time() - float(uptime)
 
     async def get_rescan_status(self) -> dict[str, Any] | None:
         """

@@ -338,7 +338,7 @@ async def test_setup_descriptor_wallet_rescans_complete_existing_coverage(
         rescan_existing=True,
     )
 
-    backend.start_background_rescan.assert_awaited_once_with(0)
+    backend.start_background_rescan.assert_awaited_once_with(0, track_existing=False)
     backend.setup_wallet.assert_not_awaited()
 
 

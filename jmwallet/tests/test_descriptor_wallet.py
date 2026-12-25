@@ -31,6 +31,7 @@ from jmwallet.backends.descriptor_wallet import (
     DEFAULT_RPC_TIMEOUT,
     RECOVERY_RESCAN_TIMEOUT,
     DescriptorWalletBackend,
+    RescanInProgressError,
     generate_wallet_name,
     get_mnemonic_fingerprint,
 )
@@ -2152,6 +2153,9 @@ class TestBackgroundRescan:
 
         completed = await backend.start_background_rescan(start_height=0)
         assert completed is False
+
+        with pytest.raises(RescanInProgressError):
+            await backend.start_background_rescan(start_height=0, track_existing=False)
 
     @pytest.mark.asyncio
     async def test_start_background_rescan_reraises_other_rpc_errors(self) -> None:

@@ -8,15 +8,16 @@ sync, descriptor wallet setup, and address path resolution.
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from jmcore.bitcoin import btc_to_sats, format_amount, get_hrp
 from loguru import logger
 
 from jmwallet.backends.base import BlockchainBackend
-from jmwallet.backends.descriptor_wallet import DescriptorWalletBackend
+from jmwallet.backends.descriptor_wallet import DescriptorWalletBackend, RescanInProgressError
 from jmwallet.wallet.bip32 import HDKey
 from jmwallet.wallet.constants import (
     DEFAULT_SCAN_RANGE,
@@ -25,6 +26,9 @@ from jmwallet.wallet.constants import (
 )
 from jmwallet.wallet.models import UTXOInfo
 from jmwallet.wallet.utxo_metadata import AUTO_FREEZE_REUSE_LABEL
+
+if TYPE_CHECKING:
+    from jmwallet.history_state import PendingScan
 
 NEUTRINO_HISTORICAL_BACKFILL_BATCH_SIZE = 100
 
@@ -73,6 +77,9 @@ def _bond_utxo_signature(bond: Any) -> tuple[Any, ...]:
     )
 
 
+_MAX_PENDING_SCAN_RESUMES = 3
+
+
 class WalletSyncMixin:
     """Mixin providing wallet synchronization capabilities.
 
@@ -103,6 +110,8 @@ class WalletSyncMixin:
     _canonical_bond_addresses: dict[str, tuple[int, int]] | None
     _fidelity_bond_recovery_checked: bool
     _fidelity_bond_recovery_in_progress: bool
+    # Resuming an unfinished history scan is tried once per process.
+    _pending_scan_resume_failed: bool = False
     # Transactions already fetched (or that failed to fetch) by the on-chain
     # label reconstruction in this process; each is attempted at most once.
     _label_reconstruction_attempted: set[str]
@@ -290,6 +299,109 @@ class WalletSyncMixin:
         from jmwallet.history_state import clear_reconstruction_cursor
 
         clear_reconstruction_cursor(self.data_dir, wallet_fingerprint=self.wallet_fingerprint)
+
+    def _record_pending_scan(self, start_height: int) -> PendingScan | None:
+        """Record a history scan before Core is asked to run it.
+
+        Without a record the scan still runs, but an interruption goes unnoticed.
+        """
+        if self.data_dir is None:
+            return None
+        from jmwallet.history_state import new_pending_scan, save_pending_scan
+
+        try:
+            scan = new_pending_scan(
+                wallet_fingerprint=self.wallet_fingerprint,
+                network=self.network,
+                backend=self.backend,
+                start_height=start_height,
+            )
+            save_pending_scan(self.data_dir, scan)
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not record the wallet history scan")
+            logger.bind(sensitive=True).warning(f"Could not record history scan: {exc}")
+            return None
+        return scan
+
+    def _confirm_pending_scan(self, scan: PendingScan | None, started_at: float) -> None:
+        """Record that Core accepted the scan. Unconfirmed scans are requested again."""
+        if scan is None or self.data_dir is None:
+            return
+        from jmwallet.history_state import replace_pending_scan
+
+        try:
+            replace_pending_scan(
+                self.data_dir, scan, scan.updated(started_at=started_at, resumes=scan.resumes)
+            )
+        except OSError as exc:
+            logger.warning("Could not record that the wallet history scan started")
+            logger.bind(sensitive=True).warning(f"Could not update history scan record: {exc}")
+
+    async def _settle_pending_scan(self) -> None:
+        """Resume a recorded Core history scan that was interrupted.
+
+        Core forgets a scan when it stops, and the imported descriptors alone
+        make the wallet look complete. A recorded scan counts as finished only
+        when Core has stopped scanning and has not restarted since the scan
+        began. Without a record nothing is scanned.
+        """
+        if self.data_dir is None or not isinstance(self.backend, DescriptorWalletBackend):
+            return
+        from jmwallet.history_state import load_pending_scan, replace_pending_scan
+
+        scan = load_pending_scan(
+            self.data_dir,
+            wallet_fingerprint=self.wallet_fingerprint,
+            network=self.network,
+            backend=self.backend,
+        )
+        if scan is None:
+            return
+        status = await self.backend.get_rescan_status()
+        if status is None or status.get("in_progress"):
+            return
+        try:
+            if (
+                scan.started_at is not None
+                and await self.backend.get_node_start_time() <= scan.started_at
+            ):
+                if replace_pending_scan(self.data_dir, scan, None):
+                    self._clear_reconstruction_cursor()
+                return
+            if self._pending_scan_resume_failed:
+                return
+            if scan.resumes >= _MAX_PENDING_SCAN_RESUMES:
+                self._pending_scan_resume_failed = True
+                logger.warning(
+                    "The wallet history scan could not be confirmed after several restarts. "
+                    "If the balance looks too low, run `jm-wallet rescan`"
+                )
+                return
+            resumed = scan.updated(started_at=None, resumes=scan.resumes + 1)
+            if not replace_pending_scan(self.data_dir, scan, resumed):
+                return
+            logger.warning(
+                "The wallet history scan did not finish. Starting it again; balance and "
+                "address use may be incomplete until it is done"
+            )
+            requested_at = time.time()
+            try:
+                await self.backend.start_background_rescan(scan.start_height, track_existing=False)
+            except RescanInProgressError:
+                # That scan may cover less, so this one is still needed later.
+                replace_pending_scan(self.data_dir, resumed, scan)
+                return
+            self._confirm_pending_scan(resumed, requested_at)
+            self._clear_reconstruction_cursor()
+        except Exception as exc:
+            # Opening the wallet must still work, for example on a pruned node
+            # that no longer has the blocks. The record stays for a later open.
+            self._pending_scan_resume_failed = True
+            logger.warning(
+                "Could not confirm or resume the wallet history scan. If the balance looks "
+                "too low, run `jm-wallet rescan`"
+            )
+            logger.bind(sensitive=True).warning(f"Could not resume history scan: {exc}")
 
     def _record_reconstruction_address_coverage(self, branch_ends: dict[str, int]) -> None:
         """Persist regular Neutrino branches with completed historical coverage."""
@@ -1247,6 +1359,8 @@ class WalletSyncMixin:
                     check_existing=False,
                 )
 
+            await self._settle_pending_scan()
+
         # Try efficient descriptor-based sync if backend supports it
         if self.backend.supports_descriptor_scan:
             result = await self._sync_all_with_descriptors(fidelity_bond_addresses)
@@ -2138,7 +2252,17 @@ class WalletSyncMixin:
             if setup_complete:
                 logger.info("Descriptor wallet already set up, skipping import")
                 if rescan and rescan_existing:
-                    await self.backend.start_background_rescan(0)
+                    pending_scan = self._record_pending_scan(0)
+                    requested_at = time.time()
+                    try:
+                        await self.backend.start_background_rescan(0, track_existing=False)
+                    except RescanInProgressError:
+                        logger.info(
+                            "Bitcoin Core is already scanning; the full scan follows on a "
+                            "later wallet sync"
+                        )
+                    else:
+                        self._confirm_pending_scan(pending_scan, requested_at)
                     self._clear_reconstruction_cursor()
                 return True
 
@@ -2172,12 +2296,24 @@ class WalletSyncMixin:
 
         # Setup wallet and import descriptors
         logger.info("Setting up descriptor wallet...")
+        requested_at = time.time()
+        pending_scan = None
+        if rescan:
+            try:
+                full_history = background_full_rescan or not smart_scan
+                start_height = 0 if full_history else await self.backend.get_smart_scan_height()
+            except Exception as exc:
+                logger.warning("Could not record the wallet history scan")
+                logger.bind(sensitive=True).warning(f"Could not get the scan height: {exc}")
+            else:
+                pending_scan = self._record_pending_scan(start_height)
         await self.backend.setup_wallet(
             descriptors,
             rescan=rescan,
             smart_scan=smart_scan,
             background_full_rescan=background_full_rescan,
         )
+        self._confirm_pending_scan(pending_scan, requested_at)
         self._clear_reconstruction_cursor()
         logger.info("Descriptor wallet setup complete")
         return True
@@ -2248,6 +2384,8 @@ class WalletSyncMixin:
                 }
             )
         logger.info(f"Importing {len(descriptors)} fidelity bond address(es)...")
+        requested_at = time.time()
+        pending_scan = self._record_pending_scan(0) if rescan else None
         result = await self.backend.import_descriptors(descriptors, rescan=rescan)
         if result["error_count"]:
             raise RuntimeError(
@@ -2257,6 +2395,8 @@ class WalletSyncMixin:
             address_lower = address.lower()
             self.address_cache[address_lower] = (0, FIDELITY_BOND_BRANCH, index)
             self.fidelity_bond_locktime_cache[address_lower] = locktime
+        if result.get("background_rescan_started"):
+            self._confirm_pending_scan(pending_scan, requested_at)
         if rescan:
             self._clear_reconstruction_cursor()
         logger.info("Fidelity bond addresses imported")
@@ -2352,6 +2492,7 @@ class WalletSyncMixin:
             raise RuntimeError("sync_with_descriptor_wallet() requires DescriptorWalletBackend")
 
         await self._recover_imported_fidelity_bonds_if_needed()
+        await self._settle_pending_scan()
         logger.debug("Syncing via descriptor wallet (listunspent)...")
 
         # Snapshot the addresses already funded before this sync rebuilds the
