@@ -9,7 +9,7 @@ import os
 import sys
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -1771,6 +1771,7 @@ def _show_extended_wallet_info(
     still fetched so a one-line notice can point at funded hidden bonds
     instead of hiding them silently.
     """
+    from jmcore.timenumber import format_locktime_date
 
     from jmwallet.history import get_pending_transactions
     from jmwallet.wallet.service import FIDELITY_BOND_BRANCH
@@ -1900,8 +1901,7 @@ def _show_extended_wallet_info(
                     # Show locktime as date for bonds
                     locktime_str = ""
                     if addr_info.locktime:
-                        dt = datetime.fromtimestamp(addr_info.locktime)
-                        locktime_str = dt.strftime("%Y-%m-%d")
+                        locktime_str = format_locktime_date(addr_info.locktime)
                         if is_locked:
                             locktime_str += " [FB TIME-LOCKED]"
                         else:

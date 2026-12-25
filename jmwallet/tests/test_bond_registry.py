@@ -516,7 +516,7 @@ class TestCreateBondInfo:
         assert bond.path == "m/84'/0'/0'/2/5"
         assert bond.witness_script_hex == witness_script.hex()
         assert bond.network == "mainnet"
-        assert "2024" in bond.locktime_human or "2025" in bond.locktime_human  # Date format
+        assert bond.locktime_human == "2025-01-01 00:00:00"
         assert bond.created_at  # Should have a timestamp
         assert bond.txid is None  # Not funded yet
 

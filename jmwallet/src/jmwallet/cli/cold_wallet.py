@@ -140,7 +140,7 @@ def create_bond_address(
         raise typer.Exit(1)
 
     # Parse locktime
-    from jmcore.timenumber import is_valid_locktime, parse_locktime_date
+    from jmcore.timenumber import format_locktime_date, is_valid_locktime, parse_locktime_date
 
     if locktime_date:
         try:
@@ -160,12 +160,11 @@ def create_bond_address(
         from jmcore.timenumber import get_nearest_valid_locktime
 
         suggested = get_nearest_valid_locktime(locktime, round_up=True)
-        suggested_dt = datetime.fromtimestamp(suggested)
         logger.warning(
             f"Locktime {locktime} is not a valid fidelity bond locktime "
             f"(must be 1st of month at midnight UTC)"
         )
-        logger.info(f"Suggested locktime: {suggested} ({suggested_dt.strftime('%Y-%m-%d')})")
+        logger.info(f"Suggested locktime: {suggested} ({format_locktime_date(suggested)})")
         logger.info("Use --locktime-date YYYY-MM for correct format")
         raise typer.Exit(1)
 
@@ -201,7 +200,6 @@ def create_bond_address(
     witness_script = mk_freeze_script(pubkey, locktime)
     address = script_to_p2wsh_address(witness_script, network)
 
-    locktime_dt = datetime.fromtimestamp(locktime)
     disassembled = disassemble_script(witness_script)
 
     # Resolve data directory
@@ -243,7 +241,7 @@ def create_bond_address(
     print(f"\nBond Address (P2WSH):  {address}")
     print(f"Signing Address:       {p2wpkh_address}")
     print("  (Use this address in Sparrow to sign messages)")
-    print(f"Locktime:              {locktime} ({locktime_dt.strftime('%Y-%m-%d %H:%M:%S')})")
+    print(f"Locktime:              {locktime} ({format_locktime_date(locktime)} UTC)")
     print(f"Network:               {network}")
     print(f"Public Key:            {pubkey}")
     print()
@@ -1356,6 +1354,7 @@ def spend_bond(
         serialize_transaction,
     )
     from jmcore.paths import get_default_data_dir
+    from jmcore.timenumber import format_locktime_date
 
     from jmwallet.wallet.bond_registry import load_registry
 
@@ -1435,7 +1434,7 @@ def spend_bond(
         logger.warning(
             f"Bond locktime has NOT expired yet! "
             f"Expires in {remaining_days:.1f} days "
-            f"({datetime.fromtimestamp(bond.locktime).strftime('%Y-%m-%d')})"
+            f"({format_locktime_date(bond.locktime)})"
         )
         logger.warning(
             "The PSBT will be created anyway, but the transaction CANNOT be "
@@ -1625,8 +1624,6 @@ def spend_bond(
         logger.bind(sensitive=True).info(f"PSBT saved to: {output_file}")
 
     # Display results
-    locktime_dt = datetime.fromtimestamp(bond.locktime)
-
     print("\n" + "=" * 80)
     print("SPEND BOND PSBT")
     print("=" * 80)
@@ -1635,7 +1632,7 @@ def spend_bond(
     print(f"\nBond Address:     {bond_address}")
     print(f"Bond UTXO:        {txid}:{vout}")
     print(f"Bond Value:       {format_amount(input_value)}")
-    print(f"Locktime:         {bond.locktime} ({locktime_dt.strftime('%Y-%m-%d')})")
+    print(f"Locktime:         {bond.locktime} ({format_locktime_date(bond.locktime)})")
     print(f"\nDestination:      {destination}")
     print(f"Send Amount:      {format_amount(send_amount)}")
     print(f"Fee:              {format_amount(estimated_fee)} ({fee_rate:.1f} sat/vB)")
@@ -1699,6 +1696,6 @@ def spend_bond(
     if bond.locktime > current_time:
         print("WARNING: The locktime has NOT expired yet!")
         print("  You can sign the PSBT now, but broadcasting will fail until")
-        print(f"  {locktime_dt.strftime('%Y-%m-%d %H:%M:%S')} UTC")
+        print(f"  {format_locktime_date(bond.locktime)} 00:00:00 UTC")
         print()
     print("=" * 80 + "\n")

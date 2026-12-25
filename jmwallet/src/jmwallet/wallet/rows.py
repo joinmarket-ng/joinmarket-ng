@@ -48,7 +48,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal, TypeAlias, cast
 
 from jmwallet.wallet.constants import FIDELITY_BOND_BRANCH
@@ -307,8 +307,8 @@ def derive_label(addr: AddressInfo, *, now: int | None = None) -> tuple[RowLabel
 
 
 def fb_date_str(locktime: int) -> str:
-    """Format a fidelity bond locktime as YY-MM-DD (local time)."""
-    return datetime.fromtimestamp(locktime).strftime("%y-%m-%d")
+    """Format a fidelity bond locktime as YY-MM-DD (UTC)."""
+    return datetime.fromtimestamp(locktime, tz=UTC).strftime("%y-%m-%d")
 
 
 def short_label(utxo: UTXOInfo) -> str:
