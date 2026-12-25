@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from itertools import accumulate
 
 from jmcore.bitcoin import estimate_vsize, get_address_type
 from jmcore.randomness import secure_random
@@ -91,11 +92,13 @@ def _evaluate_direct_send_selection(
 
 def _direct_send_score(
     groups: tuple[_DirectSendScriptGroup, ...],
-) -> tuple[int, int, int, tuple[str, ...]]:
+) -> tuple[int, int, int]:
     """Return the direct-send privacy objective for an admissible group set."""
-    utxos = [utxo for group in groups for utxo in group.utxos]
-    outpoints = tuple(sorted(utxo.outpoint for utxo in utxos))
-    return len(groups), len(utxos), sum(utxo.value for utxo in utxos), outpoints
+    return (
+        len(groups),
+        sum(len(group.utxos) for group in groups),
+        sum(group.value for group in groups),
+    )
 
 
 def _direct_send_greedy_baseline(
@@ -148,7 +151,7 @@ def select_direct_send_utxos(
     min_confirmations: int = 1,
     dust_threshold: int = 546,
     restrict_md0: bool = True,
-    max_search_nodes: int = 100_000,
+    max_search_nodes: int = 1_000_000,
     excluded_outpoints: set[tuple[str, int]] | None = None,
 ) -> DirectSendSelection:
     """Select direct-send inputs without joining independent script clusters.
@@ -223,7 +226,7 @@ def select_direct_send_utxos(
     )
     best_groups: tuple[_DirectSendScriptGroup, ...] | None = None
     best_result: DirectSendSelection | None = None
-    best_score: tuple[int, int, int, tuple[str, ...]] | None = None
+    best_score: tuple[int, int, int] | None = None
     if baseline is not None:
         best_groups, best_result = baseline
         best_score = _direct_send_score(best_groups)
@@ -231,45 +234,70 @@ def select_direct_send_utxos(
     nodes_visited = 0
     search_exhausted = False
     search_group_limit = len(best_groups) if best_groups is not None else len(groups)
+    # Largest first, so the next groups in line bound what a branch can still reach.
+    groups.sort(key=lambda group: (-group.value, len(group.utxos), group.scriptpubkey))
+    cheapest_input = min(eligible_utxos, key=lambda utxo: utxo.is_p2wsh)
 
-    def search_group_count(
-        candidates: list[_DirectSendScriptGroup],
-        required_count: int,
-        start: int,
-        selected_groups: list[_DirectSendScriptGroup],
-    ) -> bool:
-        """Search one script-group count, returning False when the node cap hits."""
+    def search_group_count(candidates: list[_DirectSendScriptGroup], required_count: int) -> bool:
+        """Search one script-group count, returning False when the node cap hits.
+
+        Skips branches that cannot reach the amount plus the lowest possible fee,
+        and branches that cannot beat the best selection found so far.
+        """
         nonlocal best_groups, best_result, best_score, nodes_visited
-        if len(selected_groups) == required_count:
+        min_fee, _ = estimate_direct_send_fee(
+            [cheapest_input] * required_count, destination, fee_rate, has_change=False
+        )
+        min_value = amount_sats + min_fee
+        prefix = [0, *accumulate(group.value for group in candidates)]
+        count = len(candidates)
+        chosen: list[int] = []
+        value = inputs = index = 0
+        while True:
             nodes_visited += 1
             if nodes_visited > max_search_nodes:
                 return False
-            candidate_groups = tuple(selected_groups)
-            candidate_utxos = sorted(
-                [utxo for group in candidate_groups for utxo in group.utxos],
-                key=lambda utxo: utxo.outpoint,
-            )
-            result = _evaluate_direct_send_selection(
-                candidate_utxos, amount_sats, destination, fee_rate, dust_threshold
-            )
-            if result is None:
+            remaining = required_count - len(chosen)
+            if remaining == 0:
+                nodes_visited += inputs  # sizing a full candidate costs one step per input
+                candidate_groups = tuple(candidates[i] for i in chosen)
+                result = _evaluate_direct_send_selection(
+                    sorted(
+                        (utxo for group in candidate_groups for utxo in group.utxos),
+                        key=lambda utxo: utxo.outpoint,
+                    ),
+                    amount_sats,
+                    destination,
+                    fee_rate,
+                    dust_threshold,
+                )
+                if result is not None:
+                    best_groups, best_result = candidate_groups, result
+                    best_score = (required_count, inputs, value)
+                    if inputs == required_count and value == min_value:
+                        return True
+            elif (
+                index + remaining <= count
+                and value + prefix[index + remaining] - prefix[index] >= min_value
+            ):
+                group = candidates[index]
+                lowest_score = (
+                    required_count,
+                    inputs + len(group.utxos) + remaining - 1,
+                    value + group.value + prefix[count] - prefix[count - remaining + 1],
+                )
+                if best_score is None or lowest_score < best_score:
+                    chosen.append(index)
+                    value += group.value
+                    inputs += len(group.utxos)
+                index += 1
+                continue
+            if not chosen:
                 return True
-            score = _direct_send_score(candidate_groups)
-            if best_score is None or score < best_score:
-                best_groups = candidate_groups
-                best_result = result
-                best_score = score
-            return True
-
-        remaining_needed = required_count - len(selected_groups)
-        last_start = len(candidates) - remaining_needed
-        for index in range(start, last_start + 1):
-            selected_groups.append(candidates[index])
-            if not search_group_count(candidates, required_count, index + 1, selected_groups):
-                selected_groups.pop()
-                return False
-            selected_groups.pop()
-        return True
+            index = chosen.pop()
+            value -= candidates[index].value
+            inputs -= len(candidates[index].utxos)
+            index += 1
 
     for group_count in range(1, search_group_limit + 1):
         candidates = groups
@@ -277,7 +305,7 @@ def select_direct_send_utxos(
             candidates = [group for group in groups if group.all_coinjoin_outputs]
         if len(candidates) < group_count:
             continue
-        if not search_group_count(candidates, group_count, 0, []):
+        if not search_group_count(candidates, group_count):
             search_exhausted = True
             break
         if best_groups is not None and len(best_groups) == group_count:
