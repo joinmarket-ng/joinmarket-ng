@@ -137,6 +137,29 @@ class TestEstimatePlanCosts:
         assert est.maker_phase_count == maker
         assert len(est.phases) == taker + maker
 
+    @pytest.mark.parametrize("mixdepth_count", [2, 3, 4, 5, 7])
+    def test_internal_spends_wrap_at_the_wallet_mixdepth_count(self, mixdepth_count: int) -> None:
+        """Coins swept out of the last mixdepth still count in later phases."""
+        balances = dict.fromkeys(range(mixdepth_count), 0)
+        balances[0] = 100_000_000
+        balances[mixdepth_count - 1] = 50_000_000
+        plan = PlanBuilder(
+            "w",
+            TumbleParameters(destinations=["addr1"], mixdepth_balances=balances, seed=1),
+        ).build()
+
+        estimate = estimate_plan_costs(
+            plan,
+            mixdepth_balances=balances,
+            max_cj_fee_abs_sats=0,
+            max_cj_fee_rel="0.001",
+        )
+
+        # With one destination the final sweep spends the whole wallet.
+        final_sweep = plan.phases[-1]
+        assert isinstance(final_sweep, TakerCoinjoinPhase)
+        assert estimate.phases[-1].max_cj_fee_sats == 150_000 * final_sweep.counterparty_count
+
     def test_total_max_fee_is_cj_plus_miner(self) -> None:
         plan = _build_plan()
         est = estimate_plan_costs(
