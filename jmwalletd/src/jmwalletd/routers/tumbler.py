@@ -50,7 +50,7 @@ from tumbler.plan import (
     is_safely_resumable_confirmation_wait,
     reset_plan_for_resume,
 )
-from tumbler.runner import RunnerContext, TumbleRunner
+from tumbler.runner import RunnerContext, TumbleRunner, reject_shown_destinations
 
 from jmcore.paths import write_nick_state
 from jmcore.settings import get_settings
@@ -363,6 +363,7 @@ async def create_plan(
 
     try:
         plan = PlanBuilder(wallet_name=walletname, params=params).build()
+        reject_shown_destinations(plan.destinations, get_settings().get_data_dir())
     except ValueError as exc:
         raise InvalidRequestFormat(str(exc)) from exc
 

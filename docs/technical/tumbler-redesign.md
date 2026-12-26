@@ -242,7 +242,8 @@ Current retry behavior is intentionally narrow:
   longer pays that address. If no later pending taker phase spends from the
   mixdepth the `INTERNAL` deposit would land in (notably the plan's final
   external sweep), the plan fails instead and asks for a new address. The
-  taker's transaction history decides this, so it also holds for resumed plans.
+  taker's transaction history decides this, so it also holds for resumed plans,
+  and creating a new plan with such an address is rejected.
 - A configurable retry delay is applied before the next attempt. Confirmation-
   age style failures such as `No eligible UTXOs in mixdepth` and PoDLE age
   failures are surfaced through taker failure text so the operator can tell the

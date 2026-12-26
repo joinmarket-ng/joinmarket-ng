@@ -36,6 +36,8 @@ from tumbler.persistence import load_plan, plan_path, save_plan
 from tumbler.plan import PhaseStatus, Plan, PlanStatus, TakerCoinjoinPhase
 
 from jmcore.paths import read_nick_state
+from jmcore.settings import get_settings
+from jmwallet.history import append_history_entry, create_taker_history_entry
 from jmwalletd.deps import get_daemon_state
 from jmwalletd.state import CoinjoinState, DaemonState
 
@@ -168,6 +170,52 @@ class TestCreatePlan:
         )
         assert response.status_code == 400
         assert error in response.json()["message"]
+
+    @pytest.mark.parametrize(("completed", "status_code"), [(False, 400), (True, 201)])
+    def test_create_plan_rejects_only_exits_from_failed_rounds(
+        self,
+        app_with_wallet: TestClient,
+        auth_token: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        completed: bool,
+        status_code: int,
+    ) -> None:
+        taker_dir = tmp_path / "taker-data"
+        taker_dir.mkdir()
+        settings = get_settings().model_copy(update={"data_dir": taker_dir})
+        monkeypatch.setattr("jmwalletd.routers.tumbler.get_settings", lambda: settings)
+        entry = create_taker_history_entry(
+            maker_nicks=["J5evil"],
+            cj_amount=1_000_000,
+            total_maker_fees=0,
+            mining_fee=0,
+            destination=self._REGTEST_DESTINATIONS[1],
+            change_address="",
+            source_mixdepth=0,
+            selected_utxos=[("aa" * 32, 0)],
+            txid="",
+        )
+        entry.success = completed
+        append_history_entry(entry, data_dir=taker_dir)
+        state = get_daemon_state()
+        state.wallet_service.network = "regtest"
+
+        response = app_with_wallet.post(
+            f"/api/v1/wallet/{WALLET}/tumbler/plan",
+            json={
+                "destinations": [
+                    self._REGTEST_DESTINATIONS[0],
+                    self._REGTEST_DESTINATIONS[1].upper(),
+                ]
+            },
+            headers=_auth(auth_token),
+        )
+
+        assert response.status_code == status_code, response.text
+        assert plan_path(WALLET, state.data_dir).exists() is completed
+        if not completed:
+            assert "position 2" in response.json()["message"]
 
     def test_create_fresh_plan_persists_pending(
         self,

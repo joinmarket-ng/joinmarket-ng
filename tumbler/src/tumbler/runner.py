@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -64,6 +64,35 @@ _SHOWN_DESTINATION_ERROR = (
     "Makers saw this exit address in a CoinJoin that did not complete, so paying it now "
     "would link it to your coins. Start a new plan with a new address."
 )
+
+
+def _shown_destinations(data_dir: Path | None) -> set[str]:
+    """Return casefolded addresses makers may have seen in an unfinished round.
+
+    A maker that receives ``!tx`` and withholds ``!sig`` knows every output of
+    that round. The taker records the destination before sending ``!tx``, so
+    the history also covers crashes and resumed plans.
+    """
+    return {
+        entry.destination_address.casefold()
+        for entry in read_history(data_dir, role_filter="taker")
+        if entry.destination_address and not entry.success
+    }
+
+
+def reject_shown_destinations(destinations: Sequence[str], data_dir: Path) -> None:
+    """Raise ``ValueError`` if a new plan would pay an address makers already saw.
+
+    ``data_dir`` is the taker's data directory, where its history is stored.
+    """
+    shown = _shown_destinations(data_dir)
+    positions = [str(i) for i, d in enumerate(destinations, start=1) if d.casefold() in shown]
+    if positions:
+        raise ValueError(
+            f"Makers saw the destination at position {', '.join(positions)} in an earlier "
+            "CoinJoin that did not complete, so paying it now would link it to your coins. "
+            "Use a new address."
+        )
 
 
 def _accepts_maker_penalty(do_coinjoin: Callable[..., Any]) -> bool:
@@ -504,18 +533,15 @@ class TumbleRunner:
     def _avoid_shown_destination(self, phase: TakerCoinjoinPhase) -> bool:
         """Keep ``phase`` from paying an address makers saw in a failed round.
 
-        A maker that receives ``!tx`` and withholds ``!sig`` knows every output
-        of that round. Paying the same address later tells it which output is
-        ours. The taker records the destination before sending ``!tx``, so the
-        history also covers crashes and resumed plans.
+        Paying the same address later would tell those makers which output of
+        the failed round is ours.
 
         The phase moves to ``INTERNAL`` when a later phase spends the deposit.
         Returns ``False`` when it cannot continue without a new address.
         """
         destination = phase.destination
-        if destination == "INTERNAL" or not any(
-            entry.destination_address == destination and not entry.success
-            for entry in read_history(self._history_dir, role_filter="taker")
+        if destination == "INTERNAL" or destination.casefold() not in _shown_destinations(
+            self._history_dir
         ):
             return True
         if not self._later_phase_spends_internal_deposit(phase):

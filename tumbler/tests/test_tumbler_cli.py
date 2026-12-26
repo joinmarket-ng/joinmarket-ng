@@ -17,6 +17,7 @@ import pytest
 import typer
 from jmcore.paths import read_nick_state
 from jmcore.settings import JoinMarketSettings
+from jmwallet.history import append_history_entry, create_taker_history_entry
 from jmwallet.wallet.spend import ExcessiveFeeRateError
 from loguru import logger
 from pydantic import SecretStr
@@ -32,7 +33,7 @@ from tumbler.cli import (
     app,
     resolve_runner_pacing,
 )
-from tumbler.persistence import save_plan
+from tumbler.persistence import plan_path, save_plan
 from tumbler.plan import Plan, PlanStatus, TakerCoinjoinPhase
 
 runner = CliRunner()
@@ -611,6 +612,25 @@ class TestPlanFewDestinationsGate:
             "destination addresses are recommended" not in (result.stdout or "")
             or "destination addresses are recommended" in result.stdout
         )
+
+    def test_rejects_a_destination_makers_saw(self, tmp_path: Path) -> None:
+        append_history_entry(
+            create_taker_history_entry(
+                maker_nicks=["J5evil"],
+                cj_amount=1_000_000,
+                total_maker_fees=0,
+                mining_fee=0,
+                destination="tb1qcfyfz4z5nwq0fk6qqjh6h74rsfghqtn5mgn2fj",
+                change_address="",
+                source_mixdepth=0,
+                selected_utxos=[("aa" * 32, 0)],
+                txid="",
+            ),
+            data_dir=tmp_path,
+        )
+        result = self._invoke(tmp_path, ["--allow-few-destinations"])
+        assert result.exit_code == 1
+        assert not plan_path("default", tmp_path).exists()
 
     def test_override_allows_single_destination(self, tmp_path: Path) -> None:
         result = self._invoke(tmp_path, ["--allow-few-destinations"])

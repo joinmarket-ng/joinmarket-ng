@@ -43,7 +43,7 @@ from tumbler.persistence import (
     delete_plan as delete_plan_on_disk,
 )
 from tumbler.plan import MIN_DESTINATIONS, Plan, PlanStatus, reset_plan_for_resume
-from tumbler.runner import RunnerContext, TumbleRunner
+from tumbler.runner import RunnerContext, TumbleRunner, reject_shown_destinations
 
 app = SortedTyper(
     name="jm-tumbler",
@@ -453,6 +453,12 @@ def plan_command(
     except ValueError as exc:
         logger.error("Could not build tumbler plan.")
         logger.bind(sensitive=True).error("Tumbler plan build detail: {}", exc)
+        raise typer.Exit(1)
+
+    try:
+        reject_shown_destinations(plan.destinations, data_dir)
+    except ValueError as exc:
+        logger.error("{}", exc)
         raise typer.Exit(1)
 
     path = save_plan(plan, data_dir)
