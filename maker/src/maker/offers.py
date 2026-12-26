@@ -320,9 +320,9 @@ class OfferManager:
           max_size_override)``.  When the maker advertises exactly one
           relative offer and one absolute offer, the absolute offer is
           capped at the fee intersection
-          ``x = randomized_abs_fee / randomized_rel_fee`` and the
-          relative offer is floored at the same point so the two offers
-          cover disjoint, contiguous size ranges:
+          ``x = (randomized_abs_fee + rel_txfee) / randomized_rel_fee``
+          and the relative offer is floored at the same point so the two
+          offers cover disjoint, contiguous size ranges:
 
           * abs offer: ``[cfg.min_size, intersection]``
           * rel offer: ``[intersection, max_available]``
@@ -374,12 +374,16 @@ class OfferManager:
             # configured as zero); skip the auto-split.
             return empty
 
-        intersection = int(randomized_abs_fee / randomized_rel_fee)
+        # The absolute offer's wire fee already includes its txfee contribution,
+        # but the relative offer pays its contribution out of the CJ fee. Add it
+        # here so both offers net the maker the same at the boundary; otherwise
+        # the relative offer earns less there and can even lose money.
+        rel_randomized_txfee = randomized_fees[rel_idx][1]
+        intersection = int((randomized_abs_fee + rel_randomized_txfee) / randomized_rel_fee)
 
         # Lower floor for the abs offer is its own configured min_size.
         abs_min = abs_cfg.min_size
         # Use the same exact requirement calculation as fill-time selection.
-        rel_randomized_txfee = randomized_fees[rel_idx][1]
         rel_offer = self._offer_terms(
             rel_idx,
             rel_cfg,
@@ -426,7 +430,8 @@ class OfferManager:
         overrides[rel_idx] = (intersection, None)
         logger.info(
             f"Dual-offer auto-split at CJ amount {intersection} sats "
-            f"(randomized abs={randomized_abs_fee} sats / randomized rel={randomized_rel_fee}): "
+            f"((randomized abs={randomized_abs_fee} sats + rel txfee={rel_randomized_txfee} sats) "
+            f"/ randomized rel={randomized_rel_fee}): "
             f"abs offer covers [{abs_min}, {intersection}], "
             f"rel offer covers [{intersection}, {rel_max_ceiling}]"
         )
