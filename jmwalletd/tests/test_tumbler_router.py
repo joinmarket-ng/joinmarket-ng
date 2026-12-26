@@ -36,7 +36,6 @@ from tumbler.persistence import load_plan, plan_path, save_plan
 from tumbler.plan import PhaseStatus, Plan, PlanStatus, TakerCoinjoinPhase
 
 from jmcore.paths import read_nick_state
-from jmcore.settings import get_settings
 from jmwallet.history import append_history_entry, create_taker_history_entry
 from jmwalletd.deps import get_daemon_state
 from jmwalletd.state import CoinjoinState, DaemonState
@@ -176,15 +175,10 @@ class TestCreatePlan:
         self,
         app_with_wallet: TestClient,
         auth_token: str,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
         completed: bool,
         status_code: int,
     ) -> None:
-        taker_dir = tmp_path / "taker-data"
-        taker_dir.mkdir()
-        settings = get_settings().model_copy(update={"data_dir": taker_dir})
-        monkeypatch.setattr("jmwalletd.routers.tumbler.get_settings", lambda: settings)
+        state = get_daemon_state()
         entry = create_taker_history_entry(
             maker_nicks=["J5evil"],
             cj_amount=1_000_000,
@@ -197,8 +191,7 @@ class TestCreatePlan:
             txid="",
         )
         entry.success = completed
-        append_history_entry(entry, data_dir=taker_dir)
-        state = get_daemon_state()
+        append_history_entry(entry, data_dir=state.data_dir)
         state.wallet_service.network = "regtest"
 
         response = app_with_wallet.post(

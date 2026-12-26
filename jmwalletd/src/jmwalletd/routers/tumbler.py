@@ -366,7 +366,7 @@ async def create_plan(
 
     try:
         plan = PlanBuilder(wallet_name=walletname, params=params).build()
-        reject_shown_destinations(plan.destinations, get_settings().get_data_dir())
+        reject_shown_destinations(plan.destinations, state.data_dir)
     except ValueError as exc:
         raise InvalidRequestFormat(str(exc)) from exc
 
