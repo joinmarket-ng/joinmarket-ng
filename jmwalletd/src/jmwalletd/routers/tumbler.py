@@ -26,6 +26,7 @@ semantics stay in :mod:`tumbler`.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any, cast
 
 from fastapi import APIRouter, Depends, Response
@@ -256,6 +257,7 @@ def build_tumbler_taker_config(
     taker_config_cls: Any,
     config_overrides: dict[str, dict[str, str]] | None = None,
     passphrase: str = "",
+    data_dir: Path | None = None,
 ) -> Any:
     """Build a ``TakerConfig`` for a tumbler taker phase.
 
@@ -287,6 +289,7 @@ def build_tumbler_taker_config(
         jm_settings,
         mnemonic,
         passphrase,
+        data_dir=data_dir,
         amount=getattr(phase, "amount", 0) or 0,
         destination="",
         mixdepth=getattr(phase, "mixdepth", 0),
@@ -477,6 +480,7 @@ async def start_plan(
             taker_config_cls=TakerConfig,
             config_overrides=state.config_overrides,
             passphrase=passphrase,
+            data_dir=state.data_dir,
         )
         return Taker(wallet=ws, backend=backend, config=config)
 
