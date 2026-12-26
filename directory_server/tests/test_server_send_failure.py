@@ -5,7 +5,7 @@ These tests verify that when sending to a peer fails, the peer is properly
 cleaned up from both the connection mapping and the peer registry.
 """
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from jmcore.models import MessageEnvelope, NetworkType, PeerInfo, PeerStatus
@@ -180,7 +180,7 @@ class TestHandleSendFailed:
     async def test_send_failure_cleans_generation_state_and_broadcasts_disconnect(
         self, server, sample_peer
     ):
-        failed_connection = AsyncMock()
+        failed_connection = AsyncMock(abort=Mock())
         observer_connection = AsyncMock()
         peer_key = server.peer_registry.register(sample_peer, "failed").peer_key
         server.peer_key_to_conn_id[peer_key] = "failed"
@@ -204,14 +204,14 @@ class TestHandleSendFailed:
         assert server.message_router.get_offer_stats()["total_offers"] == 0
         assert (peer_key, "failed") not in server.heartbeat.pong_pending
         assert server.connections.get("failed") is None
-        failed_connection.close.assert_awaited_once()
+        failed_connection.abort.assert_called_once_with()
         sent = MessageEnvelope.from_bytes(observer_connection.send.await_args.args[0])
         assert sent.message_type == MessageType.PEERLIST
         assert sent.payload == f"{sample_peer.nick};{sample_peer.location_string};D"
 
     @pytest.mark.anyio
     async def test_send_failure_preserves_peer_with_same_location(self, server, sample_peer):
-        failed_connection = AsyncMock()
+        failed_connection = AsyncMock(abort=Mock())
         surviving_connection = AsyncMock()
         peer_key = server.peer_registry.register(sample_peer, "failed").peer_key
         server.peer_key_to_conn_id[peer_key] = "failed"

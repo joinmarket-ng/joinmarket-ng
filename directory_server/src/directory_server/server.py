@@ -15,7 +15,7 @@ from weakref import WeakValueDictionary
 
 from jmcore.models import MessageEnvelope, NetworkType, PeerInfo, PeerStatus
 from jmcore.network import ConnectionError as PeerConnectionError
-from jmcore.network import ConnectionPool, TCPConnection
+from jmcore.network import ConnectionPool, TCPConnection, close_or_abort
 from jmcore.nick_auth import (
     NickAuthChallenge,
     NickAuthMode,
@@ -587,11 +587,7 @@ class DirectoryServer:
             )
             connection = self.connections.get(displaced.connection_id)
             if connection is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(
-                        connection.close(),
-                        timeout=min(self.nick_auth_timeout, 5.0),
-                    )
+                await close_or_abort(connection)
 
     async def _rollback_registration(self, peer_key: str, connection_id: str) -> None:
         await self._remove_owned_peer_state(
@@ -644,14 +640,17 @@ class DirectoryServer:
                 )
         return peer
 
-    async def _close_connection_generation(self, connection_id: str) -> None:
+    def _abort_connection(self, connection_id: str) -> None:
+        """Disconnect an unresponsive peer without waiting for it to read anything.
+
+        This also wakes any send blocked on the peer, which may hold its owner lock.
+        """
         self.rate_limiter.remove_peer(connection_id)
         connection = self.connections.get(connection_id)
         if connection is None:
             return
         self.connections.remove(connection_id)
-        with contextlib.suppress(Exception):
-            await connection.close()
+        connection.abort()
 
     async def _handle_peer_messages(
         self, connection: TCPConnection, conn_id: str, peer_key: str
@@ -766,10 +765,7 @@ class DirectoryServer:
             self.rate_limiter.remove_peer(conn_id)
         finally:
             self.connections.remove(conn_id)
-            try:
-                await connection.close()
-            except Exception as e:
-                logger.bind(sensitive=True).trace(f"Error closing connection: {e}")
+            await close_or_abort(connection)
 
     async def _send_to_peer(
         self,
@@ -819,6 +815,7 @@ class DirectoryServer:
         ):
             return
 
+        self._abort_connection(expected_connection_id)
         peer_info = await self._remove_owned_peer_state(
             peer_key,
             expected_connection_id,
@@ -830,7 +827,6 @@ class DirectoryServer:
         spawn_task(
             get_notifier().notify_peer_disconnected(peer_info.nick, self.peer_registry.count())
         )
-        await self._close_connection_generation(expected_connection_id)
 
     async def _evict_peer(
         self,
@@ -840,8 +836,8 @@ class DirectoryServer:
     ) -> None:
         """Evict a peer due to heartbeat timeout.
 
-        Broadcasts disconnect, unregisters from registry, closes the
-        underlying TCP connection, and cleans up all mappings.
+        Aborts the underlying TCP connection, unregisters from registry,
+        broadcasts disconnect, and cleans up all mappings.
         """
         expected_connection_id = expected_connection_id or self.peer_registry.get_connection_id(
             peer_key
@@ -855,6 +851,7 @@ class DirectoryServer:
             return
 
         logger.bind(sensitive=True).info(f"Evicting peer {peer_info.nick} ({peer_key}): {reason}")
+        self._abort_connection(expected_connection_id)
         removed_peer = await self._remove_owned_peer_state(peer_key, expected_connection_id)
         if removed_peer is None:
             return
@@ -864,7 +861,6 @@ class DirectoryServer:
                 self.peer_registry.count(),
             )
         )
-        await self._close_connection_generation(expected_connection_id)
 
     def is_healthy(self) -> bool:
         return (

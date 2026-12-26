@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 # Reference: jmdaemon/onionmc.py self.hostid = "onion-network"
 ONION_HOSTID = "onion-network"
 
+_GRACEFUL_CLOSE_TIMEOUT_SEC = 2.0
+
 
 class ConnectionError(Exception):
     pass
@@ -37,6 +39,10 @@ class Connection(ABC):
 
     @abstractmethod
     async def close(self) -> None:
+        pass
+
+    @abstractmethod
+    def abort(self) -> None:
         pass
 
     @abstractmethod
@@ -117,6 +123,20 @@ class TCPConnection(Connection):
         return self._connected
 
 
+async def close_or_abort(
+    connection: Connection, timeout: float = _GRACEFUL_CLOSE_TIMEOUT_SEC
+) -> None:
+    """Close after flushing, or abort if the peer does not read the rest in time.
+
+    A graceful close alone never finishes while the peer refuses to read.
+    """
+    try:
+        await asyncio.wait_for(connection.close(), timeout=timeout)
+    except Exception as e:
+        logger.bind(sensitive=True).trace(f"Aborting connection that did not close: {e!r}")
+        connection.abort()
+
+
 class ConnectionPool:
     def __init__(self, max_connections: int = 1000):
         self.max_connections = max_connections
@@ -135,9 +155,7 @@ class ConnectionPool:
             del self.connections[peer_id]
 
     async def close_all(self) -> None:
-        connections_snapshot = list(self.connections.values())
-        for conn in connections_snapshot:
-            await conn.close()
+        await asyncio.gather(*(close_or_abort(conn) for conn in self.connections.values()))
         self.connections.clear()
 
     def __len__(self) -> int:
