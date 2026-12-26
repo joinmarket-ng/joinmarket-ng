@@ -431,7 +431,8 @@
 # To run BOTH offer types simultaneously, use the CLI flag --dual-offers
 # In dual-offer mode the maker advertises one relative and one absolute
 # offer.  Their size ranges are split automatically at the fee
-# intersection x = cj_fee_absolute / cj_fee_relative:
+# intersection x = (cj_fee_absolute + tx_fee_contribution) / cj_fee_relative,
+# where both offers earn the maker the same after its mining fee contribution:
 #   - absolute offer covers small CJs in [min_size, x]
 #     (guarantees a flat minimum profit per join)
 #   - relative offer covers large CJs in [x, max_balance]
