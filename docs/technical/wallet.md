@@ -428,6 +428,8 @@ the BIP32 master fingerprint (`wallet_fingerprint`, first 4 bytes of `m/0`),
 so commands like `jm-wallet history` and `jm-wallet info` filter to the
 correct wallet automatically when a mnemonic is supplied.
 
+History times are recorded in UTC with an explicit offset. Older rows have no offset; they are read as local time in the time zone of the process reading them and stay unchanged on disk. Older versions cannot monitor pending rows that carry an offset, so restart every component sharing the data directory when upgrading, and let pending transactions settle before downgrading.
+
 The history file is plaintext privacy-sensitive metadata. It can contain
 wallet fingerprints, transaction IDs, amounts, fees, destination addresses,
 counterparty counts, and failure details. Protect the data directory and its

@@ -638,13 +638,13 @@ def _row_to_entry(row: Mapping[str, str | None]) -> TransactionHistoryEntry | No
 
     try:
         return TransactionHistoryEntry(
-            timestamp=_normalize_history_timestamp(_get("timestamp")),
-            completed_at=_normalize_history_timestamp(_get("completed_at")),
+            timestamp=_get("timestamp"),
+            completed_at=_get("completed_at"),
             role=cast(HistoryRole, _get("role", "taker")),
             success=_get("success", "True").lower() == "true",
             failure_reason=_get("failure_reason"),
             confirmations=int(_get("confirmations", "0") or 0),
-            confirmed_at=_normalize_history_timestamp(_get("confirmed_at")),
+            confirmed_at=_get("confirmed_at"),
             txid=_get("txid"),
             cj_amount=int(_get("cj_amount", "0") or 0),
             peer_count=(
@@ -740,8 +740,9 @@ def _write_history_entries_atomic(
     temp_path: Path | None = None
 
     # Write oldest-first so the file stays in chronological order and new
-    # appends (which go to the end) remain consistent.
-    sorted_entries = sorted(entries, key=lambda e: e.timestamp)
+    # appends (which go to the end) remain consistent. Rows may mix legacy local
+    # times and UTC times, so compare instants while writing the values as stored.
+    sorted_entries = sorted(entries, key=lambda e: _normalize_history_timestamp(e.timestamp))
 
     try:
         _ensure_regular_owner_only(history_path)
@@ -806,7 +807,7 @@ def read_history(
     wallet_fingerprint: str | None = None,
 ) -> list[TransactionHistoryEntry]:
     """
-    Read transaction history from the CSV file.
+    Read transaction history from the CSV file, with times converted to UTC.
 
     Args:
         data_dir: Optional data directory (defaults to get_default_data_dir())
@@ -856,6 +857,11 @@ def read_history(
     if wallet_fingerprint is not None:
         entries = [entry for entry in entries if entry.wallet_fingerprint == wallet_fingerprint]
 
+    for entry in entries:
+        entry.timestamp = _normalize_history_timestamp(entry.timestamp)
+        entry.completed_at = _normalize_history_timestamp(entry.completed_at)
+        entry.confirmed_at = _normalize_history_timestamp(entry.confirmed_at)
+
     # Sort by timestamp (most recent first) and apply limit
     entries.sort(key=lambda e: e.timestamp, reverse=True)
     if limit:
@@ -865,7 +871,12 @@ def read_history(
 
 
 def _read_history_entries_unlocked(history_path: Path) -> list[TransactionHistoryEntry]:
-    """Read entries while the caller holds the history lock when needed."""
+    """Read entries while the caller holds the history lock when needed.
+
+    Times are returned exactly as stored. Legacy rows do not record their zone,
+    and a process in another zone (such as a UTC container sharing the data
+    directory) would persist a wrong guess when it rewrites the file.
+    """
     entries: list[TransactionHistoryEntry] = []
     try:
         fd = _open_owner_only_regular(history_path, os.O_RDONLY)

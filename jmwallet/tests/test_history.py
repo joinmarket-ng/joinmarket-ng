@@ -4662,6 +4662,27 @@ class TestHistoryTimestampTimeZones:
 
         assert [entry.txid for entry in read_history(tmp_path)] == ["newer", "older"]
 
+    def test_rewrite_keeps_legacy_times_as_stored(self, tmp_path: Path) -> None:
+        legacy = TransactionHistoryEntry(
+            timestamp="2026-12-20T17:40:50.931163",
+            completed_at="2026-12-20T18:10:50.931163",
+            confirmed_at="2026-12-20T18:10:50.931163",
+            txid="legacy",
+        )
+        newer = TransactionHistoryEntry(
+            timestamp="2026-12-20T13:00:00+00:00", txid="newer", success=False
+        )
+        append_history_entry(newer, tmp_path)
+        append_history_entry(legacy, tmp_path)
+
+        assert update_transaction_confirmation("newer", 1, tmp_path)
+
+        with open(tmp_path / "history.csv", newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        assert [row["txid"] for row in rows] == ["legacy", "newer"]
+        for column in ("timestamp", "completed_at", "confirmed_at"):
+            assert rows[0][column] == getattr(legacy, column)
+
     def test_yield_generator_report_uses_utc(self, tmp_path: Path) -> None:
         append_history_entry(
             TransactionHistoryEntry(
