@@ -482,6 +482,7 @@ class TestDoCoinjoin:
         assert kwargs["network"] == NetworkType.SIGNET
         assert kwargs["bitcoin_network"] == NetworkType.REGTEST
         assert kwargs["directory_servers"] == expected_dirs
+        assert kwargs["data_dir"] == state.data_dir
         assert kwargs["socks_host"] == "127.0.0.1"
         assert kwargs["socks_port"] == 9050
         assert kwargs["stream_isolation"] is False

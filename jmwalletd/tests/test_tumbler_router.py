@@ -803,6 +803,41 @@ class TestStartPlan:
         nick_change_callback("J5OldTumblerMaker", "J5RotatedTumblerMaker")
         assert read_nick_state(get_daemon_state().data_dir, "maker") == "J5RotatedTumblerMaker"
 
+    def test_start_taker_factory_uses_daemon_data_dir(
+        self,
+        app_with_wallet: TestClient,
+        auth_token: str,
+        plan_on_disk: Plan,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Tumbler taker phases read the daemon's ``--data-dir``, not the default."""
+        from jmcore.settings import JoinMarketSettings
+
+        class CapturingRunner:
+            context: Any
+
+            def __init__(self, plan: Plan, context: Any) -> None:
+                self.plan = plan
+                type(self).context = context
+
+            async def run(self) -> Plan:
+                return self.plan
+
+        monkeypatch.setattr("jmwalletd.routers.tumbler.get_settings", JoinMarketSettings)
+        monkeypatch.setattr("jmwalletd.routers.tumbler.TumbleRunner", CapturingRunner)
+        monkeypatch.setattr("jmwalletd._backend.get_backend", AsyncMock())
+        taker_cls = MagicMock()
+        monkeypatch.setattr("taker.taker.Taker", taker_cls)
+
+        response = app_with_wallet.post(
+            f"/api/v1/wallet/{WALLET}/tumbler/start",
+            headers=_auth(auth_token),
+        )
+
+        assert response.status_code == 202, response.text
+        asyncio.run(CapturingRunner.context.taker_factory(plan_on_disk.phases[0]))
+        assert taker_cls.call_args.kwargs["config"].data_dir == get_daemon_state().data_dir
+
 
 # ----------------------------------------------------------------------------
 # POST /tumbler/stop

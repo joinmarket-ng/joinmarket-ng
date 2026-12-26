@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
@@ -55,6 +56,7 @@ def build_coinjoin_taker_config(
     taker_config_cls: Any,
     config_overrides: dict[str, dict[str, str]] | None = None,
     passphrase: str = "",
+    data_dir: Path | None = None,
 ) -> Any:
     """Build a ``TakerConfig`` for a one-shot ``do_coinjoin`` request.
 
@@ -84,6 +86,7 @@ def build_coinjoin_taker_config(
         jm_settings,
         mnemonic,
         passphrase,
+        data_dir=data_dir,
         amount=body.amount_sats,
         destination=body.destination,
         mixdepth=body.mixdepth,
@@ -243,6 +246,7 @@ async def do_coinjoin(
                     taker_config_cls=TakerConfig,
                     config_overrides=state.config_overrides,
                     passphrase=passphrase,
+                    data_dir=state.data_dir,
                 )
                 taker = Taker(
                     wallet=ws,
