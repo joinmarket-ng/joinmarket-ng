@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -2026,6 +2027,32 @@ def test_history_command_uses_neutral_amount_for_send() -> None:
         assert len(rows) == 1
         assert rows[0]["amount"] == "666"
         assert rows[0]["cj_amount"] == "0"
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires time.tzset")
+def test_history_table_shows_local_time_and_csv_shows_utc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jmwallet.history import TransactionHistoryEntry, append_history_entry
+
+    append_history_entry(
+        TransactionHistoryEntry(timestamp="2026-12-20T12:10:50+00:00", txid="cd" * 32), tmp_path
+    )
+    args = ["history", "--all-wallets", "--data-dir", str(tmp_path)]
+
+    try:
+        with monkeypatch.context() as patched:
+            patched.setenv("TZ", "Asia/Kolkata")
+            time.tzset()
+            table = runner.invoke(app, args)
+            csv_result = runner.invoke(app, [*args, "--csv"])
+    finally:
+        time.tzset()
+
+    assert "Timestamp (local)" in table.stdout
+    assert "2026-12-20T17:40:50 " in table.stdout
+    rows = list(csv.DictReader(io.StringIO(csv_result.stdout)))
+    assert rows[0]["timestamp"] == "2026-12-20T12:10:50+00:00"
 
 
 def test_generate_with_output_auto_saves():

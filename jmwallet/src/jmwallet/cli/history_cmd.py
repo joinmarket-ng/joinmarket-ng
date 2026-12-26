@@ -232,7 +232,7 @@ def history(
         else:
             print(f"\nCoinJoin History ({len(entries)} entries):")
         print("=" * 140)
-        header = f"{'Timestamp':<20} {'Role':<8} {'Amount':>12} {'Peers':>6}"
+        header = f"{'Timestamp (local)':<20} {'Role':<8} {'Amount':>12} {'Peers':>6}"
         header += f" {'Net Fee':>12} {'TXID':<64}"
         print(header)
         print("-" * 140)
