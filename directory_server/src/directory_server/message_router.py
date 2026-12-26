@@ -5,10 +5,9 @@ Implements Single Responsibility Principle: only handles message routing.
 """
 
 import asyncio
-import contextlib
 import math
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 
 from jmcore.models import MessageEnvelope, NetworkType, PeerInfo, PeerStatus
@@ -19,11 +18,12 @@ from loguru import logger
 from directory_server.peer_registry import PeerRegistry
 
 SendCallback = Callable[[str, bytes, str | None], Awaitable[None]]
-FailedSendCallback = Callable[[str, str], Awaitable[None]]
+# (peer_key, data, connection_id, source nick) -> whether the recipient is still connected
+RelayCallback = Callable[[str, bytes, str, str], bool]
 PongCallback = Callable[[str, str], None]
-BroadcastTarget = tuple[str, str | None] | tuple[str, str | None, str]
+BroadcastTarget = tuple[str, str]
 
-# Default batch size for concurrent broadcasts to limit memory usage
+# Recipients queued before yielding to their writers, which limits memory usage
 # This can be overridden via Settings.broadcast_batch_size
 DEFAULT_BROADCAST_BATCH_SIZE = 50
 _PUBLIC_INGRESS_BYTES_PER_SEC = 32 * 1024
@@ -82,25 +82,31 @@ class PrivateMessageCounts:
     relayed: int = 0
     unknown_target: int = 0
     invalid: int = 0
-    failed: int = 0
 
     def any(self) -> bool:
-        return bool(self.relayed or self.unknown_target or self.invalid or self.failed)
+        return bool(self.relayed or self.unknown_target or self.invalid)
 
 
 class MessageRouter:
+    """Routes messages between handshaked peers.
+
+    Replies to a peer's own request use ``send_callback``, which waits for that peer.
+    Anything forwarded to other peers uses ``relay_callback``, which must not wait, so
+    a recipient that reads slowly never holds up the sender.
+    """
+
     def __init__(
         self,
         peer_registry: PeerRegistry,
         send_callback: SendCallback,
+        relay_callback: RelayCallback,
         broadcast_batch_size: int = DEFAULT_BROADCAST_BATCH_SIZE,
-        on_send_failed: FailedSendCallback | None = None,
         on_pong: PongCallback | None = None,
     ):
         self.peer_registry = peer_registry
         self.send_callback = send_callback
+        self.relay_callback = relay_callback
         self.broadcast_batch_size = broadcast_batch_size
-        self.on_send_failed = on_send_failed
         self.on_pong = on_pong
         # Offers belong to a connection generation, not just a reusable peer key.
         self._peer_offers: dict[tuple[str, str], set[str]] = {}
@@ -281,16 +287,14 @@ class MessageRouter:
         if not self._consume_public_outgoing(offer_owner, len(envelope_bytes), recipient_count):
             return
 
-        # Use generator to avoid building full target list in memory
-        def target_generator() -> Iterator[BroadcastTarget]:
-            for peer_key, peer, target_connection_id in self.peer_registry.iter_connected_owners(
+        targets = (
+            (peer_key, target_connection_id)
+            for peer_key, _peer, target_connection_id in self.peer_registry.iter_connected_owners(
                 from_peer.network
-            ):
-                if peer_key != from_key:
-                    yield (peer_key, peer.nick, target_connection_id)
-
-        # Execute sends in batches to limit memory usage
-        sent_count = await self._batched_broadcast_iter(target_generator(), envelope_bytes)
+            )
+            if peer_key != from_key
+        )
+        sent_count = await self._broadcast(targets, envelope_bytes, source=from_nick)
 
         logger.bind(sensitive=True).trace(
             f"Broadcasted public message from {from_nick} to {sent_count} peers"
@@ -346,101 +350,15 @@ class MessageRouter:
             logger.debug("Dropping public broadcast because outgoing capacity is exhausted")
         return False
 
-    async def _safe_send(
-        self,
-        peer_key: str,
-        data: bytes,
-        nick: str | None = None,
-        expected_connection_id: str | None = None,
-        failed: set[tuple[str, str]] | None = None,
-    ) -> None:
-        """Send with exception handling to prevent one failed send from affecting others."""
-        failed = failed if failed is not None else set()
-        expected_connection_id = expected_connection_id or self.peer_registry.get_connection_id(
-            peer_key
-        )
-        if expected_connection_id is None:
-            return
-        failed_owner = (peer_key, expected_connection_id)
-        # Skip if this peer already failed in current operation
-        if failed_owner in failed:
-            return
-        peer = self.peer_registry.get_by_key(peer_key)
-        if (
-            peer is None
-            or peer.status != PeerStatus.HANDSHAKED
-            or not self.peer_registry.is_current_owner(peer_key, expected_connection_id)
-        ):
-            return
-
-        try:
-            await self._call_send(peer_key, data, expected_connection_id)
-        except Exception as e:
-            logger.warning("Failed to send to peer")
-            logger.bind(sensitive=True).warning(f"Failed to send to {nick or peer_key}: {e}")
-            # Mark peer as failed to prevent repeated attempts
-            failed.add(failed_owner)
-            # Notify server to clean up this peer
-            if self.on_send_failed:
-                try:
-                    await self._call_failed(peer_key, expected_connection_id)
-                except Exception as cleanup_err:
-                    logger.bind(sensitive=True).trace(
-                        f"Error in on_send_failed callback: {cleanup_err}"
-                    )
-
-    async def _batched_broadcast(self, targets: list[BroadcastTarget], data: bytes) -> int:
-        """
-        Broadcast data to targets in batches to limit memory usage.
-
-        Instead of creating all coroutines at once (which caused 2GB+ memory usage),
-        we process in batches of broadcast_batch_size to keep memory bounded.
-
-        Returns the number of targets processed.
-        """
-        return await self._batched_broadcast_iter(iter(targets), data)
-
-    async def _batched_broadcast_iter(self, targets: Iterator[BroadcastTarget], data: bytes) -> int:
-        """
-        Broadcast data to targets from an iterator in batches.
-
-        This is the memory-efficient version that consumes targets lazily,
-        only materializing batch_size items at a time.
-
-        Returns the number of targets processed.
-        """
-        # A disconnect broadcast re-enters this method through on_send_failed, and
-        # broadcasts also run concurrently. Keep failures local to this call.
-        failed: set[tuple[str, str]] = set()
-
-        total_sent = 0
-        batch: list[tuple[str, str | None, str]] = []
-
-        for target in targets:
-            peer_key, nick = target[:2]
-            connection_id = (
-                target[2] if len(target) == 3 else self.peer_registry.get_connection_id(peer_key)
-            )
-            if connection_id is None:
-                continue
-            # Skip peers that have already failed in this broadcast
-            if (peer_key, connection_id) in failed:
-                continue
-            batch.append((peer_key, nick, connection_id))
-
-            if len(batch) >= self.broadcast_batch_size:
-                tasks = [self._safe_send(pk, data, n, cid, failed) for pk, n, cid in batch]
-                await asyncio.gather(*tasks)
-                total_sent += len(batch)
-                batch = []
-
-        # Process remaining items
-        if batch:
-            tasks = [self._safe_send(pk, data, n, cid, failed) for pk, n, cid in batch]
-            await asyncio.gather(*tasks)
-            total_sent += len(batch)
-
-        return total_sent
+    async def _broadcast(self, targets: Iterable[BroadcastTarget], data: bytes, source: str) -> int:
+        """Relay data to every target and return how many are still connected."""
+        relayed = 0
+        for index, (peer_key, connection_id) in enumerate(targets, start=1):
+            relayed += self.relay_callback(peer_key, data, connection_id, source)
+            if index % self.broadcast_batch_size == 0:
+                await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return relayed
 
     async def _handle_private_message(
         self,
@@ -503,22 +421,15 @@ class MessageRouter:
         to_connection_id = self.peer_registry.get_connection_id(to_peer_key)
         if to_connection_id is None:
             return
-        try:
-            await self._call_send(to_peer_key, envelope.to_bytes(), to_connection_id)
-            counts.relayed += 1
-            logger.bind(sensitive=True).debug(
-                f"Successfully routed private message: {from_nick} -> {to_nick}"
-            )
-
-            await self._send_peer_location(to_peer_key, from_peer, to_connection_id)
-        except Exception as e:
-            counts.failed += 1
-            logger.debug("Failed to route private message")
-            logger.bind(sensitive=True).debug(f"Failed to route private message to {to_nick}: {e}")
-            # Notify server to clean up this peer's mapping
-            if self.on_send_failed:
-                with contextlib.suppress(Exception):
-                    await self._call_failed(to_peer_key, to_connection_id)
+        if not self.relay_callback(to_peer_key, envelope.to_bytes(), to_connection_id, from_nick):
+            counts.unknown_target += 1
+            logger.bind(sensitive=True).debug(f"Target peer is disconnecting: {to_nick}")
+            return
+        counts.relayed += 1
+        logger.bind(sensitive=True).debug(f"Relayed private message: {from_nick} -> {to_nick}")
+        self._relay_peer_location(to_peer_key, from_peer, to_connection_id)
+        # Let the recipient's writer run before this sender's next message is read.
+        await asyncio.sleep(0)
 
     async def _handle_peerlist_request(
         self, from_key: str, connection_id: str | None = None
@@ -640,11 +551,11 @@ class MessageRouter:
             f"include_features={include_features})"
         )
 
-    async def _send_peer_location(
+    def _relay_peer_location(
         self,
         to_key: str,
         peer_info: PeerInfo,
-        expected_connection_id: str | None = None,
+        connection_id: str,
     ) -> None:
         if peer_info.onion_address == "NOT-SERVING-ONION":
             return
@@ -660,11 +571,7 @@ class MessageRouter:
             )
         entry = create_peerlist_entry(peer_info.nick, peer_info.location_string, features=features)
         envelope = MessageEnvelope(message_type=MessageType.PEERLIST, payload=entry)
-
-        try:
-            await self._call_send(to_key, envelope.to_bytes(), expected_connection_id)
-        except Exception as e:
-            logger.bind(sensitive=True).trace(f"Failed to send peer location: {e}")
+        self.relay_callback(to_key, envelope.to_bytes(), connection_id, peer_info.nick)
 
     async def broadcast_peer_disconnect(
         self,
@@ -684,17 +591,14 @@ class MessageRouter:
         # Pre-serialize envelope once instead of per-peer
         envelope_bytes = envelope.to_bytes()
 
-        # Use generator to avoid building full target list in memory
-        def target_generator() -> Iterator[BroadcastTarget]:
-            for target_key, p, target_connection_id in self.peer_registry.iter_connected_owners(
+        targets = (
+            (target_key, target_connection_id)
+            for target_key, _peer, target_connection_id in self.peer_registry.iter_connected_owners(
                 network
-            ):
-                if target_key == peer_key:
-                    continue
-                yield (target_key, p.nick, target_connection_id)
-
-        # Execute sends in batches to limit memory usage
-        sent_count = await self._batched_broadcast_iter(target_generator(), envelope_bytes)
+            )
+            if target_key != peer_key
+        )
+        sent_count = await self._broadcast(targets, envelope_bytes, source=peer.nick)
 
         logger.bind(sensitive=True).info(
             f"Broadcasted disconnect for {peer.nick} to {sent_count} peers"
@@ -714,16 +618,15 @@ class MessageRouter:
             payload=entry,
         ).to_bytes()
 
-        def target_generator() -> Iterator[BroadcastTarget]:
-            for (
-                target_key,
-                target,
-                target_connection_id,
-            ) in self.peer_registry.iter_connected_owners(peer.network):
-                if target_connection_id != connection_id and target.nick != peer.nick:
-                    yield (target_key, target.nick, target_connection_id)
-
-        await self._batched_broadcast_iter(target_generator(), envelope_bytes)
+        targets = (
+            (target_key, target_connection_id)
+            for target_key, target, target_connection_id in (
+                self.peer_registry.iter_connected_owners(peer.network)
+            )
+            if target_connection_id != connection_id and target.nick != peer.nick
+        )
+        # Queued behind the departed peer's own messages, so it cannot overtake them.
+        await self._broadcast(targets, envelope_bytes, source=peer.nick)
 
     def get_offer_stats(self) -> dict:
         """Get statistics about tracked offers."""
@@ -777,11 +680,6 @@ class MessageRouter:
         ):
             return
         await self.send_callback(peer_key, data, expected_connection_id)
-
-    async def _call_failed(self, peer_key: str, expected_connection_id: str) -> None:
-        if self.on_send_failed is None:
-            return
-        await self.on_send_failed(peer_key, expected_connection_id)
 
     def _call_pong(self, peer_key: str, expected_connection_id: str) -> None:
         if self.on_pong is None:

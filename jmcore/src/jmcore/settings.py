@@ -1432,7 +1432,7 @@ class DirectoryServerSettings(BaseModel):
     broadcast_batch_size: int = Field(
         default=50,
         ge=1,
-        description="Batch size for concurrent broadcasts",
+        description="Recipients queued per broadcast step before other work runs",
     )
     health_check_host: str = Field(
         default="127.0.0.1",

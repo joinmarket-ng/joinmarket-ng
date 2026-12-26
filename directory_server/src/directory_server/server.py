@@ -9,13 +9,14 @@ import contextlib
 import json
 import secrets
 from datetime import UTC, datetime
+from functools import partial
 from typing import Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from jmcore.models import MessageEnvelope, NetworkType, PeerInfo, PeerStatus
+from jmcore.network import Connection, ConnectionPool, TCPConnection, close_or_abort
 from jmcore.network import ConnectionError as PeerConnectionError
-from jmcore.network import ConnectionPool, TCPConnection, close_or_abort
 from jmcore.nick_auth import (
     NickAuthChallenge,
     NickAuthMode,
@@ -36,6 +37,7 @@ from directory_server.handshake_handler import HandshakeError, HandshakeHandler
 from directory_server.health import HealthCheckServer
 from directory_server.heartbeat import HeartbeatConfig, HeartbeatManager
 from directory_server.message_router import MessageRouter
+from directory_server.outbox import BacklogBudget, Outbox
 from directory_server.peer_registry import (
     PeerOwnershipConflictError,
     PeerRegistry,
@@ -43,6 +45,8 @@ from directory_server.peer_registry import (
 )
 
 _DIRECTORY_SEND_TIMEOUT_SEC = 30.0
+# Outbox source for the directory's own messages. No peer can have an empty nick.
+_DIRECTORY_SOURCE = ""
 _MAX_PENDING_HANDSHAKES = 128
 _TRAFFIC_SUMMARY_INTERVAL_SEC = 60.0
 
@@ -82,6 +86,10 @@ class DirectoryServer:
         )
         self.peer_key_to_conn_id: dict[str, str] = {}
         self._owner_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        # Relayed messages by connection ID, created on the first relay to a peer.
+        self._outboxes: dict[str, Outbox] = {}
+        self._backlog_budget = BacklogBudget()
+        self._backlog_drops = 0
 
         # Heartbeat manager for peer liveness detection
         heartbeat_config = HeartbeatConfig(
@@ -92,7 +100,7 @@ class DirectoryServer:
         )
         self.heartbeat = HeartbeatManager(
             peer_registry=self.peer_registry,
-            send_callback=self._send_to_peer,
+            send_callback=self._send_probe,
             evict_callback=self._evict_peer,
             config=heartbeat_config,
             server_nick=server_nick,
@@ -101,8 +109,8 @@ class DirectoryServer:
         self.message_router = MessageRouter(
             peer_registry=self.peer_registry,
             send_callback=self._send_to_peer,
+            relay_callback=self._relay_to_peer,
             broadcast_batch_size=settings.broadcast_batch_size,
-            on_send_failed=self._handle_send_failed,
             on_pong=self.heartbeat.handle_pong,
         )
         self.handshake_handler = HandshakeHandler(
@@ -190,12 +198,13 @@ class DirectoryServer:
         total_violations = self.rate_limiter.get_recorded_violations()
         violations = max(0, total_violations - self._summarized_rate_limit_violations)
         self._summarized_rate_limit_violations = total_violations
-        if not counts.any() and not violations:
+        backlog_drops, self._backlog_drops = self._backlog_drops, 0
+        if not counts.any() and not violations and not backlog_drops:
             return
         logger.info(
             f"Traffic (last {_TRAFFIC_SUMMARY_INTERVAL_SEC:.0f}s): "
             f"privmsg relayed={counts.relayed} unknown_target={counts.unknown_target} "
-            f"invalid={counts.invalid} send_failed={counts.failed}; "
+            f"invalid={counts.invalid}; backlog_drops={backlog_drops}; "
             f"rate_limit_drops={violations}; peers={len(self.connections)}"
         )
 
@@ -239,6 +248,8 @@ class DirectoryServer:
             except TimeoutError:
                 logger.warning("Server wait_closed() timed out after 5s")
 
+        for connection_id in list(self._outboxes):
+            self._close_outbox(connection_id)
         await self.connections.close_all()
         logger.info("Directory server stopped")
 
@@ -570,6 +581,7 @@ class DirectoryServer:
 
     def _activate_registration(self, registration: RegistrationResult) -> None:
         for displaced in registration.displaced:
+            self._close_outbox(displaced.connection_id)
             self.heartbeat.forget_owner(displaced.peer_key, displaced.connection_id)
             self.message_router.remove_peer_offers(
                 displaced.peer_key,
@@ -602,7 +614,6 @@ class DirectoryServer:
         connection_id: str,
         *,
         broadcast_disconnect: bool = True,
-        clear_unqualified_mapping: bool = False,
     ) -> PeerInfo | None:
         """Remove all state for one exact owner while blocking replacement and routing writes."""
         peer: PeerInfo | None = None
@@ -620,10 +631,11 @@ class DirectoryServer:
                 disconnect_snapshot = peer.model_copy()
             self.peer_registry.update_status(peer_key, PeerStatus.DISCONNECTED, connection_id)
             self.peer_registry.unregister(peer_key, connection_id)
+            self._close_outbox(connection_id)
             self.message_router.remove_peer_offers(peer_key, connection_id)
             self.heartbeat.forget_owner(peer_key, connection_id)
-            if clear_unqualified_mapping or self.peer_key_to_conn_id.get(peer_key) == connection_id:
-                self.peer_key_to_conn_id.pop(peer_key, None)
+            if self.peer_key_to_conn_id.get(peer_key) == connection_id:
+                del self.peer_key_to_conn_id[peer_key]
 
         # Never hold an owner lock while sending to other owners. Concurrent
         # disconnects could otherwise deadlock by each waiting on the other's
@@ -792,41 +804,49 @@ class DirectoryServer:
             if not connection:
                 raise ValueError(f"No connection for conn_id: {expected_connection_id}")
 
-            await asyncio.wait_for(
-                connection.send(data),
-                timeout=_DIRECTORY_SEND_TIMEOUT_SEC,
-            )
+            await self._send_within_timeout(connection, data)
 
-    async def _handle_send_failed(
-        self, peer_key: str, expected_connection_id: str | None = None
-    ) -> None:
-        """
-        Called when sending to a peer fails.
+    @staticmethod
+    async def _send_within_timeout(connection: Connection, data: bytes) -> None:
+        await asyncio.wait_for(connection.send(data), timeout=_DIRECTORY_SEND_TIMEOUT_SEC)
 
-        Removes the peer from both the connection mapping and the registry
-        to prevent further send attempts to this dead connection.
-        """
-        generation_was_explicit = expected_connection_id is not None
-        expected_connection_id = expected_connection_id or self.peer_registry.get_connection_id(
-            peer_key
-        )
-        if expected_connection_id is None or not self.peer_registry.is_current_owner(
-            peer_key, expected_connection_id
+    def _relay_to_peer(self, peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
+        """Queue a message for a peer without waiting for it, or return False if it is gone."""
+        peer = self.peer_registry.get_by_key(peer_key)
+        connection = self.connections.get(connection_id)
+        if (
+            connection is None
+            or peer is None
+            or peer.status is not PeerStatus.HANDSHAKED
+            or not self.peer_registry.is_current_owner(peer_key, connection_id)
         ):
-            return
+            return False
+        outbox = self._outboxes.get(connection_id)
+        if outbox is None:
+            outbox = self._outboxes[connection_id] = Outbox(
+                send=partial(self._send_within_timeout, connection),
+                on_failed=partial(self._disconnect_unresponsive_peer, peer_key, connection_id),
+                budget=self._backlog_budget,
+            )
+        self._backlog_drops += outbox.enqueue(source, data)
+        return True
 
-        self._abort_connection(expected_connection_id)
-        peer_info = await self._remove_owned_peer_state(
-            peer_key,
-            expected_connection_id,
-            clear_unqualified_mapping=not generation_was_explicit,
-        )
-        if peer_info is None:
-            return
-        logger.bind(sensitive=True).debug(f"Unregistered failed peer: {peer_key}")
-        spawn_task(
-            get_notifier().notify_peer_disconnected(peer_info.nick, self.peer_registry.count())
-        )
+    def _disconnect_unresponsive_peer(
+        self, peer_key: str, connection_id: str, error: Exception
+    ) -> None:
+        """Abort the connection, which makes the peer's own handler remove its state."""
+        logger.bind(sensitive=True).info(f"Disconnecting {peer_key}: send failed: {error!r}")
+        self._abort_connection(connection_id)
+
+    def _close_outbox(self, connection_id: str) -> None:
+        outbox = self._outboxes.pop(connection_id, None)
+        if outbox is not None:
+            outbox.close()
+
+    async def _send_probe(self, peer_key: str, data: bytes, connection_id: str) -> None:
+        """Queue a heartbeat probe, so one stalled peer cannot delay the whole sweep."""
+        if not self._relay_to_peer(peer_key, data, connection_id, _DIRECTORY_SOURCE):
+            raise ValueError(f"No connection for peer: {peer_key}")
 
     async def _evict_peer(
         self,

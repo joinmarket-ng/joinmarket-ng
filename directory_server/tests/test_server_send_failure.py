@@ -1,10 +1,11 @@
 """
-Tests for server send failure cleanup to prevent zombie peers.
+Tests for eviction cleanup to prevent zombie peers.
 
-These tests verify that when sending to a peer fails, the peer is properly
-cleaned up from both the connection mapping and the peer registry.
+These tests verify that when a peer is evicted, it is properly cleaned up from
+both the connection mapping and the peer registry.
 """
 
+import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -41,28 +42,28 @@ def sample_peer():
     )
 
 
-class TestHandleSendFailed:
-    """Tests for _handle_send_failed cleanup behavior."""
+class TestEvictPeer:
+    """Tests for _evict_peer cleanup behavior."""
 
     @pytest.mark.anyio
-    async def test_handle_send_failed_removes_connection_mapping(self, server, sample_peer):
-        """When send fails, the peer_key_to_conn_id mapping should be removed."""
+    async def test_evict_removes_connection_mapping(self, server, sample_peer):
+        """When a peer is evicted, the peer_key_to_conn_id mapping should be removed."""
         # Register the peer
-        server.peer_registry.register(sample_peer)
+        server.peer_registry.register(sample_peer, "conn_123")
         peer_key = sample_peer.nick
 
         # Simulate connection mapping
         server.peer_key_to_conn_id[peer_key] = "conn_123"
 
-        # Trigger send failure cleanup
-        await server._handle_send_failed(peer_key)
+        # Evict the peer
+        await server._evict_peer(peer_key, "gone")
 
         # Verify mapping is removed
         assert peer_key not in server.peer_key_to_conn_id
 
     @pytest.mark.anyio
-    async def test_handle_send_failed_unregisters_peer_from_registry(self, server, sample_peer):
-        """When send fails, the peer should be unregistered from the registry."""
+    async def test_evict_unregisters_peer_from_registry(self, server, sample_peer):
+        """When a peer is evicted, the peer should be unregistered from the registry."""
         # Register the peer
         server.peer_registry.register(sample_peer)
         peer_key = sample_peer.nick
@@ -71,8 +72,8 @@ class TestHandleSendFailed:
         assert server.peer_registry.get_by_key(peer_key) is not None
         assert server.peer_registry.get_by_nick(sample_peer.nick) is not None
 
-        # Trigger send failure cleanup
-        await server._handle_send_failed(peer_key)
+        # Evict the peer
+        await server._evict_peer(peer_key, "gone")
 
         # Verify peer is unregistered
         assert server.peer_registry.get_by_key(peer_key) is None
@@ -86,41 +87,41 @@ class TestHandleSendFailed:
         sample_peer.features = {"x": nested}
         server.peer_registry.register(sample_peer)
 
-        await server._handle_send_failed(sample_peer.nick)
+        await server._evict_peer(sample_peer.nick, "gone")
 
         assert server.peer_registry.get_by_key(sample_peer.nick) is None
 
     @pytest.mark.anyio
-    async def test_handle_send_failed_handles_missing_peer(self, server):
-        """_handle_send_failed should handle non-existent peer gracefully."""
+    async def test_evict_handles_missing_peer(self, server):
+        """_evict_peer should handle non-existent peer gracefully."""
         # Should not raise for non-existent peer
-        await server._handle_send_failed("nonexistent_peer")
+        await server._evict_peer("nonexistent_peer", "gone")
 
     @pytest.mark.anyio
-    async def test_handle_send_failed_handles_missing_mapping(self, server, sample_peer):
-        """_handle_send_failed should handle missing connection mapping gracefully."""
+    async def test_evict_handles_missing_mapping(self, server, sample_peer):
+        """_evict_peer should handle missing connection mapping gracefully."""
         # Register the peer but don't create a connection mapping
         server.peer_registry.register(sample_peer)
         peer_key = sample_peer.nick
 
         # Should not raise despite missing mapping
-        await server._handle_send_failed(peer_key)
+        await server._evict_peer(peer_key, "gone")
 
         # Peer should still be unregistered
         assert server.peer_registry.get_by_key(peer_key) is None
 
     @pytest.mark.anyio
-    async def test_handle_send_failed_removes_both_mapping_and_registry(self, server, sample_peer):
-        """_handle_send_failed should clean up both mapping and registry."""
+    async def test_evict_removes_both_mapping_and_registry(self, server, sample_peer):
+        """_evict_peer should clean up both mapping and registry."""
         # Register the peer
-        server.peer_registry.register(sample_peer)
+        server.peer_registry.register(sample_peer, "conn_456")
         peer_key = sample_peer.nick
 
         # Create connection mapping
         server.peer_key_to_conn_id[peer_key] = "conn_456"
 
-        # Trigger send failure cleanup
-        await server._handle_send_failed(peer_key)
+        # Evict the peer
+        await server._evict_peer(peer_key, "gone")
 
         # Verify complete cleanup
         assert peer_key not in server.peer_key_to_conn_id
@@ -128,8 +129,8 @@ class TestHandleSendFailed:
         assert server.peer_registry.get_by_nick(sample_peer.nick) is None
 
     @pytest.mark.anyio
-    async def test_peer_not_in_iter_connected_after_send_failure(self, server, sample_peer):
-        """After send failure, peer should not appear in iter_connected."""
+    async def test_peer_not_in_iter_connected_after_eviction(self, server, sample_peer):
+        """After eviction, peer should not appear in iter_connected."""
         # Register the peer
         server.peer_registry.register(sample_peer)
         peer_key = sample_peer.nick
@@ -138,15 +139,15 @@ class TestHandleSendFailed:
         connected_before = list(server.peer_registry.iter_connected(NetworkType.MAINNET))
         assert any(p.nick == sample_peer.nick for p in connected_before)
 
-        # Trigger send failure cleanup
-        await server._handle_send_failed(peer_key)
+        # Evict the peer
+        await server._evict_peer(peer_key, "gone")
 
         # Verify peer no longer appears in connected list
         connected_after = list(server.peer_registry.iter_connected(NetworkType.MAINNET))
         assert not any(p.nick == sample_peer.nick for p in connected_after)
 
     @pytest.mark.anyio
-    async def test_stale_send_failure_does_not_remove_replacement(self, server, sample_peer):
+    async def test_stale_eviction_does_not_remove_replacement(self, server, sample_peer):
         peer_key = server.peer_registry.register(
             sample_peer, "old", verified_pubkey=b"same-pubkey"
         ).peer_key
@@ -154,7 +155,7 @@ class TestHandleSendFailed:
         server.peer_registry.register(replacement, "new", verified_pubkey=b"same-pubkey")
         server.peer_key_to_conn_id[peer_key] = "new"
 
-        await server._handle_send_failed(peer_key, "old")
+        await server._evict_peer(peer_key, "gone", "old")
 
         assert server.peer_registry.get_by_key(peer_key) is replacement
         assert server.peer_key_to_conn_id[peer_key] == "new"
@@ -177,7 +178,7 @@ class TestHandleSendFailed:
         assert server.message_router.get_offer_stats()["total_offers"] == 1
 
     @pytest.mark.anyio
-    async def test_send_failure_cleans_generation_state_and_broadcasts_disconnect(
+    async def test_eviction_cleans_generation_state_and_broadcasts_disconnect(
         self, server, sample_peer
     ):
         failed_connection = AsyncMock(abort=Mock())
@@ -198,19 +199,20 @@ class TestHandleSendFailed:
         server.peer_key_to_conn_id[observer_key] = "observer"
         server.connections.add("observer", observer_connection)
 
-        await server._handle_send_failed(peer_key, "failed")
+        await server._evict_peer(peer_key, "gone", "failed")
 
         assert server.peer_registry.get_by_key(peer_key) is None
         assert server.message_router.get_offer_stats()["total_offers"] == 0
         assert (peer_key, "failed") not in server.heartbeat.pong_pending
         assert server.connections.get("failed") is None
         failed_connection.abort.assert_called_once_with()
+        await asyncio.sleep(0)
         sent = MessageEnvelope.from_bytes(observer_connection.send.await_args.args[0])
         assert sent.message_type == MessageType.PEERLIST
         assert sent.payload == f"{sample_peer.nick};{sample_peer.location_string};D"
 
     @pytest.mark.anyio
-    async def test_send_failure_preserves_peer_with_same_location(self, server, sample_peer):
+    async def test_eviction_preserves_peer_with_same_location(self, server, sample_peer):
         failed_connection = AsyncMock(abort=Mock())
         surviving_connection = AsyncMock()
         peer_key = server.peer_registry.register(sample_peer, "failed").peer_key
@@ -221,17 +223,18 @@ class TestHandleSendFailed:
         server.peer_key_to_conn_id[survivor_key] = "survivor"
         server.connections.add("survivor", surviving_connection)
 
-        await server._handle_send_failed(peer_key, "failed")
+        await server._evict_peer(peer_key, "gone", "failed")
 
         assert server.peer_registry.get_by_key(peer_key) is None
         assert server.peer_registry.get_by_key(survivor_key) is survivor
         assert server.peer_key_to_conn_id[survivor_key] == "survivor"
+        await asyncio.sleep(0)
         sent = MessageEnvelope.from_bytes(surviving_connection.send.await_args.args[0])
         assert sent.payload == f"{sample_peer.nick};{sample_peer.location_string};D"
 
 
-class TestPassivePeerSendFailure:
-    """Tests for send failure cleanup with passive peers (NOT-SERVING-ONION)."""
+class TestPassivePeerEviction:
+    """Tests for eviction of passive peers (NOT-SERVING-ONION)."""
 
     @pytest.fixture
     def passive_peer(self):
@@ -245,10 +248,10 @@ class TestPassivePeerSendFailure:
         )
 
     @pytest.mark.anyio
-    async def test_handle_send_failed_for_passive_peer(self, server, passive_peer):
+    async def test_evict_for_passive_peer(self, server, passive_peer):
         """Passive peers (keyed by nick) should be cleaned up correctly."""
         # Register the peer
-        server.peer_registry.register(passive_peer)
+        server.peer_registry.register(passive_peer, "conn_789")
         # Passive peers use nick as key
         peer_key = passive_peer.nick
 
@@ -258,8 +261,8 @@ class TestPassivePeerSendFailure:
         # Verify peer is registered
         assert server.peer_registry.get_by_key(peer_key) is not None
 
-        # Trigger send failure cleanup
-        await server._handle_send_failed(peer_key)
+        # Evict the peer
+        await server._evict_peer(peer_key, "gone")
 
         # Verify cleanup
         assert peer_key not in server.peer_key_to_conn_id

@@ -137,6 +137,7 @@ changing private transaction message sizes or signed-input lock policy:
 | Directory pending handshakes | At most 128, or `max_peers` when smaller; separate from established capacity. At the cap, a new connection replaces the one the directory has waited on longest |
 | Public broadcast ingress | 32 KiB/s per connection generation, 256 KiB burst |
 | Public broadcast forwarding | 16 MiB/s across recipients, 64 MiB burst; a sender whose recent fan-out exceeds an equal share of the refill cannot use the lower half of the burst, which stays available to lighter senders. That share shrinks for new connections while new connections together are sending a lot, so reconnecting does not reset the limit |
+| Directory backlog per recipient | 1 MiB of relayed messages waiting for a slow reader, shared equally between the peers sending to it, or 128 KiB while all backlogs together exceed 512 MiB; a recipient too slow to take its next message within 30 seconds is disconnected |
 | Tracked directory offers | 256 per connection generation; order IDs at most 64 characters |
 | Maker direct sockets | 256 across all identity generations; 60-second receive-idle and initial authentication deadlines; at the limit the oldest socket that does not carry an active CoinJoin session is closed to admit the newcomer |
 | Maker active sessions | 128; at the cap, an accepted new `!fill` may expire the oldest idle preauth session, never one with admitted handlers |
@@ -149,6 +150,13 @@ changing private transaction message sizes or signed-input lock policy:
 | Watcher bond caches | 4,096 positive entries and 4,096 short-lived retry entries |
 | Watcher mempool verification | At most 256 claims per update, five concurrent lookups, 60-second retry cooldown |
 | Notification deliveries | 32 queued or in flight per process, retries included; excess notifications are dropped |
+
+A directory never waits for a recipient before handling a sender's next message,
+so a peer that stops reading delays only itself. Senders to a slow recipient take
+turns, and when its backlog is full, those using more than an equal share of it
+lose messages first. A flood can still delay the messages of others to the same
+recipient, and enough flooding identities shrink every sender's share. The
+periodic traffic summary reports these losses as `backlog_drops`.
 
 Excess public broadcasts are dropped. While fetching a peerlist or orderbook, a
 client also drops relayed traffic beyond its buffer and collection limits, so any

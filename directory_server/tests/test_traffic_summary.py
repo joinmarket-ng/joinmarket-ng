@@ -40,6 +40,7 @@ def test_summary_reports_window_counts_once(server: DirectoryServer) -> None:
     counts.unknown_target = 3
     # Rate limiter violations are cumulative; the summary reports the delta.
     server.rate_limiter._violation_counts["conn-1"] = 5
+    server._backlog_drops = 2
 
     records, handler = _capture()
     try:
@@ -52,6 +53,7 @@ def test_summary_reports_window_counts_once(server: DirectoryServer) -> None:
     assert [level for level, _ in records] == ["INFO", "INFO"]
     first, second = (message for _, message in records)
     assert "relayed=7" in first and "unknown_target=3" in first and "rate_limit_drops=5" in first
+    assert "backlog_drops=2" in first and "backlog_drops=0" in second
     assert "relayed=0" in second and "rate_limit_drops=4" in second
 
 

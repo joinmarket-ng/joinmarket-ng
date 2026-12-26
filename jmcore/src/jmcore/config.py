@@ -446,7 +446,7 @@ class DirectoryServerConfig(BaseModel):
     broadcast_batch_size: int = Field(
         default=50,
         ge=1,
-        description="Batch size for concurrent broadcasts (lower = less memory)",
+        description="Recipients queued per broadcast step (lower = less memory)",
     )
 
     # Logging

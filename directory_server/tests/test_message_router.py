@@ -1,10 +1,10 @@
 """
-Tests for message router, focusing on failed send cleanup and offer tracking.
+Tests for message router, focusing on relaying and offer tracking.
 """
 
 import asyncio
 import math
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from jmcore.models import MessageEnvelope, NetworkType, PeerInfo, PeerStatus
@@ -12,7 +12,12 @@ from jmcore.protocol import MessageType
 from jmcore.rate_limiter import TokenBucket
 from loguru import logger
 
-from directory_server.message_router import _MAX_OFFERS_PER_OWNER, MessageRouter, _FanoutRate
+from directory_server.message_router import (
+    _MAX_OFFERS_PER_OWNER,
+    MessageRouter,
+    RelayCallback,
+    _FanoutRate,
+)
 from directory_server.peer_registry import PeerRegistry
 
 
@@ -40,287 +45,17 @@ def sample_peers(registry):
     return peers
 
 
+def _relay_router(registry: PeerRegistry, relay: RelayCallback) -> MessageRouter:
+    return MessageRouter(peer_registry=registry, send_callback=AsyncMock(), relay_callback=relay)
+
+
 class FakeClock:
     def __init__(self, monkeypatch) -> None:
         self.now = 1000.0
         monkeypatch.setattr("time.monotonic", lambda: self.now)
 
 
-class TestMessageRouterFailedSendCleanup:
-    """Tests for cleanup behavior when sends fail."""
-
-    @pytest.mark.anyio
-    async def test_safe_send_calls_on_send_failed_callback(self, registry, sample_peers):
-        """When a send fails, the on_send_failed callback should be invoked."""
-        failed_peers = []
-
-        async def failing_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            raise ConnectionError("Connection closed")
-
-        async def on_failed(peer_key: str, connection_id: str) -> None:
-            failed_peers.append(peer_key)
-
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=failing_send,
-            on_send_failed=on_failed,
-        )
-
-        # Attempt to send - should fail and trigger callback
-        await router._safe_send("peer0", b"test data", "peer0")
-
-        assert "peer0" in failed_peers
-
-    @pytest.mark.anyio
-    async def test_safe_send_skips_already_failed_peers(self, registry, sample_peers):
-        """Peers that have already failed should be skipped on subsequent attempts."""
-        send_attempts = []
-
-        async def failing_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            send_attempts.append(peer_key)
-            raise ConnectionError("Connection closed")
-
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=failing_send,
-        )
-
-        failed: set[tuple[str, str]] = set()
-
-        # First attempt - should try to send
-        await router._safe_send("peer0", b"test data", "peer0", failed=failed)
-        assert len(send_attempts) == 1
-
-        # Second attempt - should skip because peer failed in this operation
-        await router._safe_send("peer0", b"test data", "peer0", failed=failed)
-        assert len(send_attempts) == 1  # No additional attempt
-
-    @pytest.mark.anyio
-    async def test_batched_broadcast_uses_fresh_failures_for_new_broadcast(
-        self, registry, sample_peers
-    ):
-        """Each new broadcast should use an independent failed peers set."""
-        send_attempts = []
-
-        async def failing_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            send_attempts.append(peer_key)
-            raise ConnectionError("Connection closed")
-
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=failing_send,
-        )
-
-        targets = [(sample_peers[0].nick, sample_peers[0].nick)]
-
-        # First broadcast - peer fails
-        await router._batched_broadcast(targets, b"test data")
-        assert len(send_attempts) == 1
-
-        # Second broadcast has an independent failure set and should try again
-        await router._batched_broadcast(targets, b"test data")
-        assert len(send_attempts) == 2
-
-    @pytest.mark.anyio
-    async def test_batched_broadcast_filters_failed_peers_within_batch(
-        self, registry, sample_peers
-    ):
-        """Failed peers should be filtered out within the same broadcast."""
-        send_attempts = []
-        fail_peer = sample_peers[0].nick
-
-        async def selective_failing_send(
-            peer_key: str, data: bytes, connection_id: str | None
-        ) -> None:
-            send_attempts.append(peer_key)
-            if peer_key == fail_peer:
-                raise ConnectionError("Connection closed")
-
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=selective_failing_send,
-            broadcast_batch_size=2,  # Small batch to test filtering across batches
-        )
-
-        targets = [
-            (sample_peers[0].nick, sample_peers[0].nick),
-            (sample_peers[1].nick, sample_peers[1].nick),
-            (sample_peers[0].nick, sample_peers[0].nick),
-        ]
-
-        await router._batched_broadcast(targets, b"test data")
-
-        assert send_attempts.count(fail_peer) == 1
-
-    @pytest.mark.anyio
-    async def test_reentrant_broadcast_keeps_outer_failures(self, registry, sample_peers) -> None:
-        failed_peer = sample_peers[0].nick
-        nested_peer = sample_peers[1].nick
-        send_attempts: list[str] = []
-        router: MessageRouter
-
-        async def selective_failing_send(
-            peer_key: str, data: bytes, connection_id: str | None
-        ) -> None:
-            send_attempts.append(peer_key)
-            if peer_key == failed_peer:
-                raise ConnectionError("Connection closed")
-
-        async def on_failed(peer_key: str, connection_id: str) -> None:
-            nested_connection_id = registry.get_connection_id(nested_peer)
-            assert nested_connection_id is not None
-            await router._batched_broadcast(
-                [(nested_peer, nested_peer, nested_connection_id)], b"nested"
-            )
-
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=selective_failing_send,
-            broadcast_batch_size=1,
-            on_send_failed=on_failed,
-        )
-        failed_connection_id = registry.get_connection_id(failed_peer)
-        assert failed_connection_id is not None
-
-        await router._batched_broadcast(
-            [
-                (failed_peer, failed_peer, failed_connection_id),
-                (failed_peer, failed_peer, failed_connection_id),
-            ],
-            b"outer",
-        )
-
-        assert send_attempts == [failed_peer, nested_peer]
-
-    @pytest.mark.anyio
-    async def test_concurrent_broadcasts_keep_failures_isolated(
-        self, registry, sample_peers
-    ) -> None:
-        failed_peer = sample_peers[0].nick
-        gate_peer = sample_peers[1].nick
-        gate_started = asyncio.Event()
-        first_failure_recorded = asyncio.Event()
-        release_first_cleanup = asyncio.Event()
-        failed_payloads: list[bytes] = []
-        failure_count = 0
-
-        async def coordinated_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            if peer_key == gate_peer:
-                gate_started.set()
-                await first_failure_recorded.wait()
-                return
-            failed_payloads.append(data)
-            raise ConnectionError("Connection closed")
-
-        async def on_failed(peer_key: str, connection_id: str) -> None:
-            nonlocal failure_count
-            failure_count += 1
-            first_failure_recorded.set()
-            if failure_count == 1:
-                await release_first_cleanup.wait()
-
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=coordinated_send,
-            broadcast_batch_size=1,
-            on_send_failed=on_failed,
-        )
-        failed_connection_id = registry.get_connection_id(failed_peer)
-        gate_connection_id = registry.get_connection_id(gate_peer)
-        assert failed_connection_id is not None
-        assert gate_connection_id is not None
-
-        first = asyncio.create_task(
-            router._batched_broadcast(
-                [
-                    (gate_peer, gate_peer, gate_connection_id),
-                    (failed_peer, failed_peer, failed_connection_id),
-                ],
-                b"first",
-            )
-        )
-        await gate_started.wait()
-        second = asyncio.create_task(
-            router._batched_broadcast([(failed_peer, failed_peer, failed_connection_id)], b"second")
-        )
-        await first
-        release_first_cleanup.set()
-        await second
-
-        assert failed_payloads == [b"second", b"first"]
-
-    @pytest.mark.anyio
-    async def test_on_send_failed_callback_error_is_handled(self, registry, sample_peers):
-        """Errors in the on_send_failed callback should not propagate."""
-
-        async def failing_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            raise ConnectionError("Connection closed")
-
-        async def broken_callback(peer_key: str, connection_id: str) -> None:
-            raise RuntimeError("Callback error")
-
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=failing_send,
-            on_send_failed=broken_callback,
-        )
-
-        # Should not raise despite callback error
-        await router._safe_send("peer0", b"test data", "peer0")
-
-    @pytest.mark.anyio
-    async def test_successful_send_does_not_trigger_callback(self, registry, sample_peers):
-        """Successful sends should not trigger the on_send_failed callback."""
-        failed_peers = []
-
-        async def successful_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            pass  # Success
-
-        async def on_failed(peer_key: str, connection_id: str) -> None:
-            failed_peers.append(peer_key)
-
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=successful_send,
-            on_send_failed=on_failed,
-        )
-
-        await router._safe_send("peer0", b"test data", "peer0")
-
-        assert len(failed_peers) == 0
-
-
-class TestMessageRouterPrivateMessageFailedSend:
-    """Tests for private message routing with failed sends."""
-
-    @pytest.mark.anyio
-    async def test_private_message_failure_triggers_cleanup(self, registry, sample_peers):
-        """When private message routing fails, cleanup callback should be called."""
-        failed_peers = []
-        from_peer = sample_peers[0]
-        to_peer = sample_peers[1]
-
-        async def failing_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            raise ConnectionError("Connection closed")
-
-        async def on_failed(peer_key: str, connection_id: str) -> None:
-            failed_peers.append(peer_key)
-
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=failing_send,
-            on_send_failed=on_failed,
-        )
-
-        # Create a valid private message (format: from_nick!to_nick!command message)
-        payload = f"{from_peer.nick}!{to_peer.nick}!test message"
-        envelope = MessageEnvelope(message_type=MessageType.PRIVMSG, payload=payload)
-
-        await router._handle_private_message(envelope, from_peer.nick)
-
-        # The target peer should have been marked as failed
-        assert to_peer.nick in failed_peers
-
+class TestPrivateMessageRouting:
     @pytest.mark.anyio
     async def test_private_message_content_log_is_sensitive(self, registry, sample_peers):
         records: list[tuple[str, bool]] = []
@@ -339,10 +74,10 @@ class TestMessageRouterPrivateMessageFailedSend:
         from_peer = sample_peers[0]
         to_peer = sample_peers[1]
 
-        async def send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            return None
+        def send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
+            return True
 
-        router = MessageRouter(peer_registry=registry, send_callback=send)
+        router = _relay_router(registry, send)
         payload = f"{from_peer.nick}!{to_peer.nick}!private-content-unique"
         try:
             await router._handle_private_message(
@@ -364,18 +99,16 @@ class TestMessageRouterPrivateMessageFailedSend:
         """Relay outcomes feed the periodic traffic summary and reset when taken."""
         from_peer, to_peer = sample_peers[0], sample_peers[1]
 
-        async def send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            if b"fail-me" in data:
-                raise ConnectionError("gone")
+        def send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
+            return True
 
-        router = MessageRouter(peer_registry=registry, send_callback=send)
+        router = _relay_router(registry, send)
 
-        def privmsg(to_nick: str, command: str = "cmd") -> MessageEnvelope:
-            payload = f"{from_peer.nick}!{to_nick}!{command} pubkey sig"
+        def privmsg(to_nick: str) -> MessageEnvelope:
+            payload = f"{from_peer.nick}!{to_nick}!cmd pubkey sig"
             return MessageEnvelope(message_type=MessageType.PRIVMSG, payload=payload)
 
         await router._handle_private_message(privmsg(to_peer.nick), from_peer.nick)
-        await router._handle_private_message(privmsg(to_peer.nick, "fail-me"), from_peer.nick)
         await router._handle_private_message(privmsg("nobody"), from_peer.nick)
         await router._handle_private_message(
             MessageEnvelope(message_type=MessageType.PRIVMSG, payload="garbage"),
@@ -383,12 +116,7 @@ class TestMessageRouterPrivateMessageFailedSend:
         )
 
         counts = router.take_privmsg_counts()
-        assert (counts.relayed, counts.failed, counts.unknown_target, counts.invalid) == (
-            1,
-            1,
-            1,
-            1,
-        )
+        assert (counts.relayed, counts.unknown_target, counts.invalid) == (1, 1, 1)
         assert not router.take_privmsg_counts().any()
 
     @pytest.mark.anyio
@@ -398,10 +126,10 @@ class TestMessageRouterPrivateMessageFailedSend:
         handler = logger.add(lambda m: levels.append(m.record["level"].name), level="TRACE")
         from_peer = sample_peers[0]
 
-        async def send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            return None
+        def send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
+            return True
 
-        router = MessageRouter(peer_registry=registry, send_callback=send)
+        router = _relay_router(registry, send)
         try:
             for i in range(200):
                 payload = f"{from_peer.nick}!absent{i}!cmd pubkey sig"
@@ -415,54 +143,6 @@ class TestMessageRouterPrivateMessageFailedSend:
         assert levels
         assert set(levels) <= {"DEBUG", "TRACE"}
         assert router.take_privmsg_counts().unknown_target == 200
-
-    @pytest.mark.anyio
-    async def test_private_send_failure_reports_failed_generation(self, registry):
-        failed_owners: list[tuple[str, str]] = []
-        sender = PeerInfo(
-            nick="sender",
-            onion_address="a" * 56 + ".onion",
-            port=5222,
-            network=NetworkType.MAINNET,
-            status=PeerStatus.HANDSHAKED,
-        )
-        sender_key = registry.register(sender, "sender-connection").peer_key
-        recipient = PeerInfo(
-            nick="recipient",
-            onion_address="b" * 56 + ".onion",
-            port=5222,
-            network=NetworkType.MAINNET,
-            status=PeerStatus.HANDSHAKED,
-        )
-        recipient_key = registry.register(
-            recipient, "old-recipient", verified_pubkey=b"recipient-pubkey"
-        ).peer_key
-
-        async def replace_then_fail(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            registry.register(
-                recipient.model_copy(deep=True),
-                "new-recipient",
-                verified_pubkey=b"recipient-pubkey",
-            )
-            raise ConnectionError("old connection closed")
-
-        async def on_failed(peer_key: str, connection_id: str) -> None:
-            failed_owners.append((peer_key, connection_id))
-
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=replace_then_fail,
-            on_send_failed=on_failed,
-        )
-        envelope = MessageEnvelope(
-            message_type=MessageType.PRIVMSG,
-            payload="sender!recipient!fill payload pubkey signature",
-        )
-
-        await router.route_message(envelope, sender_key, "sender-connection")
-
-        assert failed_owners == [(recipient_key, "old-recipient")]
-        assert registry.get_connection_id(recipient_key) == "new-recipient"
 
     @pytest.mark.anyio
     async def test_private_message_does_not_route_to_pending_owner(self, registry):
@@ -484,11 +164,11 @@ class TestMessageRouterPrivateMessageFailedSend:
         )
         registry.register(recipient, "pending-recipient", verified_pubkey=b"recipient-key")
 
-        async def record_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            assert connection_id is not None
+        def record_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             sent_messages.append((peer_key, connection_id))
+            return True
 
-        router = MessageRouter(peer_registry=registry, send_callback=record_send)
+        router = _relay_router(registry, record_send)
         envelope = MessageEnvelope(
             message_type=MessageType.PRIVMSG,
             payload="sender!recipient!fill payload pubkey signature",
@@ -519,12 +199,12 @@ class TestMessageRouterPrivateMessageFailedSend:
         recipient_key = registry.register(recipient, "recipient-connection").peer_key
         sent_messages: list[tuple[str, int, str]] = []
 
-        async def record_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            assert connection_id is not None
+        def record_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             envelope = MessageEnvelope.from_bytes(data)
             sent_messages.append((peer_key, envelope.message_type, connection_id))
+            return True
 
-        router = MessageRouter(peer_registry=registry, send_callback=record_send)
+        router = _relay_router(registry, record_send)
         envelope = MessageEnvelope(
             message_type=MessageType.PRIVMSG,
             payload="sender!recipient!fill payload pubkey signature",
@@ -545,10 +225,11 @@ class TestMessageRouterSenderBinding:
     async def test_drops_public_message_with_forged_sender(self, registry, sample_peers):
         sent_messages = []
 
-        async def record_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+        def record_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             sent_messages.append((peer_key, data))
+            return True
 
-        router = MessageRouter(peer_registry=registry, send_callback=record_send)
+        router = _relay_router(registry, record_send)
         sender = sample_peers[0]
         forged = sample_peers[1]
         envelope = MessageEnvelope(
@@ -564,9 +245,9 @@ class TestMessageRouterSenderBinding:
     async def test_stale_generation_cannot_route_or_publish_offers(self, registry):
         sent_messages: list[tuple[str, str]] = []
 
-        async def record_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            assert connection_id is not None
+        def record_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             sent_messages.append((peer_key, connection_id))
+            return True
 
         sender = PeerInfo(
             nick="sender",
@@ -584,7 +265,7 @@ class TestMessageRouterSenderBinding:
             status=PeerStatus.HANDSHAKED,
         )
         recipient_key = registry.register(recipient, "recipient-connection").peer_key
-        router = MessageRouter(peer_registry=registry, send_callback=record_send)
+        router = _relay_router(registry, record_send)
         envelope = MessageEnvelope(
             message_type=MessageType.PUBMSG,
             payload="sender!PUBLIC!sw0absoffer 0 30000 72590 0 1000",
@@ -608,10 +289,11 @@ class TestMessageRouterSenderBinding:
     async def test_drops_private_message_with_forged_sender(self, registry, sample_peers):
         sent_messages = []
 
-        async def record_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+        def record_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             sent_messages.append((peer_key, data))
+            return True
 
-        router = MessageRouter(peer_registry=registry, send_callback=record_send)
+        router = _relay_router(registry, record_send)
         connection_owner = sample_peers[0]
         forged = sample_peers[1]
         recipient = sample_peers[2]
@@ -633,13 +315,11 @@ class TestOfferTracking:
         """Should track sw0absoffer messages."""
         sent_messages = []
 
-        async def mock_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+        def mock_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             sent_messages.append((peer_key, data))
+            return True
 
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=mock_send,
-        )
+        router = _relay_router(registry, mock_send)
 
         # Create maker peer
         maker = PeerInfo(
@@ -667,13 +347,11 @@ class TestOfferTracking:
         """Should track multiple offers from same peer."""
         sent_messages = []
 
-        async def mock_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+        def mock_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             sent_messages.append((peer_key, data))
+            return True
 
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=mock_send,
-        )
+        router = _relay_router(registry, mock_send)
 
         # Create maker peer
         maker = PeerInfo(
@@ -703,10 +381,11 @@ class TestOfferTracking:
     ):
         sent_messages: list[tuple[str, bytes]] = []
 
-        async def mock_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+        def mock_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             sent_messages.append((peer_key, data))
+            return True
 
-        router = MessageRouter(peer_registry=registry, send_callback=mock_send)
+        router = _relay_router(registry, mock_send)
         makers = []
         for index, onion_char in enumerate(("a", "b")):
             maker = PeerInfo(
@@ -754,10 +433,10 @@ class TestOfferTracking:
     @pytest.mark.anyio
     @pytest.mark.parametrize("payload", ["cancel", "cancel -1", "cancel 0 extra"])
     async def test_malformed_or_negative_public_cancel_keeps_offers(self, registry, payload):
-        async def mock_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
-            pass
+        def mock_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
+            return True
 
-        router = MessageRouter(peer_registry=registry, send_callback=mock_send)
+        router = _relay_router(registry, mock_send)
         maker = PeerInfo(
             nick="maker1",
             onion_address="a" * 56 + ".onion",
@@ -789,13 +468,11 @@ class TestOfferTracking:
         """Should identify peers with more than 2 offers."""
         sent_messages = []
 
-        async def mock_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+        def mock_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             sent_messages.append((peer_key, data))
+            return True
 
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=mock_send,
-        )
+        router = _relay_router(registry, mock_send)
 
         # Create maker peers
         for idx in range(2):
@@ -827,13 +504,11 @@ class TestOfferTracking:
         """Should remove offers when peer disconnects."""
         sent_messages = []
 
-        async def mock_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+        def mock_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             sent_messages.append((peer_key, data))
+            return True
 
-        router = MessageRouter(
-            peer_registry=registry,
-            send_callback=mock_send,
-        )
+        router = _relay_router(registry, mock_send)
 
         # Create maker peer
         maker = PeerInfo(
@@ -868,13 +543,14 @@ class TestPublicRoutingLimits:
     async def test_public_ingress_and_fanout_budgets_drop_before_send(self, registry, sample_peers):
         sent_messages: list[tuple[str, bytes]] = []
 
-        async def record_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+        def record_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             sent_messages.append((peer_key, data))
+            return True
 
         sender = sample_peers[0]
         sender_connection_id = registry.get_connection_id(sender.nick)
         assert sender_connection_id is not None
-        router = MessageRouter(peer_registry=registry, send_callback=record_send)
+        router = _relay_router(registry, record_send)
         envelope = MessageEnvelope(
             message_type=MessageType.PUBMSG,
             payload=f"{sender.nick}!PUBLIC!bounded broadcast",
@@ -925,10 +601,11 @@ class TestPublicRoutingLimits:
     ) -> tuple[MessageRouter, int]:
         monkeypatch.setattr("directory_server.message_router.time.monotonic", lambda: 1000.0)
 
-        async def record_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+        def record_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             sent_messages.append((peer_key, data))
+            return True
 
-        router = MessageRouter(peer_registry=registry, send_callback=record_send)
+        router = _relay_router(registry, record_send)
         cost = len(self._pubmsg("peer0").to_bytes()) * 4
         monkeypatch.setattr(
             "directory_server.message_router._PUBLIC_OUTGOING_RESERVE_BYTES",
@@ -1055,7 +732,7 @@ class TestPublicRoutingLimits:
 
     def test_reconnecting_senders_cannot_starve_others(self, registry, monkeypatch):
         clock = FakeClock(monkeypatch)
-        router = MessageRouter(registry, AsyncMock())
+        router = _relay_router(registry, Mock())
         for i in range(100):
             assert self._announce(router, f"maker{i}", 300, 100)
         clock.now += 61
@@ -1075,7 +752,7 @@ class TestPublicRoutingLimits:
 
     def test_all_makers_can_reannounce_after_directory_restart(self, registry, monkeypatch):
         FakeClock(monkeypatch)
-        router = MessageRouter(registry, AsyncMock())
+        router = _relay_router(registry, Mock())
         assert all(self._announce(router, f"maker{i}", 300, 300) for i in range(300) for _ in "ab")
 
     def test_fanout_rate_decays_with_time(self):
@@ -1090,14 +767,15 @@ class TestPublicRoutingLimits:
     async def test_private_messages_bypass_public_byte_budgets(self, registry, sample_peers):
         sent_messages: list[MessageType] = []
 
-        async def record_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+        def record_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             sent_messages.append(MessageEnvelope.from_bytes(data).message_type)
+            return True
 
         sender = sample_peers[0]
         recipient = sample_peers[1]
         sender_connection_id = registry.get_connection_id(sender.nick)
         assert sender_connection_id is not None
-        router = MessageRouter(peer_registry=registry, send_callback=record_send)
+        router = _relay_router(registry, record_send)
         router._public_ingress_buckets[(sender.nick, sender_connection_id)] = TokenBucket(
             capacity=0,
             refill_rate=0.0,
@@ -1119,8 +797,9 @@ class TestPublicRoutingLimits:
     async def test_offer_limits_preserve_updates_cancels_and_current_generation(self, registry):
         sent_messages: list[tuple[str, bytes]] = []
 
-        async def record_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+        def record_send(peer_key: str, data: bytes, connection_id: str, source: str) -> bool:
             sent_messages.append((peer_key, data))
+            return True
 
         maker = PeerInfo(
             nick="maker",
@@ -1138,7 +817,7 @@ class TestPublicRoutingLimits:
         )
         maker_key = registry.register(maker, "old").peer_key
         registry.register(observer, "observer-connection")
-        router = MessageRouter(peer_registry=registry, send_callback=record_send)
+        router = _relay_router(registry, record_send)
 
         async def publish(order_id: str) -> None:
             await router.route_message(
@@ -1213,6 +892,7 @@ class TestChunkedPeerlist:
         router = MessageRouter(
             peer_registry=registry,
             send_callback=mock_send,
+            relay_callback=Mock(),
         )
 
         # Create 50 peers (more than default chunk_size=20)
@@ -1277,6 +957,7 @@ class TestChunkedPeerlist:
         router = MessageRouter(
             peer_registry=registry,
             send_callback=mock_send,
+            relay_callback=Mock(),
         )
 
         # Create 5 peers (less than chunk_size)
@@ -1317,6 +998,7 @@ class TestChunkedPeerlist:
         router = MessageRouter(
             peer_registry=registry,
             send_callback=mock_send,
+            relay_callback=Mock(),
         )
 
         # Send peerlist to a non-existent peer (simulating empty registry scenario)
@@ -1378,7 +1060,9 @@ class TestPeerlistSnapshot:
             sent.setdefault(int(peer_key), []).append(data)
             await asyncio.sleep(0)
 
-        router = MessageRouter(peer_registry=registry, send_callback=mock_send)
+        router = MessageRouter(
+            peer_registry=registry, send_callback=mock_send, relay_callback=Mock()
+        )
 
         await asyncio.gather(
             *(router.send_peerlist(str(i), NetworkType.MAINNET) for i in range(50))
@@ -1400,7 +1084,9 @@ class TestPeerlistSnapshot:
         async def mock_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
             sent.append(data)
 
-        router = MessageRouter(peer_registry=registry, send_callback=mock_send)
+        router = MessageRouter(
+            peer_registry=registry, send_callback=mock_send, relay_callback=Mock()
+        )
         first = _register_peer(registry, 0)
         await router.send_peerlist("requester", NetworkType.MAINNET)
 
@@ -1437,7 +1123,9 @@ class TestPeerlistSnapshot:
             if sends > 1:
                 await asyncio.sleep(3600)
 
-        router = MessageRouter(peer_registry=registry, send_callback=stalled_send)
+        router = MessageRouter(
+            peer_registry=registry, send_callback=stalled_send, relay_callback=Mock()
+        )
 
         await asyncio.wait_for(
             router.send_peerlist("slow", NetworkType.MAINNET, chunk_size=10), timeout=5
@@ -1460,6 +1148,7 @@ class TestPingPongRouting:
         router = MessageRouter(
             peer_registry=registry,
             send_callback=mock_send,
+            relay_callback=Mock(),
         )
 
         from_key = sample_peers[0].nick
@@ -1488,6 +1177,7 @@ class TestPingPongRouting:
         router = MessageRouter(
             peer_registry=registry,
             send_callback=mock_send,
+            relay_callback=Mock(),
             on_pong=on_pong,
         )
 
@@ -1510,6 +1200,7 @@ class TestPingPongRouting:
         router = MessageRouter(
             peer_registry=registry,
             send_callback=mock_send,
+            relay_callback=Mock(),
             on_pong=None,
         )
 
@@ -1529,6 +1220,7 @@ class TestPingPongRouting:
         router = MessageRouter(
             peer_registry=registry,
             send_callback=failing_send,
+            relay_callback=Mock(),
         )
 
         from_key = sample_peers[0].nick
@@ -1552,7 +1244,9 @@ class TestPingPongRouting:
             status=PeerStatus.CONNECTED,
         )
         key = registry.register(peer, "connection").peer_key
-        router = MessageRouter(peer_registry=registry, send_callback=record_send)
+        router = MessageRouter(
+            peer_registry=registry, send_callback=record_send, relay_callback=Mock()
+        )
 
         await router.route_message(
             MessageEnvelope(message_type=MessageType.PING, payload=""), key, "connection"

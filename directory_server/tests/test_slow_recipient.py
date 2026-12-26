@@ -164,3 +164,81 @@ async def test_shutdown_does_not_wait_for_a_stalled_peer(directory: Directory) -
     await asyncio.wait_for(directory.server.stop(), timeout=8)
 
     assert len(directory.server.connections) == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("target", ["PUBLIC", "stalled"])
+async def test_stalled_recipient_does_not_delay_other_messages(
+    directory: Directory, target: str
+) -> None:
+    await directory.join("stalled", small_buffers=True)
+    filler = await directory.join("filler")
+    maker = await directory.join("maker")
+    taker = await directory.join("taker")
+
+    async with flooding(filler, "stalled"):
+        await wait_until(lambda: directory.server._backlog_drops > 0)
+        kind = MessageType.PUBMSG if target == "PUBLIC" else MessageType.PRIVMSG
+        await maker.send(kind, f"maker!{target}!hello key sig")
+        await maker.privmsg("taker", "urgent")
+        await taker.wait_for(b"urgent", timeout=3)
+
+    assert any(p.nick == "stalled" for p in directory.connected())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("flooders", [1, 5])
+async def test_flooders_cannot_crowd_out_an_honest_sender(
+    directory: Directory, flooders: int
+) -> None:
+    victim = await directory.join("victim", small_buffers=True)
+    maker = await directory.join("maker")
+    messages = 20
+
+    async with contextlib.AsyncExitStack() as stack:
+        for index in range(flooders):
+            flooder = await directory.join(f"flooder{index}")
+            await stack.enter_async_context(flooding(flooder, "victim"))
+        await wait_until(lambda: directory.server._backlog_drops > 0)
+        for index in range(messages):
+            await maker.privmsg("victim", f"honest-{index}-")
+        await maker.send(MessageType.PING, "")
+        await maker.reader.readuntil(b"\n")
+
+    received = b""
+    async with asyncio.timeout(20):
+        while f"honest-{messages - 1}-".encode() not in received:
+            received += await victim.reader.read(2**16)
+    positions = [received.find(f"honest-{index}-".encode()) for index in range(messages)]
+    assert -1 not in positions
+    assert positions == sorted(positions)
+
+
+@pytest.mark.anyio
+async def test_disconnect_notice_follows_the_departed_peers_messages(directory: Directory) -> None:
+    observer = await directory.join("observer")
+    leaving = await directory.join("leaving")
+    for index in range(50):
+        await leaving.privmsg("observer", f"last-{index}-")
+    leaving.writer.close()
+
+    lines: list[bytes] = []
+    async with asyncio.timeout(5):
+        while not lines or b"leaving;NOT-SERVING-ONION;D" not in lines[-1]:
+            lines.append(await observer.reader.readuntil(b"\n"))
+    assert sum(b"!last-" in line for line in lines[:-1]) == 50
+
+
+@pytest.mark.anyio
+async def test_backlog_is_discarded_when_the_peer_leaves(directory: Directory) -> None:
+    stalled = await directory.join("stalled", small_buffers=True)
+    filler = await directory.join("filler")
+    async with flooding(filler, "stalled"):
+        await wait_until(lambda: directory.server._backlog_drops > 0)
+        assert len(directory.server._outboxes) == 1
+        stalled.writer.transport.abort()
+        await wait_until(lambda: all(p.nick != "stalled" for p in directory.connected()))
+
+    # Only the filler remains, and it received the disconnect notice.
+    filler_connection = directory.server.peer_registry.get_connection_id("filler")
+    assert set(directory.server._outboxes) <= {filler_connection}

@@ -534,6 +534,39 @@ async def test_replacement_waits_for_inflight_write_to_old_owner() -> None:
 
 
 @pytest.mark.anyio
+async def test_replacement_discards_messages_queued_for_old_owner() -> None:
+    server = _server()
+    identity = NickIdentity()
+    old_peer = PeerInfo(
+        nick=identity.nick,
+        onion_address="NOT-SERVING-ONION",
+        port=-1,
+        network=NetworkType.MAINNET,
+        status=PeerStatus.HANDSHAKED,
+    )
+    await server._register_peer(old_peer, "old", verified_pubkey=identity.public_key_hex)
+    old_connection = BlockingConnection()
+    new_connection = ScriptedConnection([])
+    server.connections.add("old", old_connection)  # type: ignore[arg-type]
+    server.connections.add("new", new_connection)  # type: ignore[arg-type]
+    assert server._relay_to_peer(identity.nick, b"in flight", "old", "sender")
+    await old_connection.send_started.wait()
+    assert server._relay_to_peer(identity.nick, b"queued", "old", "sender")
+
+    replacement = old_peer.model_copy(update={"status": PeerStatus.CONNECTED}, deep=True)
+    await server._register_peer(replacement, "new", verified_pubkey=identity.public_key_hex)
+    old_connection.release_send.set()
+
+    assert not server._relay_to_peer(identity.nick, b"late", "old", "sender")
+    assert not server._relay_to_peer(identity.nick, b"before handshake", "new", "sender")
+    replacement.status = PeerStatus.HANDSHAKED
+    assert server._relay_to_peer(identity.nick, b"current", "new", "sender")
+    await asyncio.sleep(0.01)
+    assert old_connection.sent == []
+    assert new_connection.sent == [b"current"]
+
+
+@pytest.mark.anyio
 async def test_unrelated_registration_does_not_wait_for_inflight_write() -> None:
     server = _server()
     blocked_peer = PeerInfo(
