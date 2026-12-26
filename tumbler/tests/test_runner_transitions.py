@@ -197,7 +197,15 @@ class SilentMakerTaker(FakeTaker):
         self.config = SimpleNamespace(taker_utxo_age=0, data_dir=data_dir)
         self.observed = observed
 
-    async def do_coinjoin(self, amount: int, destination: str, **kwargs: Any) -> str | None:
+    async def do_coinjoin(
+        self,
+        amount: int,
+        destination: str,
+        mixdepth: int = 0,
+        counterparty_count: int | None = None,
+        exclude_nicks: set[str] | None = None,
+        penalized_maker_keys: set[str] | None = None,
+    ) -> str | None:
         self.observed.append(destination)
         if self.phase.destination == "INTERNAL":
             return f"txid-{self.phase.index}"
