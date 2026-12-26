@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+import random
 from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -9,7 +11,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from loguru import logger as loguru_logger
 
-from jmwallet.wallet.coin_selection import DirectSendSearchLimitError, select_direct_send_utxos
+from jmwallet.wallet.coin_selection import (
+    DirectSendSearchLimitError,
+    estimate_direct_send_fee,
+    select_direct_send_utxos,
+)
 from jmwallet.wallet.models import UTXOInfo
 from jmwallet.wallet.spend import SignedDirectTx, direct_send
 
@@ -134,6 +140,46 @@ def test_search_limit_fails_instead_of_returning_non_optimal_baseline() -> None:
             1.0,
             mixdepth=1,
             max_search_nodes=1,
+        )
+
+
+@pytest.mark.parametrize("coins_needed", [6, 20, 39, 40])
+def test_payment_needing_many_coins_is_not_refused(coins_needed: int) -> None:
+    utxos = [
+        _utxo(100_000 + index, "", index=index, scriptpubkey=f"0014{index:040x}")
+        for index in range(1, 41)
+    ]
+
+    selection = _select(utxos, coins_needed * 100_000 - 50_000)
+
+    assert len(selection.utxos) == coins_needed
+
+
+def test_pruned_search_matches_brute_force() -> None:
+    rng = random.Random(1)
+    for _ in range(60):
+        # Few scripts, so some coins share one and must be spent together.
+        utxos = [
+            _utxo(rng.randrange(1_000, 100_000), rng.choice("abcdef"), index=index)
+            for index in range(1, 9)
+        ]
+        amount = int(sum(utxo.value for utxo in utxos) * rng.uniform(0.1, 0.9))
+        scripts = sorted({utxo.scriptpubkey for utxo in utxos})
+        best = min(
+            (count, len(chosen), sum(utxo.value for utxo in chosen))
+            for count in range(1, len(scripts) + 1)
+            for combination in itertools.combinations(scripts, count)
+            if (chosen := [utxo for utxo in utxos if utxo.scriptpubkey in combination])
+            and sum(utxo.value for utxo in chosen)
+            >= amount + estimate_direct_send_fee(chosen, DESTINATION, 1.0, has_change=False)[0]
+        )
+
+        selected = _select(utxos, amount).utxos
+
+        assert best == (
+            len({utxo.scriptpubkey for utxo in selected}),
+            len(selected),
+            sum(utxo.value for utxo in selected),
         )
 
 
