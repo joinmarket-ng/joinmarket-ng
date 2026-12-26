@@ -26,6 +26,7 @@ from typer.testing import CliRunner
 
 from tumbler.builder import PlanBuilder, TumbleParameters
 from tumbler.cli import (
+    _balances_for_mnemonic,
     _collect_balances,
     _load_or_error,
     _resolve_fee_rate,
@@ -388,6 +389,8 @@ async def test_run_maker_factory_updates_rotated_nick_state(tmp_path: Path) -> N
         bitcoin_network=None,
         network=SimpleNamespace(value="regtest"),
         mixdepth_count=5,
+        gap_limit=40,
+        scan_range=3000,
         data_dir=tmp_path,
         max_sats_freeze_reuse=0,
         reconstruct_history=False,
@@ -414,7 +417,7 @@ async def test_run_maker_factory_updates_rotated_nick_state(tmp_path: Path) -> N
         patch("taker.cli.create_backend", return_value=MagicMock()),
         patch("maker.cli.build_maker_config", return_value=config),
         patch("maker.bot.MakerBot", maker_bot),
-        patch("tumbler.cli.WalletService", return_value=wallet),
+        patch("tumbler.cli.WalletService", return_value=wallet) as wallet_service,
         patch("tumbler.cli.TumbleRunner", CapturingRunner),
         patch("tumbler.cli.apply_tumbler_maker_policy"),
     ):
@@ -437,6 +440,9 @@ async def test_run_maker_factory_updates_rotated_nick_state(tmp_path: Path) -> N
             block_target=None,
             min_confirmations_between_phases=None,
         )
+
+    assert wallet_service.call_args.kwargs["gap_limit"] == 40
+    assert wallet_service.call_args.kwargs["scan_range"] == 3000
 
     assert read_nick_state(tmp_path, "maker") == "J5RotatedTumblerMaker"
 
@@ -718,3 +724,28 @@ def test_main_hardens_process_before_running_app(monkeypatch: pytest.MonkeyPatch
     tumbler_cli.main()
 
     assert calls == ["harden", "app"]
+
+
+@pytest.mark.asyncio
+async def test_plan_balances_use_configured_scan_settings(tmp_path: Path) -> None:
+    initialize_commitment_history(tmp_path)
+    settings = JoinMarketSettings(
+        data_dir=tmp_path,
+        network_config={"network": "regtest", "directory_servers": ["localhost:5222"]},
+        wallet={"gap_limit": 100, "scan_range": 5000},
+    )
+    wallet = MagicMock()
+    wallet.sync_with_registered_bonds = AsyncMock()
+
+    with (
+        patch("taker.cli.create_backend", return_value=MagicMock()),
+        patch("tumbler.cli.WalletService", return_value=wallet) as wallet_service,
+        patch("tumbler.cli._collect_balances", AsyncMock(return_value={0: 1})),
+        patch("tumbler.cli._resolve_fee_rate", AsyncMock(return_value=(1.0, "configured"))),
+    ):
+        await _balances_for_mnemonic(
+            settings, "abandon " * 11 + "about", "", None, None, None, None
+        )
+
+    assert wallet_service.call_args.kwargs["gap_limit"] == 100
+    assert wallet_service.call_args.kwargs["scan_range"] == 5000

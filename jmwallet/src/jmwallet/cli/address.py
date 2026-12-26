@@ -68,6 +68,8 @@ class _AddressContext:
     creation_height: int | None
     mnemonic_file: Path | None
     mixdepth_count: int
+    gap_limit: int
+    scan_range: int
     max_sats_freeze_reuse: int
     reconstruct_history: bool
 
@@ -160,6 +162,8 @@ def _resolve_address_context(options: _AddressOptions) -> _AddressContext:
         creation_height=resolved.creation_height,
         mnemonic_file=resolved.mnemonic_file,
         mixdepth_count=settings.wallet.mixdepth_count,
+        gap_limit=settings.wallet.gap_limit,
+        scan_range=settings.wallet.scan_range,
         max_sats_freeze_reuse=settings.wallet.max_sats_freeze_reuse,
         reconstruct_history=settings.wallet.reconstruct_history,
     )
@@ -208,6 +212,8 @@ async def _build_wallet(c: _AddressContext) -> tuple[WalletService, str]:
         backend=backend,
         network=bs.network,
         mixdepth_count=c.mixdepth_count,
+        gap_limit=c.gap_limit,
+        scan_range=c.scan_range,
         passphrase=c.bip39_passphrase,
         data_dir=bs.data_dir,
         max_sats_freeze_reuse=c.max_sats_freeze_reuse,
