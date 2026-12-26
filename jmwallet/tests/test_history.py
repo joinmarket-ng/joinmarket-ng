@@ -8,6 +8,8 @@ import csv
 import os
 import stat
 import struct
+import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import fields
@@ -58,6 +60,7 @@ from jmwallet.history import (
     get_pending_transactions,
     get_protocol_coinjoin_output_outpoints,
     get_used_addresses,
+    history_timestamp_now,
     mark_pending_transaction_failed,
     read_history,
     update_all_pending_transactions,
@@ -418,7 +421,7 @@ class TestAppendAndReadHistory:
         """Test reading with limit."""
         for i in range(5):
             entry = TransactionHistoryEntry(
-                timestamp=f"2024-01-0{i + 1}T00:00:00",
+                timestamp=f"2024-01-0{i + 1}T00:00:00+00:00",
                 txid=f"txid{i}" * 16,
                 cj_amount=(i + 1) * 100_000,
             )
@@ -427,7 +430,7 @@ class TestAppendAndReadHistory:
         entries = read_history(temp_data_dir, limit=3)
         assert len(entries) == 3
         # Most recent first
-        assert entries[0].timestamp == "2024-01-05T00:00:00"
+        assert entries[0].timestamp == "2024-01-05T00:00:00+00:00"
 
     def test_read_empty_history(self, temp_data_dir: Path) -> None:
         """Test reading when no history exists."""
@@ -1585,7 +1588,7 @@ class TestPendingConfirmationRefresh:
         self, temp_data_dir: Path, tx_result: Transaction | None | RuntimeError
     ) -> None:
         txid = "3" * 64
-        old_timestamp = (datetime.now() - timedelta(days=2)).isoformat()
+        old_timestamp = (datetime.now(UTC) - timedelta(days=2)).isoformat()
         failure_reason = "Transaction not found after timeout"
         failed = _make_pending_maker_entry(txid=txid, network="regtest")
         failed.timestamp = old_timestamp
@@ -2699,7 +2702,7 @@ class TestMarkPendingTransactionFailed:
             success=False,
             failure_reason="Already failed for another reason",
             confirmations=0,
-            completed_at="2024-01-01T01:00:00",  # Already has completion time
+            completed_at="2024-01-01T01:00:00+00:00",  # Already has completion time
             destination_address="bc1qalreadyfailed12",
         )
         append_history_entry(entry, temp_data_dir)
@@ -2717,7 +2720,7 @@ class TestMarkPendingTransactionFailed:
         # The original failure reason should be preserved
         entries = read_history(temp_data_dir)
         assert entries[0].failure_reason == "Already failed for another reason"
-        assert entries[0].completed_at == "2024-01-01T01:00:00"
+        assert entries[0].completed_at == "2024-01-01T01:00:00+00:00"
 
     def test_mark_pending_preserves_other_entries(self, temp_data_dir: Path) -> None:
         """Test that marking one entry as failed preserves other entries."""
@@ -4487,8 +4490,8 @@ class TestYieldGeneratorReport:
         fee_received: int,
         txfee_contribution: int,
         success: bool = True,
-        timestamp: str = "2024-01-01T10:00:00",
-        confirmed_at: str = "2024-01-01T10:06:00",
+        timestamp: str = "2024-01-01T10:00:00+00:00",
+        confirmed_at: str = "2024-01-01T10:06:00+00:00",
         txid: str = "ab",
         fingerprint: str = "deadbeef",
         input_value: int = 612_345,
@@ -4614,6 +4617,87 @@ class TestYieldGeneratorReport:
         rows = format_yield_generator_report(temp_data_dir, wallet_fingerprint="aaaaaaaa")
         assert len(rows) == 2  # only wallet aaaaaaaa's row
         assert rows[-1].split(",")[1] == "1"
+
+
+class TestHistoryTimestampTimeZones:
+    """History times must identify the same instant whatever zone the host uses."""
+
+    @pytest.fixture(autouse=True)
+    def host_time_zone(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+        if not hasattr(time, "tzset"):
+            pytest.skip("time.tzset is not available on this platform")
+        with monkeypatch.context() as patched:
+            patched.setenv("TZ", "Asia/Kolkata")
+            time.tzset()
+            yield
+        time.tzset()
+
+    def test_new_timestamps_carry_utc_offset(self) -> None:
+        parsed = datetime.fromisoformat(history_timestamp_now())
+        assert parsed.utcoffset() == timedelta(0)
+        assert abs(datetime.now(UTC) - parsed) < timedelta(minutes=1)
+
+    def test_legacy_local_timestamps_are_read_as_utc(self, tmp_path: Path) -> None:
+        append_history_entry(
+            TransactionHistoryEntry(
+                timestamp="2026-12-20T17:40:50.931163",
+                completed_at="",
+                confirmed_at="2026-12-20T18:10:50.931163",
+            ),
+            tmp_path,
+        )
+
+        entry = read_history(tmp_path)[0]
+
+        assert entry.timestamp == "2026-12-20T12:10:50.931163+00:00"
+        assert entry.confirmed_at == "2026-12-20T12:40:50.931163+00:00"
+        assert entry.completed_at == ""
+
+    def test_legacy_and_new_rows_sort_by_instant(self, tmp_path: Path) -> None:
+        for txid, timestamp in (
+            ("newer", "2026-12-20T13:00:00+00:00"),
+            ("older", "2026-12-20T17:40:50"),
+        ):
+            append_history_entry(TransactionHistoryEntry(timestamp=timestamp, txid=txid), tmp_path)
+
+        assert [entry.txid for entry in read_history(tmp_path)] == ["newer", "older"]
+
+    def test_rewrite_keeps_legacy_times_as_stored(self, tmp_path: Path) -> None:
+        legacy = TransactionHistoryEntry(
+            timestamp="2026-12-20T17:40:50.931163",
+            completed_at="2026-12-20T18:10:50.931163",
+            confirmed_at="2026-12-20T18:10:50.931163",
+            txid="legacy",
+        )
+        newer = TransactionHistoryEntry(
+            timestamp="2026-12-20T13:00:00+00:00", txid="newer", success=False
+        )
+        append_history_entry(newer, tmp_path)
+        append_history_entry(legacy, tmp_path)
+
+        assert update_transaction_confirmation("newer", 1, tmp_path)
+
+        with open(tmp_path / "history.csv", newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        assert [row["txid"] for row in rows] == ["legacy", "newer"]
+        for column in ("timestamp", "completed_at", "confirmed_at"):
+            assert rows[0][column] == getattr(legacy, column)
+
+    def test_yield_generator_report_uses_utc(self, tmp_path: Path) -> None:
+        append_history_entry(
+            TransactionHistoryEntry(
+                timestamp="2026-12-20T17:40:50",
+                confirmed_at="2026-12-20T12:40:50+00:00",
+                role="maker",
+                success=True,
+            ),
+            tmp_path,
+        )
+
+        row = format_yield_generator_report(tmp_path)[1].split(",")
+
+        assert row[0] == "2026/12/20 12:10:50"
+        assert row[6] == "30.0"
 
 
 class TestHistoryReadLockIsShared:

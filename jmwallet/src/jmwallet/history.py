@@ -19,7 +19,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import fields
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -57,6 +57,31 @@ PENDING_CONFIRMATION_TRACKING_MAX = 6
 MONITORING_TIMEOUT_REASON_PREFIX = "Monitoring timed out:"
 
 
+def history_timestamp_now() -> str:
+    """Return the current time as an ISO timestamp with an explicit UTC offset."""
+    return datetime.now(UTC).isoformat()
+
+
+def parse_history_timestamp(value: str) -> datetime:
+    """Parse a history timestamp into an aware UTC datetime.
+
+    Older versions recorded the host's local time without an offset, so such
+    values are interpreted in the current local time zone.
+
+    Raises:
+        ValueError: If ``value`` is not an ISO timestamp.
+    """
+    return datetime.fromisoformat(value).astimezone(UTC)
+
+
+def _normalize_history_timestamp(value: str) -> str:
+    """Convert a stored timestamp to UTC, leaving unparsable values unchanged."""
+    try:
+        return parse_history_timestamp(value).isoformat()
+    except (ValueError, OverflowError, OSError):
+        return value
+
+
 class HistoryWriteError(Exception):
     """Raised when a history entry cannot be persisted to disk."""
 
@@ -80,8 +105,8 @@ class TransactionHistoryEntry:
     """A single CoinJoin transaction record."""
 
     # Timestamps
-    timestamp: str  # ISO format
-    completed_at: str = ""  # ISO format
+    timestamp: str  # ISO format with UTC offset
+    completed_at: str = ""  # ISO format with UTC offset
 
     # Role and outcome
     # "maker" / "taker" denote CoinJoin participation; "send" denotes a plain
@@ -715,8 +740,9 @@ def _write_history_entries_atomic(
     temp_path: Path | None = None
 
     # Write oldest-first so the file stays in chronological order and new
-    # appends (which go to the end) remain consistent.
-    sorted_entries = sorted(entries, key=lambda e: e.timestamp)
+    # appends (which go to the end) remain consistent. Rows may mix legacy local
+    # times and UTC times, so compare instants while writing the values as stored.
+    sorted_entries = sorted(entries, key=lambda e: _normalize_history_timestamp(e.timestamp))
 
     try:
         _ensure_regular_owner_only(history_path)
@@ -781,7 +807,7 @@ def read_history(
     wallet_fingerprint: str | None = None,
 ) -> list[TransactionHistoryEntry]:
     """
-    Read transaction history from the CSV file.
+    Read transaction history from the CSV file, with times converted to UTC.
 
     Args:
         data_dir: Optional data directory (defaults to get_default_data_dir())
@@ -831,6 +857,11 @@ def read_history(
     if wallet_fingerprint is not None:
         entries = [entry for entry in entries if entry.wallet_fingerprint == wallet_fingerprint]
 
+    for entry in entries:
+        entry.timestamp = _normalize_history_timestamp(entry.timestamp)
+        entry.completed_at = _normalize_history_timestamp(entry.completed_at)
+        entry.confirmed_at = _normalize_history_timestamp(entry.confirmed_at)
+
     # Sort by timestamp (most recent first) and apply limit
     entries.sort(key=lambda e: e.timestamp, reverse=True)
     if limit:
@@ -840,7 +871,12 @@ def read_history(
 
 
 def _read_history_entries_unlocked(history_path: Path) -> list[TransactionHistoryEntry]:
-    """Read entries while the caller holds the history lock when needed."""
+    """Read entries while the caller holds the history lock when needed.
+
+    Times are returned exactly as stored. Legacy rows do not record their zone,
+    and a process in another zone (such as a UTC container sharing the data
+    directory) would persist a wrong guess when it rewrites the file.
+    """
     entries: list[TransactionHistoryEntry] = []
     try:
         fd = _open_owner_only_regular(history_path, os.O_RDONLY)
@@ -876,9 +912,9 @@ _YIELD_GENERATOR_TIMESTAMP_FORMAT = "%Y/%m/%d %H:%M:%S"
 
 
 def _format_yield_generator_timestamp(iso_timestamp: str) -> str:
-    """Reformat an ISO timestamp to the reference ``%Y/%m/%d %H:%M:%S`` form."""
+    """Reformat an ISO timestamp to the reference ``%Y/%m/%d %H:%M:%S`` form in UTC."""
     try:
-        return datetime.fromisoformat(iso_timestamp).strftime(_YIELD_GENERATOR_TIMESTAMP_FORMAT)
+        return parse_history_timestamp(iso_timestamp).strftime(_YIELD_GENERATOR_TIMESTAMP_FORMAT)
     except (ValueError, TypeError):
         return iso_timestamp
 
@@ -892,8 +928,8 @@ def _yield_generator_confirm_minutes(entry: TransactionHistoryEntry) -> str:
     if not entry.confirmed_at or not entry.timestamp:
         return ""
     try:
-        start = datetime.fromisoformat(entry.timestamp)
-        confirmed = datetime.fromisoformat(entry.confirmed_at)
+        start = parse_history_timestamp(entry.timestamp)
+        confirmed = parse_history_timestamp(entry.confirmed_at)
     except (ValueError, TypeError):
         return ""
     minutes = (confirmed - start).total_seconds() / 60.0
@@ -1221,12 +1257,12 @@ def get_history_stats_for_period(
     if not entries:
         return _compute_stats([])
 
-    cutoff = datetime.now() - timedelta(hours=hours)
+    cutoff = datetime.now(UTC) - timedelta(hours=hours)
 
     filtered: list[TransactionHistoryEntry] = []
     for entry in entries:
         try:
-            entry_time = datetime.fromisoformat(entry.timestamp)
+            entry_time = parse_history_timestamp(entry.timestamp)
             if entry_time >= cutoff:
                 filtered.append(entry)
         except (ValueError, TypeError):
@@ -1275,7 +1311,7 @@ def create_maker_history_entry(
     Returns:
         TransactionHistoryEntry ready to be appended (marked as pending)
     """
-    now = datetime.now().isoformat()
+    now = history_timestamp_now()
     net_fee = fee_received - txfee_contribution
 
     return TransactionHistoryEntry(
@@ -1443,7 +1479,7 @@ def update_transaction_confirmation(
         if confirmations > 0 and not target.success:
             target.success = True
             target.failure_reason = ""
-            target.confirmed_at = datetime.now().isoformat()
+            target.confirmed_at = history_timestamp_now()
             target.completed_at = target.confirmed_at
             logger.bind(sensitive=True).info(
                 f"Transaction {txid[:16]}... confirmed with {confirmations} confirmations"
@@ -1488,7 +1524,7 @@ def abandon_transaction(
         if target is None:
             return False
 
-        now = datetime.now().isoformat()
+        now = history_timestamp_now()
         target.completed_at = now
         target.failure_reason = reason
         logger.warning("Transaction abandoned")
@@ -1555,7 +1591,7 @@ async def update_transaction_confirmation_with_detection(
         if confirmations > 0 and not target.success:
             target.success = True
             target.failure_reason = ""
-            target.confirmed_at = datetime.now().isoformat()
+            target.confirmed_at = history_timestamp_now()
             target.completed_at = target.confirmed_at
             logger.bind(sensitive=True).info(
                 f"Transaction {txid[:16]}... confirmed with {confirmations} confirmations"
@@ -1843,7 +1879,7 @@ def mark_pending_transaction_failed(
 
                 entry.success = False
                 entry.failure_reason = failure_reason
-                entry.completed_at = datetime.now().isoformat()
+                entry.completed_at = history_timestamp_now()
                 txid_str = f" (txid: {entry.txid[:16]}...)" if entry.txid else ""
                 logger.bind(sensitive=True).info(
                     f"Marked pending transaction for {destination_address[:20]}...{txid_str} "
@@ -1871,10 +1907,10 @@ def expire_pending_transaction_monitoring(
     Invalid timestamps do not establish an elapsed deadline.
     """
     try:
-        timestamp = datetime.fromisoformat(entry.timestamp)
+        timestamp = parse_history_timestamp(entry.timestamp)
     except ValueError:
         return False
-    age = datetime.now(tz=timestamp.tzinfo) - timestamp
+    age = datetime.now(UTC) - timestamp
     if age < timedelta(minutes=max_age_minutes):
         return False
 
@@ -1920,7 +1956,7 @@ def cleanup_stale_pending_transactions(
         _ensure_history_header_current(history_path)
         entries = _read_history_entries_unlocked(history_path)
         count = 0
-        now = datetime.now()
+        now = datetime.now(UTC)
 
         for entry in entries:
             if not entry.success and entry.confirmations == 0 and not entry.completed_at:
@@ -1930,7 +1966,7 @@ def cleanup_stale_pending_transactions(
                 ):
                     continue
                 try:
-                    timestamp = datetime.fromisoformat(entry.timestamp)
+                    timestamp = parse_history_timestamp(entry.timestamp)
                     age_minutes = (now - timestamp).total_seconds() / 60
 
                     if age_minutes >= max_age_minutes:
@@ -2004,7 +2040,7 @@ def create_taker_history_entry(
     Returns:
         TransactionHistoryEntry ready to be appended
     """
-    now = datetime.now().isoformat()
+    now = history_timestamp_now()
     net_fee = -(total_maker_fees + mining_fee)  # Negative = cost
 
     return TransactionHistoryEntry(
@@ -2085,7 +2121,7 @@ def create_send_history_entry(
         A ``TransactionHistoryEntry`` ready to be appended via
         :func:`append_history_entry`.
     """
-    now = datetime.now().isoformat()
+    now = history_timestamp_now()
     return TransactionHistoryEntry(
         timestamp=now,
         completed_at=now,

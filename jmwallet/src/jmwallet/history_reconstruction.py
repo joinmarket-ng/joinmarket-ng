@@ -34,7 +34,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -51,6 +51,7 @@ from jmwallet.history import (
     HistoryRole,
     TransactionHistoryEntry,
     append_history_entry,
+    history_timestamp_now,
     read_history,
 )
 
@@ -419,8 +420,8 @@ async def reconstruct_history_from_chain(
                 except Exception:  # pragma: no cover - backend dependent
                     block_time = None
         if block_time:
-            return datetime.fromtimestamp(block_time).isoformat()
-        return datetime.now().isoformat()
+            return datetime.fromtimestamp(block_time, UTC).isoformat()
+        return history_timestamp_now()
 
     for entry in candidates:
         if entry.txid in known_txids:

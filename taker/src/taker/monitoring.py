@@ -15,6 +15,7 @@ from jmwallet.history import (
     TransactionHistoryEntry,
     expire_pending_transaction_monitoring,
     get_pending_transactions,
+    parse_history_timestamp,
     update_transaction_confirmation,
     verify_history_destination_output,
 )
@@ -149,10 +150,10 @@ class TakerMonitoringMixin:
         tx_info = await self.backend.get_transaction(entry.txid)
 
         if tx_info is None:
-            from datetime import datetime
+            from datetime import UTC, datetime
 
-            timestamp = datetime.fromisoformat(entry.timestamp)
-            age_hours = (datetime.now() - timestamp).total_seconds() / 3600
+            timestamp = parse_history_timestamp(entry.timestamp)
+            age_hours = (datetime.now(UTC) - timestamp).total_seconds() / 3600
 
             if age_hours > 24:
                 logger.warning("Pending transaction remains unobserved")
@@ -199,7 +200,7 @@ class TakerMonitoringMixin:
         ):
             return
 
-        from datetime import datetime
+        from datetime import UTC, datetime
 
         # Need destination address for Neutrino verification
         if not entry.destination_address:
@@ -241,8 +242,8 @@ class TakerMonitoringMixin:
             )
         else:
             # Not found yet - could be in mempool or not broadcast
-            timestamp = datetime.fromisoformat(entry.timestamp)
-            age_hours = (datetime.now() - timestamp).total_seconds() / 3600
+            timestamp = parse_history_timestamp(entry.timestamp)
+            age_hours = (datetime.now(UTC) - timestamp).total_seconds() / 3600
 
             # For Neutrino, be more patient before warning since we can't see mempool
             # Only log at WARNING level if it's been a long time, otherwise DEBUG to reduce noise
