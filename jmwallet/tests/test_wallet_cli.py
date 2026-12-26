@@ -292,6 +292,8 @@ async def test_address_wallet_construction_uses_context_mixdepth_count(tmp_path:
         creation_height=None,
         mnemonic_file=None,
         mixdepth_count=3,
+        gap_limit=20,
+        scan_range=1000,
         max_sats_freeze_reuse=-1,
         reconstruct_history=True,
     )
@@ -372,6 +374,8 @@ def _build_address_list_context(tmp_path: Path) -> _AddressContext:
         creation_height=None,
         mnemonic_file=None,
         mixdepth_count=5,
+        gap_limit=20,
+        scan_range=1000,
         max_sats_freeze_reuse=-1,
         reconstruct_history=True,
     )

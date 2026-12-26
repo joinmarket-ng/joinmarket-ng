@@ -151,6 +151,8 @@ def freeze(
             creation_height=resolved_creation_height,
             mnemonic_file=resolved.mnemonic_file,
             mixdepth_count=settings.wallet.mixdepth_count,
+            gap_limit=settings.wallet.gap_limit,
+            scan_range=settings.wallet.scan_range,
             max_sats_freeze_reuse=settings.wallet.max_sats_freeze_reuse,
             reconstruct_history=settings.wallet.reconstruct_history,
         )
@@ -166,6 +168,8 @@ async def _freeze_utxos(
     creation_height: int | None = None,
     mnemonic_file: Path | None = None,
     mixdepth_count: int = 5,
+    gap_limit: int = 20,
+    scan_range: int = 1000,
     max_sats_freeze_reuse: int = -1,
     reconstruct_history: bool = True,
 ) -> None:
@@ -224,6 +228,8 @@ async def _freeze_utxos(
         backend=backend,
         network=network,
         mixdepth_count=mixdepth_count,
+        gap_limit=gap_limit,
+        scan_range=scan_range,
         passphrase=bip39_passphrase,
         data_dir=data_dir,
         max_sats_freeze_reuse=max_sats_freeze_reuse,
