@@ -62,7 +62,8 @@ def mock_wallet_service() -> MagicMock:
     # background rescans complete synchronously (fast regtest path).
     ws.backend.get_rescan_status = AsyncMock(return_value={"in_progress": False})
     ws.backend.start_background_rescan = AsyncMock(return_value=True)
-    ws.backend.wait_for_rescan_complete = AsyncMock(return_value=True)
+    ws.start_history_rescan = AsyncMock(return_value=True)
+    ws.wait_for_history_scan = AsyncMock()
     ws.backend.rescan_blockchain = AsyncMock()
     ws.num_mixdepths = 5
     ws.mixdepth_count = 5

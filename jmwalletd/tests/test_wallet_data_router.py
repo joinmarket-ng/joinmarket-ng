@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -1051,7 +1052,7 @@ class TestRunRescan:
         )
 
         assert response.walletname == state.wallet_name
-        state.wallet_service.backend.start_background_rescan.assert_not_awaited()
+        state.wallet_service.start_history_rescan.assert_not_awaited()
 
     async def test_uses_background_rescan_and_tracks_progress(
         self, daemon_state_with_wallet: DaemonState
@@ -1061,24 +1062,21 @@ class TestRunRescan:
         state = daemon_state_with_wallet
         backend = state.wallet_service.backend
         backend.get_rescan_status = AsyncMock(return_value={"in_progress": False})
-        backend.start_background_rescan = AsyncMock(return_value=False)
+        state.wallet_service.start_history_rescan = AsyncMock(return_value=False)
 
         observed: list[float] = []
 
-        async def fake_wait(**kwargs: object) -> bool:
-            progress_callback = kwargs["progress_callback"]
-            assert callable(progress_callback)
+        async def fake_wait(progress_callback: Callable[[float], None]) -> None:
             progress_callback(0.42)
             observed.append(state.rescan_progress)
-            return True
 
-        backend.wait_for_rescan_complete = AsyncMock(side_effect=fake_wait)
+        state.wallet_service.wait_for_history_scan = AsyncMock(side_effect=fake_wait)
 
         state.rescanning = True
         await _run_rescan(state, 123)
 
-        backend.start_background_rescan.assert_awaited_once_with(123)
-        backend.wait_for_rescan_complete.assert_awaited_once()
+        state.wallet_service.start_history_rescan.assert_awaited_once_with(123)
+        state.wallet_service.wait_for_history_scan.assert_awaited_once()
         assert observed == [0.42]
         # Flags are reset once the scan finished.
         assert state.rescanning is False
@@ -1092,14 +1090,14 @@ class TestRunRescan:
         state = daemon_state_with_wallet
         backend = state.wallet_service.backend
         backend.get_rescan_status = AsyncMock(return_value={"in_progress": False})
-        backend.start_background_rescan = AsyncMock(return_value=True)
-        backend.wait_for_rescan_complete = AsyncMock()
+        state.wallet_service.start_history_rescan = AsyncMock(return_value=True)
+        state.wallet_service.wait_for_history_scan = AsyncMock()
 
         state.rescanning = True
         await _run_rescan(state, 0)
 
-        backend.start_background_rescan.assert_awaited_once_with(0)
-        backend.wait_for_rescan_complete.assert_not_awaited()
+        state.wallet_service.start_history_rescan.assert_awaited_once_with(0)
+        state.wallet_service.wait_for_history_scan.assert_not_awaited()
         assert state.rescanning is False
 
     async def test_attaches_to_existing_core_rescan(
@@ -1114,14 +1112,14 @@ class TestRunRescan:
         backend.get_rescan_status = AsyncMock(
             return_value={"in_progress": True, "progress": 0.5, "duration": 10}
         )
-        backend.start_background_rescan = AsyncMock()
-        backend.wait_for_rescan_complete = AsyncMock(return_value=True)
+        state.wallet_service.start_history_rescan = AsyncMock()
+        state.wallet_service.wait_for_history_scan = AsyncMock()
 
         state.rescanning = True
         await _run_rescan(state, 12345)
 
-        backend.start_background_rescan.assert_not_awaited()
-        backend.wait_for_rescan_complete.assert_awaited_once()
+        state.wallet_service.start_history_rescan.assert_not_awaited()
+        state.wallet_service.wait_for_history_scan.assert_awaited_once()
         assert state.rescanning is False
 
     async def test_resets_flags_on_failure(self, daemon_state_with_wallet: DaemonState) -> None:
@@ -1130,7 +1128,7 @@ class TestRunRescan:
         state = daemon_state_with_wallet
         backend = state.wallet_service.backend
         backend.get_rescan_status = AsyncMock(return_value={"in_progress": False})
-        backend.start_background_rescan = AsyncMock(side_effect=RuntimeError("boom"))
+        state.wallet_service.start_history_rescan = AsyncMock(side_effect=RuntimeError("boom"))
 
         state.rescanning = True
         await _run_rescan(state, 0)
@@ -1139,22 +1137,22 @@ class TestRunRescan:
         assert state.rescan_progress == 0.0
         assert state.rescan_error == "boom"
 
-    async def test_reports_rescan_completion_timeout(
-        self, daemon_state_with_wallet: DaemonState
-    ) -> None:
+    async def test_reports_unfinished_rescan(self, daemon_state_with_wallet: DaemonState) -> None:
         from jmwalletd.routers.wallet_data import _run_rescan
 
         state = daemon_state_with_wallet
         backend = state.wallet_service.backend
         backend.get_rescan_status = AsyncMock(return_value={"in_progress": False})
-        backend.start_background_rescan = AsyncMock(return_value=False)
-        backend.wait_for_rescan_complete = AsyncMock(return_value=False)
+        state.wallet_service.start_history_rescan = AsyncMock(return_value=False)
+        state.wallet_service.wait_for_history_scan = AsyncMock(
+            side_effect=RuntimeError("did not finish")
+        )
 
         state.rescanning = True
         await _run_rescan(state, 0)
 
         assert state.rescanning is False
-        assert state.rescan_error == "Blockchain rescan did not complete"
+        assert state.rescan_error == "did not finish"
 
     async def test_light_client_endpoint_starts_rescan_without_progress_fraction(
         self, daemon_state_with_wallet: DaemonState, auth_token: str

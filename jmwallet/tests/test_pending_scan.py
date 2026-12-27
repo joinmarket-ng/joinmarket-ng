@@ -256,3 +256,70 @@ async def test_failed_height_lookup_does_not_block_setup(
     )
     backend.setup_wallet.assert_awaited_once()  # type: ignore[attr-defined]
     assert not _is_pending(wallet)
+
+
+@pytest.mark.asyncio
+async def test_interrupted_requested_rescan_is_awaited_until_it_finished(
+    tmp_path: Path, clock: list[float]
+) -> None:
+    """Core going idle after a restart must not look like a finished rescan."""
+    wallet, backend = _open_wallet(tmp_path)
+    assert not await wallet.start_history_rescan(300)
+
+    waits = 0
+
+    async def core_goes_idle(**_kwargs: Any) -> bool:
+        nonlocal waits
+        waits += 1
+        if waits == 1:
+            clock[0] = 9_000.0
+            backend.get_node_start_time.return_value = 8_000.0  # type: ignore[attr-defined]
+        return True
+
+    backend.wait_for_rescan_complete = core_goes_idle  # type: ignore[method-assign]
+    await wallet.wait_for_history_scan()
+
+    assert waits == 2
+    heights = [c.args[0] for c in backend.start_background_rescan.await_args_list]  # type: ignore[attr-defined]
+    assert heights == [300, 300]
+    assert not _is_pending(wallet)
+
+
+@pytest.mark.asyncio
+async def test_interrupted_requested_rescan_is_resumed_after_reopening(
+    tmp_path: Path, clock: list[float]
+) -> None:
+    wallet, _ = _open_wallet(tmp_path)
+    await wallet.start_history_rescan(300)
+
+    reopened, backend = _open_wallet(tmp_path, core_start=8_000.0)
+    await reopened._settle_pending_scan()
+
+    backend.start_background_rescan.assert_awaited_once_with(300, track_existing=False)
+
+
+@pytest.mark.asyncio
+async def test_rescan_that_cannot_be_resumed_is_reported(
+    tmp_path: Path, clock: list[float]
+) -> None:
+    wallet, backend = _open_wallet(tmp_path)
+    await wallet.start_history_rescan(300)
+    backend.wait_for_rescan_complete = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    backend.get_node_start_time.return_value = 8_000.0  # type: ignore[attr-defined]
+    backend.start_background_rescan.side_effect = ValueError("pruned")  # type: ignore[attr-defined]
+
+    with pytest.raises(RuntimeError, match="stopped before the rescan finished"):
+        await wallet.wait_for_history_scan()
+
+
+@pytest.mark.asyncio
+async def test_requested_rescan_keeps_an_unfinished_earlier_start(
+    tmp_path: Path, clock: list[float]
+) -> None:
+    wallet, _ = _open_wallet(tmp_path)
+    await wallet.setup_descriptor_wallet(rescan=True, check_existing=False)
+
+    reopened, backend = _open_wallet(tmp_path, core_start=8_000.0)
+    await reopened.start_history_rescan(300)
+
+    backend.start_background_rescan.assert_awaited_once_with(0, track_existing=False)
