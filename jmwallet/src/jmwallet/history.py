@@ -1237,8 +1237,9 @@ def get_history_stats_for_period(
     """
     Get aggregate statistics for a specific time period.
 
-    Filters history entries to only include those within the last `hours` hours,
-    then computes the same aggregate statistics as get_history_stats().
+    Filters history entries to only include those that finished within the last
+    `hours` hours, or were created within them if still pending, then computes the
+    same aggregate statistics as get_history_stats().
 
     This is used by the periodic summary notification to report daily/weekly stats.
 
@@ -1262,7 +1263,9 @@ def get_history_stats_for_period(
     filtered: list[TransactionHistoryEntry] = []
     for entry in entries:
         try:
-            entry_time = parse_history_timestamp(entry.timestamp)
+            # Earnings count once confirmed, which can be after the summary that
+            # covers the broadcast, so a finished entry belongs to its end time.
+            entry_time = parse_history_timestamp(entry.completed_at or entry.timestamp)
             if entry_time >= cutoff:
                 filtered.append(entry)
         except (ValueError, TypeError):

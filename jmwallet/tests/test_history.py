@@ -723,6 +723,45 @@ class TestHistoryStatsForPeriod:
         stats = get_history_stats_for_period(24, data_dir=temp_data_dir)
         assert stats["total_coinjoins"] == 0
 
+    def test_late_confirmation_counts_when_it_confirms(self, temp_data_dir: Path) -> None:
+        """A CoinJoin still pending at one summary is earned in the next one."""
+        entry = create_maker_history_entry(
+            taker_nick="J5taker",
+            cj_amount=1_000_000,
+            fee_received=500,
+            txfee_contribution=0,
+            cj_address="bc1qcj",
+            change_address="bc1qchange",
+            our_utxos=[("aa" * 32, 0)],
+            txid="bb" * 32,
+        )
+        # Sent 25 hours ago, so the summary one hour later saw it pending.
+        entry.timestamp = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
+        append_history_entry(entry, temp_data_dir)
+        assert update_transaction_confirmation("bb" * 32, 1, temp_data_dir)
+
+        stats = get_history_stats_for_period(24, role_filter="maker", data_dir=temp_data_dir)
+        assert stats["total_coinjoins"] == 1
+        assert stats["successful_coinjoins"] == 1
+        assert stats["total_fees_earned"] == 500
+
+    def test_finished_entry_counts_in_one_period_only(self, temp_data_dir: Path) -> None:
+        """A CoinJoin that finished before the period is not counted again."""
+        now = datetime.now(UTC)
+        entry = TransactionHistoryEntry(
+            timestamp=(now - timedelta(hours=30)).isoformat(),
+            completed_at=(now - timedelta(hours=25)).isoformat(),
+            role="maker",
+            txid="cc" * 32,
+            cj_amount=1_000_000,
+            fee_received=500,
+            success=True,
+        )
+        append_history_entry(entry, temp_data_dir)
+
+        stats = get_history_stats_for_period(24, role_filter="maker", data_dir=temp_data_dir)
+        assert stats["total_coinjoins"] == 0
+
     def test_mixed_entries(self, temp_data_dir: Path) -> None:
         """Test with entries both inside and outside the period."""
         now = datetime.now()
