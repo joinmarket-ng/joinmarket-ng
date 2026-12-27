@@ -5,11 +5,15 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
+from jmwallet.backends.descriptor_wallet import DescriptorWalletBackend
+from jmwallet.wallet.models import UTXOInfo
+from jmwallet.wallet.service import WalletService
 from jmwalletd.app import create_app
 from jmwalletd.deps import get_daemon_state, set_daemon_state
 from jmwalletd.state import DaemonState
@@ -44,8 +48,6 @@ class TestWalletDisplay:
 
         # Mock the display-related methods
         ws.mixdepth_count = 5
-        ws.get_balance = AsyncMock(return_value=100_000_000)
-        ws.get_available_balance = AsyncMock(return_value=90_000_000)
         ws.get_address_info_for_mixdepth = Mock(return_value=[])
 
         resp = client.get(
@@ -66,8 +68,6 @@ class TestWalletDisplay:
         state.rescanning = True
         ws.sync_with_registered_bonds.reset_mock()
         ws.mixdepth_count = 5
-        ws.get_balance = AsyncMock(return_value=100_000_000)
-        ws.get_available_balance = AsyncMock(return_value=90_000_000)
         ws.get_address_info_for_mixdepth = Mock(return_value=[])
 
         resp = client.get(
@@ -76,6 +76,85 @@ class TestWalletDisplay:
         )
         assert resp.status_code == 200
         ws.sync_with_registered_bonds.assert_not_awaited()
+
+
+class TestWalletDisplayBalances:
+    """Totals count every coin; available leaves out frozen and locked ones."""
+
+    BTC = 100_000_000
+
+    @pytest.fixture
+    def wallet(self, authed_client: tuple[TestClient, str]) -> WalletService:
+        """A real wallet holding 1 BTC and 2 BTC on two addresses of jar 0."""
+        state = get_daemon_state()
+        ws = WalletService(
+            mnemonic=state.wallet_mnemonic,
+            backend=DescriptorWalletBackend(wallet_name="test_wallet"),
+            network="regtest",
+            data_dir=state.data_dir,
+        )
+        ws.sync_with_registered_bonds = AsyncMock()  # type: ignore[method-assign]
+        ws.utxo_cache = {md: [] for md in range(ws.mixdepth_count)}
+        ws.utxo_cache[0] = [self._utxo(ws, index, (index + 1) * self.BTC) for index in range(2)]
+        state.wallet_service = ws
+        return ws
+
+    @staticmethod
+    def _utxo(ws: WalletService, index: int, value: int) -> UTXOInfo:
+        return UTXOInfo(
+            txid=f"{index + 1:064x}",
+            vout=0,
+            value=value,
+            address=ws.get_address(0, 0, index),
+            confirmations=6,
+            scriptpubkey="0014" + "00" * 20,
+            path=f"{ws.root_path}/0'/0/{index}",
+            mixdepth=0,
+        )
+
+    @staticmethod
+    def _walletinfo(authed_client: tuple[TestClient, str]) -> dict[str, Any]:
+        client, token = authed_client
+        resp = client.get("/api/v1/wallet/test_wallet.jmdat/display", headers=_auth_headers(token))
+        assert resp.status_code == 200
+        return resp.json()["walletinfo"]
+
+    def test_frozen_coin_stays_in_the_total(
+        self, authed_client: tuple[TestClient, str], wallet: WalletService
+    ) -> None:
+        wallet.freeze_utxo(wallet.utxo_cache[0][1].outpoint)
+
+        info = self._walletinfo(authed_client)
+        account = info["accounts"][0]
+        branch = account["branches"][0]
+        entries = {e["address"]: e for e in branch["entries"]}
+        frozen = entries[wallet.utxo_cache[0][1].address]
+
+        assert (info["total_balance"], info["available_balance"]) == ("3.00000000", "1.00000000")
+        assert account["account_balance"] == "3.00000000"
+        assert account["available_balance"] == "1.00000000"
+        assert (branch["balance"], branch["available_balance"]) == ("3.00000000", "1.00000000")
+        assert (frozen["amount"], frozen["available_balance"]) == ("2.00000000", "0.00000000")
+
+    @pytest.mark.parametrize(
+        ("locktime", "available"),
+        [(4_102_444_800, "3.00000000"), (1_577_836_800, "8.00000000")],
+        ids=["locked", "expired"],
+    )
+    def test_bond_is_available_once_its_lock_ends(
+        self,
+        authed_client: tuple[TestClient, str],
+        wallet: WalletService,
+        locktime: int,
+        available: str,
+    ) -> None:
+        bond = self._utxo(wallet, 2, 5 * self.BTC)
+        bond.locktime = locktime
+        wallet.utxo_cache[0].append(bond)
+
+        info = self._walletinfo(authed_client)
+
+        assert (info["total_balance"], info["available_balance"]) == ("8.00000000", available)
 
 
 class TestWalletDisplayWithHistory:
@@ -89,8 +168,6 @@ class TestWalletDisplayWithHistory:
         state = get_daemon_state()
         ws = state.wallet_service
         ws.mixdepth_count = 1
-        ws.get_balance = AsyncMock(return_value=0)
-        ws.get_available_balance = AsyncMock(return_value=0)
         ws.get_address_info_for_mixdepth = Mock(return_value=[])
 
         response = client.get(
@@ -118,8 +195,6 @@ class TestWalletDisplayWithHistory:
         ws = state.wallet_service
 
         ws.mixdepth_count = 5
-        ws.get_balance = AsyncMock(return_value=100_000_000)
-        ws.get_available_balance = AsyncMock(return_value=90_000_000)
         ws.get_address_info_for_mixdepth = Mock(return_value=[])
 
         used = {"addr1", "addr2"}
@@ -167,8 +242,6 @@ class TestWalletDisplayWithHistory:
         ws = state.wallet_service
 
         ws.mixdepth_count = 5
-        ws.get_balance = AsyncMock(return_value=0)
-        ws.get_available_balance = AsyncMock(return_value=0)
         ws.get_address_info_for_mixdepth = Mock(return_value=[])
 
         mock_get_used.return_value = set()

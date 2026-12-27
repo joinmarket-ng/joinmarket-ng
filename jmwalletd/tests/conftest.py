@@ -52,6 +52,7 @@ def mock_wallet_service() -> MagicMock:
     # Tumbler planning consumes CoinJoin-selectable capacity, so the default
     # mock must be non-zero to allow happy-path plan-creation tests.
     ws.get_balance = AsyncMock(return_value=50_000_000)
+    ws.get_utxos = AsyncMock(return_value=[])
     ws.get_coinjoin_balance = AsyncMock(return_value=50_000_000)
     ws.get_locked_input_outpoints = Mock(return_value=set())
     ws.get_new_address = Mock(return_value="bcrt1qtest1234567890abcdef")

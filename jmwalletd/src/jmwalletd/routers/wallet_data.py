@@ -6,6 +6,7 @@ import asyncio
 import base64
 import calendar
 import datetime
+from collections.abc import Iterable
 from typing import Any
 
 from bitcointx.core.key import CKey  # type: ignore[import-not-found]
@@ -17,6 +18,7 @@ from jmcore.protocol import UTXOMetadata
 from jmwallet.history import get_address_history_types, get_used_addresses
 from jmwallet.wallet.bond_registry import create_bond_info, load_registry, save_registry
 from jmwallet.wallet.constants import FIDELITY_BOND_BRANCH
+from jmwallet.wallet.models import UTXOInfo
 from jmwalletd.deps import (
     get_daemon_state,
     get_optional_token,
@@ -96,6 +98,11 @@ def _format_bond_locktime(locktime: int | None) -> str | None:
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _available_balance(utxos: Iterable[UTXOInfo]) -> int:
+    """Sum the coins that can be spent now: not frozen and not in a locked bond."""
+    return sum(u.value for u in utxos if not u.frozen and not u.is_locked)
+
+
 # ---------------------------------------------------------------------------
 # GET /api/v1/wallet/{walletname}/display
 # ---------------------------------------------------------------------------
@@ -130,9 +137,13 @@ async def wallet_display(
     total_available = 0
 
     for mixdepth in range(ws.mixdepth_count):
-        balance = await ws.get_balance(mixdepth)
+        # Not get_balance(): it leaves out frozen coins, which are still owned.
+        utxos = await ws.get_utxos(mixdepth)
         require_wallet_session(state, token, walletname)
-        total_balance += balance
+        account_balance = sum(u.value for u in utxos)
+        account_available = _available_balance(utxos)
+        total_balance += account_balance
+        total_available += account_available
 
         # Build external and internal branches.
         branches: list[WalletDisplayBranch] = []
@@ -145,6 +156,7 @@ async def wallet_display(
                 history_addresses=history_addresses,
             )
             branch_balance = sum(ai.balance for ai in address_infos)
+            branch_available = sum(_available_balance(ai.utxos) for ai in address_infos)
 
             entries: list[WalletDisplayEntry] = []
             for ai in address_infos:
@@ -153,7 +165,7 @@ async def wallet_display(
                         hd_path=ai.path,
                         address=ai.address,
                         amount=f"{ai.balance / 1e8:.8f}",
-                        available_balance=f"{ai.balance / 1e8:.8f}",
+                        available_balance=f"{_available_balance(ai.utxos) / 1e8:.8f}",
                         status=ai.status,
                         label="",
                         extradata="",
@@ -164,19 +176,16 @@ async def wallet_display(
                 WalletDisplayBranch(
                     branch=f"{branch_label}/{mixdepth}'/{change}",
                     balance=f"{branch_balance / 1e8:.8f}",
-                    available_balance=f"{branch_balance / 1e8:.8f}",
+                    available_balance=f"{branch_available / 1e8:.8f}",
                     entries=entries,
                 )
             )
-
-        account_balance = balance
-        total_available += account_balance
 
         accounts.append(
             WalletDisplayAccount(
                 account=str(mixdepth),
                 account_balance=f"{account_balance / 1e8:.8f}",
-                available_balance=f"{account_balance / 1e8:.8f}",
+                available_balance=f"{account_available / 1e8:.8f}",
                 branches=branches,
             )
         )

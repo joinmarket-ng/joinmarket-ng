@@ -238,7 +238,7 @@ def test_yield_report_rechecks_after_dependency_authorization(
     [
         ("display", "live_rescan_status", (False, None)),
         ("utxos", "sync_with_registered_bonds", None),
-        ("display", "get_balance", 50_000_000),
+        ("display", "get_utxos", []),
         ("address/new/0", "get_new_address_verified", "bcrt1qoriginal"),
         (None, "live_rescan_status", (False, None)),
         (None, "get_block_height", 100),
