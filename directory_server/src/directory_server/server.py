@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import json
 import secrets
+import socket
 from datetime import UTC, datetime
 from functools import partial
 from typing import Literal
@@ -47,6 +48,9 @@ from directory_server.peer_registry import (
 _DIRECTORY_SEND_TIMEOUT_SEC = 30.0
 # Outbox source for the directory's own messages. No peer can have an empty nick.
 _DIRECTORY_SOURCE = ""
+# Linux may otherwise buffer megabytes per connection. A slow peer would receive a
+# heartbeat probe only after reading all of that, too late to answer it in time.
+_SOCKET_SEND_BUFFER_BYTES = 128 * 1024
 _MAX_PENDING_HANDSHAKES = 128
 _TRAFFIC_SUMMARY_INTERVAL_SEC = 60.0
 
@@ -216,6 +220,9 @@ class DirectoryServer:
         if task:
             self._client_tasks.add(task)
             task.add_done_callback(self._client_tasks.discard)
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, _SOCKET_SEND_BUFFER_BYTES)
         await self._handle_client(reader, writer)
 
     async def stop(self) -> None:
@@ -828,7 +835,7 @@ class DirectoryServer:
                 on_failed=partial(self._disconnect_unresponsive_peer, peer_key, connection_id),
                 budget=self._backlog_budget,
             )
-        self._backlog_drops += outbox.enqueue(source, data)
+        self._backlog_drops += outbox.enqueue(source, data, first=source == _DIRECTORY_SOURCE)
         return True
 
     def _disconnect_unresponsive_peer(

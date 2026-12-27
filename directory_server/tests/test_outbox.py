@@ -188,3 +188,14 @@ async def test_writer_restarts_after_the_backlog_empties() -> None:
     recipient.outbox.enqueue("a", b"second")
 
     assert await recipient.read_all() == [b"first", b"second"]
+
+
+@pytest.mark.anyio
+async def test_first_message_goes_ahead_of_other_sources(monkeypatch) -> None:
+    _limit(monkeypatch, backlog=100)
+    recipient = Recipient()
+    for source in ("a", "b"):
+        recipient.outbox.enqueue(source, _message(source, 0))
+    recipient.outbox.enqueue("probe", _message("probe", 0), first=True)
+
+    assert _names(await recipient.read_all()) == ["probe0", "a0", "b0"]

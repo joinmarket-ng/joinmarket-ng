@@ -65,10 +65,11 @@ class Outbox:
         self._writer: asyncio.Task[None] | None = None
         self._closed = False
 
-    def enqueue(self, source: str, data: bytes) -> int:
+    def enqueue(self, source: str, data: bytes, *, first: bool = False) -> int:
         """Queue a message without waiting and return how many had to be dropped for it.
 
         The dropped message may be this one or messages of a source using more room.
+        ``first`` gives the source the next turn.
         """
         if self._closed:
             return 0
@@ -92,6 +93,8 @@ class Outbox:
             queue = self._queues[source] = _SourceQueue()
         queue.messages.append(data)
         self._charge(queue, cost)
+        if first:
+            self._queues.move_to_end(source, last=False)
         if self._writer is None:
             self._writer = asyncio.create_task(self._write())
         return dropped

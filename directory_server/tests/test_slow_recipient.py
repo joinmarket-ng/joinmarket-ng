@@ -42,7 +42,9 @@ class Directory:
     server: DirectoryServer
     clients: list[Client] = field(default_factory=list)
 
-    async def join(self, nick: str, *, small_buffers: bool = False) -> Client:
+    async def join(
+        self, nick: str, *, small_buffers: bool = False, features: dict[str, bool] | None = None
+    ) -> Client:
         assert self.server.server is not None
         port = self.server.server.sockets[0].getsockname()[1]
         sock = socket.socket()
@@ -60,7 +62,7 @@ class Directory:
             "directory": False,
             "location-string": "NOT-SERVING-ONION",
             "proto-ver": JM_VERSION,
-            "features": {},
+            "features": features or {},
             "nick": nick,
             "network": "mainnet",
         }
@@ -212,6 +214,33 @@ async def test_flooders_cannot_crowd_out_an_honest_sender(
     positions = [received.find(f"honest-{index}-".encode()) for index in range(messages)]
     assert -1 not in positions
     assert positions == sorted(positions)
+
+
+@pytest.mark.anyio
+async def test_heartbeat_probe_reaches_a_slow_peer_before_the_backlog(
+    directory: Directory,
+) -> None:
+    heartbeat = directory.server.heartbeat
+    await heartbeat.stop()
+    slow = await directory.join("slow", small_buffers=True, features={"ping": True})
+    async with contextlib.AsyncExitStack() as stack:
+        for index in range(5):
+            flooder = await directory.join(f"flooder{index}")
+            await stack.enter_async_context(flooding(flooder, "slow"))
+        await wait_until(lambda: directory.server._backlog_drops > 0)
+        heartbeat.config = HeartbeatConfig(idle_threshold_sec=0, pong_wait_sec=30)
+        sweep = asyncio.create_task(heartbeat._sweep())
+        await wait_until(lambda: len(heartbeat.pong_pending) > 0)
+
+        received = b""
+        async with asyncio.timeout(20):
+            while b'"type": 798' not in received:
+                received += await slow.reader.read(2**16)
+        sweep.cancel()
+        await asyncio.gather(sweep, return_exceptions=True)
+
+    # At 30 kB/s this leaves time to answer within the default PONG limit.
+    assert len(received) < 600_000
 
 
 @pytest.mark.anyio
