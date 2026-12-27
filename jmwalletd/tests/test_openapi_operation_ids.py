@@ -27,6 +27,7 @@ EXPECTED_OPERATION_IDS: dict[tuple[str, str], str] = {
     ("post", "/api/v1/wallet/recover"): "recoverwallet",
     ("post", "/api/v1/wallet/{walletname}/unlock"): "unlockwallet",
     ("post", "/api/v1/wallet/{walletname}/changepassword"): "changepassword",
+    ("post", "/api/v1/wallet/{walletname}/delete"): "deletewallet",
     ("get", "/api/v1/wallet/{walletname}/lock"): "lockwallet",
     ("post", "/api/v1/token"): "token",
     # wallet_data.py

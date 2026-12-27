@@ -123,6 +123,23 @@ class LockExists(JMWalletDaemonError):
     detail = "Wallet cannot be created/opened, it is locked."
 
 
+class WalletBusy(JMWalletDaemonError):
+    """409 - A maker, taker, tumbler or rescan is running for the wallet."""
+
+    status_code = 409
+    detail = "Stop the maker, taker, tumbler or rescan before deleting the wallet."
+
+
+class WalletIdentityAmbiguous(JMWalletDaemonError):
+    """409 - The wallet file has no saved identity, so its fingerprint is ambiguous."""
+
+    status_code = 409
+    detail = (
+        "This wallet file has no saved identity. Recover the wallet into a new file "
+        "before deleting it."
+    )
+
+
 class ConfigNotPresent(JMWalletDaemonError):
     """409 - Required config section/field does not exist."""
 

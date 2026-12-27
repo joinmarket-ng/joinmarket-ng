@@ -143,6 +143,44 @@ class ChangePasswordResponse(BaseModel):
     walletname: str
 
 
+class DeleteWalletRequest(BaseModel):
+    """POST /api/v1/wallet/{walletname}/delete request."""
+
+    password: SecretStr = Field(description="The current wallet-file password.")
+    bip39_passphrase: SecretStr = Field(
+        default=SecretStr(""), description="The BIP39 passphrase, for wallets that use one."
+    )
+    dry_run: bool = Field(
+        default=True, description="Only report what would be deleted. Set false to delete."
+    )
+    delete_history: bool = Field(
+        default=False, description="Also delete this wallet's rows from the CoinJoin history."
+    )
+    delete_bond_registry: bool = Field(
+        default=False, description="Also delete this wallet's fidelity-bond registry entries."
+    )
+
+
+class DeleteWalletResponse(BaseModel):
+    """Response for wallet deletion, or its dry run."""
+
+    walletname: str
+    dry_run: bool
+    fingerprint: str
+    files: list[str] = Field(
+        description="Files deleted, or that would be deleted, with the wallet file last."
+    )
+    possibly_shared_with: list[str] = Field(
+        description=(
+            "Other wallet files that hold, or may hold, the same wallet. When not empty, "
+            "labels, history, scan state and Neutrino watches are kept for them."
+        )
+    )
+    neutrino_watches_removed: int = 0
+    history_entries: int = 0
+    bond_entries: int = 0
+
+
 class LockWalletResponse(BaseModel):
     """Response for wallet lock."""
 

@@ -36,6 +36,8 @@ from jmwalletd.errors import (
     UnlockBackoff,
     WalletAlreadyExists,
     WalletAlreadyUnlocked,
+    WalletBusy,
+    WalletIdentityAmbiguous,
     WalletNotFound,
 )
 from jmwalletd.legacy_schedule import plan_to_legacy_schedule
@@ -44,6 +46,8 @@ from jmwalletd.models import (
     ChangePasswordResponse,
     CreateWalletRequest,
     CreateWalletResponse,
+    DeleteWalletRequest,
+    DeleteWalletResponse,
     GetInfoResponse,
     ListWalletsResponse,
     LockWalletResponse,
@@ -56,6 +60,11 @@ from jmwalletd.models import (
     WalletName,
 )
 from jmwalletd.state import CoinjoinState, DaemonState
+from jmwalletd.wallet_deletion import (
+    WalletIdentityUnconfirmed,
+    execute_wallet_deletion,
+    plan_wallet_deletion,
+)
 from jmwalletd.wallet_ops import (
     change_wallet_password,
     create_wallet,
@@ -599,6 +608,89 @@ async def wallet_change_password(
             raise InvalidWalletPassword() from None
         state.reset_unlock_failures(walletname)
     return ChangePasswordResponse(walletname=walletname)
+
+
+# ---------------------------------------------------------------------------
+# POST /api/v1/wallet/{walletname}/delete
+# ---------------------------------------------------------------------------
+@router.post("/wallet/{walletname}/delete", operation_id="deletewallet")
+async def wallet_delete(
+    walletname: str,
+    body: DeleteWalletRequest,
+    _auth: dict[str, Any] = Depends(require_auth),
+    _wallet: None = Depends(require_wallet_match),
+    state: DaemonState = Depends(get_daemon_state),
+    token: str | None = Depends(get_optional_token),
+) -> DeleteWalletResponse:
+    """Delete the unlocked wallet's file and the local state that belongs to it.
+
+    A dry run by default: set ``dry_run`` to false to delete. The wallet is
+    locked first, and its file is removed last. Labels, history, scan state
+    and Neutrino watches are kept when another wallet file may hold the same
+    wallet. The Bitcoin Core wallet is never deleted. Failed password attempts
+    count toward the same retry delay as failed unlocks.
+    """
+    async with state.wallet_lifecycle_lock:
+        require_wallet_session(state, token, walletname)
+        rescanning, _progress = await state.live_rescan_status()
+        require_wallet_session(state, token, walletname)
+        if (
+            rescanning
+            or state.maker_running
+            or state.taker_running
+            or state.coinjoin_state != CoinjoinState.NOT_RUNNING
+        ):
+            raise WalletBusy()
+        if state.unlock_retry_delay(walletname) > 0:
+            raise UnlockBackoff()
+        try:
+            plan = await plan_wallet_deletion(
+                wallets_dir=state.wallets_dir,
+                walletname=walletname,
+                data_dir=state.data_dir,
+                password=body.password.get_secret_value(),
+                bip39_passphrase=body.bip39_passphrase.get_secret_value(),
+            )
+        except FileNotFoundError:
+            raise WalletNotFound() from None
+        except FileExistsError:
+            raise LockExists() from None
+        except WalletIdentityUnconfirmed:
+            raise WalletIdentityAmbiguous() from None
+        except ValueError:
+            logger.info("Failed wallet deletion password check")
+            state.record_unlock_failure(walletname)
+            raise InvalidWalletPassword() from None
+        state.reset_unlock_failures(walletname)
+
+        response = DeleteWalletResponse(
+            walletname=walletname,
+            dry_run=body.dry_run,
+            fingerprint=plan.fingerprint,
+            files=[*(p.name for p in plan.state_files), plan.wallet_path.name],
+            possibly_shared_with=plan.possibly_shared_with,
+        )
+        if body.dry_run:
+            return response
+
+        await state._lock_wallet()
+        try:
+            result = await execute_wallet_deletion(
+                plan,
+                data_dir=state.data_dir,
+                delete_history=body.delete_history,
+                delete_bond_registry=body.delete_bond_registry,
+            )
+        except FileExistsError:
+            raise LockExists() from None
+    return response.model_copy(
+        update={
+            "files": result.removed_files,
+            "neutrino_watches_removed": result.neutrino_watches_removed,
+            "history_entries": result.history_entries,
+            "bond_entries": result.bond_entries,
+        }
+    )
 
 
 # ---------------------------------------------------------------------------

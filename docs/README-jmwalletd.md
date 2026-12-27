@@ -111,6 +111,30 @@ A wrong current password returns 403 and counts toward the unlock retry delay.
 Existing copies and backups of the file still open with the old password. If that
 password was exposed, move the funds to a new wallet.
 
+### Deleting a Wallet
+
+`POST /api/v1/wallet/{walletname}/delete` deletes the unlocked wallet's file and
+the local state that belongs to it: labels and frozen coins, address history,
+scan state and, with the Neutrino backend, its watched addresses. The body takes
+the wallet `password`, plus `bip39_passphrase` for a wallet that uses one.
+
+It is a dry run unless `dry_run` is false: the response lists the files that
+would be deleted. `delete_history` and `delete_bond_registry` also remove the
+wallet's CoinJoin history rows and fidelity-bond registry entries.
+
+- It returns 409 while a maker, taker, tumbler or rescan is running, and for an
+  older wallet file with no saved identity (recover it into a new file first).
+- A wrong password returns 403 and counts toward the unlock retry delay.
+- The wallet is locked first and its file is deleted last, so a failed cleanup
+  leaves it recoverable.
+- Another wallet file can hold the same wallet. Its fingerprint is encrypted, so
+  a file that doesn't open with the same password is treated as possibly shared.
+  The shared state is then kept, and the response lists those files.
+- The Bitcoin Core descriptor wallet is never deleted; use
+  `jm-wallet delete --core-wallet-dir` for that.
+
+Back up the mnemonic first: deletion cannot be undone.
+
 ### BIP39 Passphrases
 
 Create, recover, and unlock request bodies accept an optional `bip39_passphrase`
