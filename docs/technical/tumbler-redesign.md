@@ -253,6 +253,13 @@ When `attempt_count` reaches `max_phase_retries` the phase remains
 `failed` and the whole plan transitions to `failed`. A failed maker
 session is not retried; the runner proceeds to the next phase.
 
+A double-spent CoinJoin is not repeated. Once a conflicting transaction has as
+many confirmations as the confirmation gate asks for, the plan transitions to
+`failed` without a retry, because the replacement may already have paid the
+destination. Resuming such a plan only checks the same transaction again: it
+continues if a reorg let the CoinJoin confirm, and fails again otherwise. This
+needs the Bitcoin Core backend, since Neutrino does not report conflicts.
+
 One class of failure bypasses the retry budget entirely: a taker phase
 that fails with `No eligible UTXOs in mixdepth` while the mixdepth's
 spendable (unfrozen, non-bond) balance is zero is marked `skipped` and

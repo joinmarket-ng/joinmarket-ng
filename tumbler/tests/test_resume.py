@@ -162,6 +162,24 @@ class TestResetPlanForResume:
         assert phase.status == PhaseStatus.AWAITING_CONFIRMATION
         assert plan.current_phase == 1
 
+    def test_failed_phase_with_broadcast_coinjoin_is_not_replayed(self) -> None:
+        """A double-spent CoinJoin may already be replaced, so never repeat it."""
+        plan = _build_plan()
+        phase = plan.phases[1]
+        plan.phases[0].status = PhaseStatus.COMPLETED
+        phase.status = PhaseStatus.FAILED
+        phase.txid = "ab" * 32  # type: ignore[attr-defined]
+        phase.error = "CoinJoin double spent"
+        plan.current_phase = 1
+        plan.status = PlanStatus.FAILED
+
+        rolled = reset_plan_for_resume(plan)
+
+        assert rolled == 0
+        assert phase.status == PhaseStatus.AWAITING_CONFIRMATION
+        assert phase.error is None
+        assert plan.current_phase == 1
+
     def test_legacy_completed_current_phase_migrates_to_confirmation_wait(self) -> None:
         plan = _build_plan()
         phase = plan.phases[1]

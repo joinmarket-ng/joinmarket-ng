@@ -65,6 +65,11 @@ _SHOWN_DESTINATION_ERROR = (
     "would link it to your coins. Start a new plan with a new address."
 )
 
+_DOUBLE_SPENT_ERROR = (
+    "The CoinJoin of this phase was double spent and can no longer confirm. "
+    "Check the wallet's recent transactions, then start a new plan."
+)
+
 
 def _shown_destinations(data_dir: Path | None) -> set[str]:
     """Return casefolded addresses makers may have seen in an unfinished round.
@@ -312,6 +317,20 @@ class TumbleRunner:
                         await self._wait_for_phase_confirmations(phase)
                     except _StopRequestedError:
                         self.plan.status = PlanStatus.CANCELLED
+                        self._persist()
+                        return self.plan
+                    except _ConflictedTransactionError:
+                        # Never repeated, also not on resume: the replacement
+                        # may already have paid this phase's destination.
+                        logger.warning(
+                            "tumbler phase {}: CoinJoin was double spent; failing plan",
+                            phase.index,
+                        )
+                        phase.status = PhaseStatus.FAILED
+                        phase.error = _DOUBLE_SPENT_ERROR
+                        phase.finished_at = datetime.now(UTC)
+                        self.plan.status = PlanStatus.FAILED
+                        self.plan.error = phase.error
                         self._persist()
                         return self.plan
                 if phase.status == PhaseStatus.AWAITING_CONFIRMATION:
@@ -933,7 +952,9 @@ class TumbleRunner:
     async def _wait_for_phase_confirmations(self, phase: Phase) -> None:
         """Wait for the phase's broadcast txid(s) to reach the confirmation gate.
 
-        Raises ``_StopRequestedError`` if a stop is signalled while polling.
+        Raises ``_StopRequestedError`` if a stop is signalled while polling, and
+        ``_ConflictedTransactionError`` once a conflicting transaction is as deep
+        as the gate itself (Bitcoin Core reports that as negative confirmations).
         Silently returns if the gate is disabled, no callback is wired, or the
         phase produced no txids (e.g., a maker session).
 
@@ -991,6 +1012,9 @@ class TumbleRunner:
                             (_now() - wait_started).total_seconds(),
                         )
                         break
+                    # A shallower conflict can still be undone by a reorg.
+                    if confirmations <= -min_conf:
+                        raise _ConflictedTransactionError()
                 # Periodic progress log so the user can see the runner is
                 # alive even when the backend is slow or silent.
                 now = _now()
@@ -1063,6 +1087,10 @@ class TumbleRunner:
 
 class _StopRequestedError(Exception):
     """Internal sentinel raised when a cooperative stop is requested."""
+
+
+class _ConflictedTransactionError(Exception):
+    """Internal sentinel raised when a broadcast txid can no longer confirm."""
 
 
 class TakerPhaseError(Exception):

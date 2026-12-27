@@ -317,9 +317,10 @@ def reset_plan_for_resume(plan: Plan) -> int:
 
     Completed, skipped, and confirmation-waiting phases are preserved; FAILED,
     RUNNING, and CANCELLED phases are rolled back to PENDING with cleared
-    error/timestamp metadata so the runner re-attempts them. ``current_phase``
-    is moved to the first non-terminal phase and the plan status is reset to
-    PENDING.
+    error/timestamp metadata so the runner re-attempts them. A phase that
+    already broadcast its CoinJoin returns to its confirmation wait instead, so
+    a resume never repeats it. ``current_phase`` is moved to the first
+    non-terminal phase and the plan status is reset to PENDING.
 
     Returns the number of phases that were rolled back.
     """
@@ -341,7 +342,15 @@ def reset_plan_for_resume(plan: Plan) -> int:
         current.finished_at = None
 
     for index, phase in enumerate(plan.phases):
-        if phase.status in rollback_statuses:
+        if (
+            phase.status in rollback_statuses
+            and isinstance(phase, TakerCoinjoinPhase)
+            and phase.txid
+        ):
+            phase.status = PhaseStatus.AWAITING_CONFIRMATION
+            phase.error = None
+            phase.finished_at = None
+        elif phase.status in rollback_statuses:
             phase.status = PhaseStatus.PENDING
             phase.error = None
             phase.started_at = None

@@ -1807,6 +1807,68 @@ class TestConfirmationGate:
         waited = [polls.get(txid or "", 0) for txid in txids[:-1]]
         assert waited == [5 if sweep else configured for sweep in sweeps[1:]]
 
+    async def test_double_spent_coinjoin_is_never_replayed(self, tmp_path: Path) -> None:
+        """Neither a retry nor an explicit resume may repeat a CoinJoin that lost."""
+        plan = _plan(tmp_path)
+        takers: list[FakeTaker] = []
+        polls = 0
+
+        async def make_taker(phase: Any) -> FakeTaker:
+            takers.append(FakeTaker(phase))
+            return takers[-1]
+
+        async def get_confirmations(_txid: str) -> int | None:
+            nonlocal polls
+            polls += 1
+            if polls > 5:
+                runner.request_stop()  # a gate that ignores the conflict polls forever
+            return max(1 - polls, -2)  # 0, -1, -2, -2, ...
+
+        ctx = _ctx(tmp_path, taker_factory=make_taker)
+        ctx.min_confirmations_between_phases = 2
+        ctx.get_confirmations = get_confirmations
+        ctx.confirmation_poll_interval = 0.0
+
+        runner = TumbleRunner(plan, ctx)
+        result = await runner.run()
+
+        assert result.status == PlanStatus.FAILED
+        assert result.phases[0].status == PhaseStatus.FAILED
+        assert "double spent" in (result.error or "")
+        assert polls == 3  # failed once the conflict was as deep as the gate
+
+        resumed = load_plan("RunnerTest", tmp_path)
+        reset_plan_for_resume(resumed)
+        runner = TumbleRunner(resumed, ctx)
+        result = await runner.run()
+
+        assert result.status == PlanStatus.FAILED
+        assert "double spent" in (result.error or "")
+        assert len(takers) == 1
+
+    async def test_shallow_conflict_keeps_waiting(self, tmp_path: Path) -> None:
+        """A one-block conflict can be reorged away, so it is not final."""
+        plan = _plan(tmp_path)
+        plan.phases = plan.phases[:2]
+        polls = 0
+
+        async def make_taker(phase: Any) -> FakeTaker:
+            return FakeTaker(phase)
+
+        async def get_confirmations(_txid: str) -> int | None:
+            nonlocal polls
+            polls += 1
+            return {1: -1, 2: 0}.get(polls, 2)
+
+        ctx = _ctx(tmp_path, taker_factory=make_taker)
+        ctx.min_confirmations_between_phases = 2
+        ctx.get_confirmations = get_confirmations
+        ctx.confirmation_poll_interval = 0.0
+
+        result = await TumbleRunner(plan, ctx).run()
+
+        assert result.status == PlanStatus.COMPLETED
+
     async def test_last_phase_does_not_gate(self, tmp_path: Path) -> None:
         """No waiting after the final phase — nothing depends on it."""
         plan = _plan(tmp_path)

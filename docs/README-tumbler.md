@@ -58,6 +58,8 @@ jm-tumbler run --mnemonic-file /path/to/wallet.mnemonic --resume
 Check the wallet's recent transactions and resolve the reported failure first.
 Resumption retains completed phases and retries unfinished ones. With Neutrino,
 provide the fee rate again. Do not run a second copy to work around a stuck run.
+A CoinJoin that was double spent is not repeated: check the wallet, then create a
+new plan.
 
 ### Cancel Or Restart
 
