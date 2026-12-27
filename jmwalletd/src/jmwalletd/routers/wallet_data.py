@@ -795,11 +795,10 @@ async def _run_light_client_rescan(state: DaemonState, blockheight: int) -> None
 async def _run_rescan(state: DaemonState, blockheight: int) -> None:
     """Drive a blockchain rescan and keep daemon-side progress up to date.
 
-    Uses the non-blocking ``start_background_rescan`` (the scan runs inside
-    Bitcoin Core) and then polls ``getwalletinfo.scanning`` via
-    ``wait_for_rescan_complete``, mirroring the ``jm-wallet rescan`` CLI.
-    If Core is already rescanning (e.g. after wallet recovery), the existing
-    scan is tracked instead of surfacing RPC error -4.
+    The scan runs inside Bitcoin Core and is started again if Core stops during
+    it, so the rescan is only reported as finished once it really is. If Core is
+    already rescanning (e.g. after wallet recovery), the existing scan is
+    tracked instead of surfacing RPC error -4.
     """
     ws = state.wallet_service
     backend = ws.backend
@@ -814,15 +813,10 @@ async def _run_rescan(state: DaemonState, blockheight: int) -> None:
 
         if already is not None and already.get("in_progress"):
             logger.info("Bitcoin Core is already rescanning; tracking the existing scan")
-            completed = await backend.wait_for_rescan_complete(progress_callback=_on_progress)
-            if not completed:
-                raise RuntimeError("Blockchain rescan did not complete")
+            await ws.wait_for_history_scan(_on_progress)
         elif hasattr(backend, "start_background_rescan"):
-            completed = await backend.start_background_rescan(blockheight)
-            if not completed:
-                completed = await backend.wait_for_rescan_complete(progress_callback=_on_progress)
-                if not completed:
-                    raise RuntimeError("Blockchain rescan did not complete")
+            if not await ws.start_history_rescan(blockheight):
+                await ws.wait_for_history_scan(_on_progress)
         elif _is_light_client_rescan(backend):
             await _run_light_client_rescan(state, blockheight)
         else:

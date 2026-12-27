@@ -195,12 +195,15 @@ jm-wallet rescan --scan-depth 10000 --start-height H
 
 JoinMarket records a history scan before asking Bitcoin Core to run it. If Core
 stops during the scan, or never starts it, the next wallet sync starts the scan
-again. The record is `state/pending_scan_<fingerprint>.json` and is removed once
-Core has finished scanning without a restart in between. Core does not report
-whether an earlier scan finished, so if it restarts after finishing but before
-the wallet is next opened, one extra scan runs. For the same reason, a scan
-stopped with `abortrescan` while Core keeps running counts as finished. After
-three restarted scans without confirmation, JoinMarket only shows a warning. A
+again. This includes a rescan requested through `jmwalletd`, which keeps
+reporting `rescanning` until the scan really finished and sets `error` if it
+could not be resumed. `jm-wallet rescan` is not recorded. The record is
+`state/pending_scan_<fingerprint>.json` and is removed once Core has finished
+scanning without a restart in between. Core does not report whether an earlier
+scan finished, so if it restarts after finishing but before the wallet is next
+opened, one extra scan runs. For the same reason, a scan stopped with
+`abortrescan` while Core keeps running counts as finished. After three
+restarted scans without confirmation, JoinMarket only shows a warning. A
 missing record never starts a scan: wallets whose first scan was interrupted
 under an older version are not detected, and need `jm-wallet rescan` if their
 balance looks too low.
