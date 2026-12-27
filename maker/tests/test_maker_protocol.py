@@ -1243,6 +1243,7 @@ async def test_on_auth_releases_reservation_only_after_persistence(
     inner.crypto.decrypt.return_value = f"{'bb' * 32}:0|02{'cc' * 32}|02{'dd' * 32}|11|22"
     outpoint = ("ce" * 32, 1)
     inner.our_utxos = {outpoint: MagicMock(address="bcrt1qmakerinput", value=612_345)}
+    inner.mixdepth = 3
     inner.amount = 500_000
     inner.cj_address = "bcrt1qcoinjoin"
     inner.change_address = "bcrt1qchange"
@@ -1290,6 +1291,7 @@ async def test_on_auth_releases_reservation_only_after_persistence(
 
     if auth_success and lock_renewal_success:
         assert create_history.call_args.kwargs["input_value"] == 612_345
+        assert create_history.call_args.kwargs["source_mixdepth"] == 3
         bot._broadcast_commitment.assert_awaited_once_with(commitment)
         assert bot.active_sessions[_session_key(taker_nick)] is session
         assert session.state == CoinJoinState.IOAUTH_SENT
@@ -1512,6 +1514,7 @@ async def test_on_tx_fallback_history_records_input_value():
         ("ca" * 32, 0): MagicMock(address="bcrt1qmakerinput1", value=400_000),
         ("cb" * 32, 1): MagicMock(address="bcrt1qmakerinput2", value=212_345),
     }
+    inner.mixdepth = 3
     inner.amount = 500_000
     inner.offer.calculate_fee.return_value = 500
     inner.offer.txfee = 100
@@ -1544,6 +1547,7 @@ async def test_on_tx_fallback_history_records_input_value():
         await session.on_tx(bot, "tx ciphertext", "dir:test")
 
     assert create_history.call_args.kwargs["input_value"] == 612_345
+    assert create_history.call_args.kwargs["source_mixdepth"] == 3
     assert create_history.call_args.kwargs["destination_vout"] == 3
     assert update_history.call_args.kwargs["destination_vout"] == 3
 

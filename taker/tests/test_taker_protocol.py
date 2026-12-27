@@ -1181,6 +1181,36 @@ class TestSweepCjAmountPreservation:
             assert "fee estimate differs" in session.last_failure_reason
 
     @pytest.mark.asyncio
+    async def test_history_records_source_mixdepth(
+        self, mock_wallet_for_sweep, mock_backend_for_sweep, taker_config_for_sweep
+    ) -> None:
+        """The history row names the mixdepth the CoinJoin was funded from."""
+        from jmwallet.history import HistoryWriteError
+
+        mock_wallet_for_sweep.wallet_fingerprint = "deadbeef"
+        taker = Taker(mock_wallet_for_sweep, mock_backend_for_sweep, taker_config_for_sweep)
+        session = taker._session
+        session.is_sweep = True
+        session.preselected_utxos = mock_wallet_for_sweep.get_all_utxos()
+        session._fee_rate = 1.0
+        session._sweep_tx_fee_budget = 700
+        session.cj_amount = sum(utxo.value for utxo in session.preselected_utxos) - 700
+        nick, maker_session = self._make_single_utxo_maker_session()
+        session.maker_sessions = {nick: maker_session}
+
+        with patch.object(session, "_estimate_tx_fee", return_value=700):
+            assert await session._phase_build_tx(
+                destination="bcrt1qqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcruj60yu", mixdepth=3
+            )
+        with patch(
+            "taker.coinjoin_session.append_history_entry",
+            side_effect=HistoryWriteError("stop before contacting makers"),
+        ) as append_history:
+            await session._phase_collect_signatures()
+
+        assert append_history.call_args.args[0].source_mixdepth == 3
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("maker_inputs", [1, 6])
     async def test_normal_sweep_budget_allows_target_rate_variation_above_floor(
         self, mock_wallet_for_sweep, mock_backend_for_sweep, taker_config_for_sweep, maker_inputs

@@ -1867,6 +1867,7 @@ class CoinJoinSession:
                 network=network,
                 locktime=locktime,
             )
+            self.tx_metadata["source_mixdepth"] = mixdepth
 
             logger.bind(sensitive=True).debug("Built unsigned tx: {} bytes", len(self.unsigned_tx))
             logger.bind(sensitive=True).debug(

@@ -1288,6 +1288,7 @@ def create_maker_history_entry(
     source_addresses: list[str] | None = None,
     input_value: int = 0,
     destination_vout: int = -1,
+    source_mixdepth: int = 0,
 ) -> TransactionHistoryEntry:
     """
     Create a history entry for a maker CoinJoin (initially marked as pending).
@@ -1310,6 +1311,7 @@ def create_maker_history_entry(
         source_addresses: Addresses corresponding to ``our_utxos``
         input_value: Total value of ``our_utxos`` in satoshis
         destination_vout: Destination CoinJoin output index, or -1 when unknown
+        source_mixdepth: Mixdepth ``our_utxos`` were selected from
 
     Returns:
         TransactionHistoryEntry ready to be appended (marked as pending)
@@ -1332,7 +1334,7 @@ def create_maker_history_entry(
         fee_received=fee_received,
         txfee_contribution=txfee_contribution,
         net_fee=net_fee,
-        source_mixdepth=0,  # Would need to determine from UTXOs
+        source_mixdepth=source_mixdepth,
         destination_address=cj_address,
         change_address=change_address,
         utxos_used=",".join(f"{txid}:{vout}" for txid, vout in our_utxos),

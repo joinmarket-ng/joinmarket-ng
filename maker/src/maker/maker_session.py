@@ -163,6 +163,10 @@ class MakerSession:
         return self.inner.amount
 
     @property
+    def mixdepth(self) -> int:
+        return self.inner.mixdepth
+
+    @property
     def our_utxos(self) -> dict[tuple[str, int], UTXOInfo]:
         return self.inner.our_utxos
 
@@ -435,6 +439,7 @@ class MakerSession:
                         wallet_fingerprint=bot.wallet.wallet_fingerprint,
                         source_addresses=our_input_addresses,
                         input_value=input_value,
+                        source_mixdepth=self.mixdepth,
                     )
                     history_entry.failure_reason = "Awaiting transaction"
                     append_history_entry(history_entry, data_dir=bot.config.data_dir)
@@ -665,6 +670,7 @@ class MakerSession:
                             wallet_fingerprint=bot.wallet.wallet_fingerprint,
                             source_addresses=our_input_addresses,
                             input_value=input_value,
+                            source_mixdepth=self.mixdepth,
                             destination_vout=destination_vout,
                         )
                         append_history_entry(history_entry, data_dir=bot.config.data_dir)
