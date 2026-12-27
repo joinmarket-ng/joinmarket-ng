@@ -4,25 +4,9 @@ on:
   push:
     branches:
       - main
-  pull_request_target:
-    # Run from the base repository context, then explicitly check out the PR head
-    # so the shared-image CI pipeline exercises the contributor's code.
-    #
-    # pull_request_target runs are NOT gated by GitHub's fork-workflow approval
-    # setting (that only applies to pull_request), so fork code executes here
-    # unattended. This is acceptable only because the repository keeps no
-    # Actions secrets: there is nothing for a malicious PR to exfiltrate. Do not
-    # add secrets to this repository without first moving fork CI to the
-    # pull_request trigger.
-    #
-    # Since June 2026, actions/checkout refuses fork-head checkouts under
-    # pull_request_target by default (pwn-request hardening), so every such
-    # checkout step opts out via `allow-unsafe-pr-checkout: true`. Checkouts use
-    # `persist-credentials: false`, the GITHUB_TOKEN is limited to
-    # `contents: read` plus `packages: write` for CI-scoped image tags, build
-    # caches are per-PR scoped, and CI images are quarantined under
-    # `ci-unsafe-do-not-run-*` tags. See
-    # https://gh.io/securely-using-pull_request_target
+  # Fork code runs here, so the token must stay read-only: images reach the test
+  # jobs as workflow artifacts instead of through GHCR (see load-ci-images).
+  pull_request:
   workflow_dispatch:
   workflow_call:
 
@@ -32,21 +16,13 @@ permissions:
 env:
   REGISTRY: ghcr.io
   # Internal CI tag used only to share prebuilt images between CI jobs.
-  CI_TAG: ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-  # Buildcache ref used by docker/build-push-action.
-  # For pushes to main and workflow_dispatch/workflow_call (trusted contexts),
-  # read/write the shared ':buildcache' tag.
-  # For pull_request_target (which checks out untrusted PR code), scope the
-  # cache to a per-PR tag so a malicious PR cannot poison the cache that
-  # subsequent builds on main consume. Fork PRs still get cache-from on the
-  # trusted ':buildcache' for speed, but cache-to writes only to the
-  # per-PR scoped tag.
-  BUILDCACHE_SCOPE: ${{ github.event.pull_request.number && format('buildcache-pr-{0}', github.event.pull_request.number) || 'buildcache' }}
+  CI_TAG: ci-unsafe-do-not-run-${{ github.sha }}
 
 jobs:
   # ==========================================================================
   # Stage 1: Build all Docker images (parallel matrix)
-  # Push to GHCR with CI-specific tag for reuse by integration tests
+  # Shared with the integration tests through GHCR under a CI-specific tag, or
+  # through workflow artifacts on pull requests
   # ==========================================================================
   build-images:
     runs-on: ubuntu-latest
@@ -92,11 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
 
       - name: Get Git commit timestamp for reproducible builds
         run: echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> $GITHUB_ENV
@@ -105,19 +77,21 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push image
+      - name: Build image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ${{ matrix.dockerfile }}
           target: ${{ matrix.target || '' }}
-          push: true
+          push: ${{ github.event_name != 'pull_request' }}
+          outputs: ${{ github.event_name == 'pull_request' && format('type=docker,dest={0}/{1}.tar', runner.temp, matrix.image) || '' }}
           # Keep scanner input to the runtime filesystem. BuildKit attestations
           # describe build tooling that is not present in the final image.
           provenance: false
@@ -126,7 +100,7 @@ jobs:
           cache-from: |
             type=registry,ref=${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.image }}:buildcache
             type=registry,ref=${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.image }}:latest
-          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.image }}:${{ env.BUILDCACHE_SCOPE }},mode=max
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=registry,ref={0}/{1}/{2}:buildcache,mode=max', env.REGISTRY, github.repository, matrix.image) || '' }}
           build-args: |
             BUILDKIT_INLINE_CACHE=1
             SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
@@ -134,6 +108,17 @@ jobs:
             JOINMARKET_BUILD_REF=${{ github.ref_name }}
         env:
           SOURCE_DATE_EPOCH: ${{ env.SOURCE_DATE_EPOCH }}
+
+      - name: Share image with the test jobs
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-image-${{ matrix.image }}
+          path: ${{ runner.temp }}/${{ matrix.image }}.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
 
   # ==========================================================================
   # Stage 2a: Unit tests (parallel matrix across Python versions)
@@ -152,11 +137,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - uses: ./.github/actions/setup-python-deps
         with:
           python-version: ${{ matrix.python-version }}
@@ -229,11 +210,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -261,11 +238,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - name: Real install via install.sh (this branch HEAD, unsigned)
         # Install from the workflow ref so install-time CI exercises the
         # exact code under review. The release tarball + GPG verification
@@ -311,11 +284,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - name: Lint script (bash -n)
         run: bash -n install.sh
       - name: install.sh --help works on macOS bash
@@ -368,11 +337,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - name: Lint script (bash -n)
         run: bash -n install.sh
       - name: install.sh --help works under git-bash
@@ -534,19 +499,15 @@ jobs:
       packages: read
     env:
       # Use pre-built images from CI
-      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      JMWALLETD_IMAGE: ghcr.io/${{ github.repository }}/jmwalletd:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.sha }}
+      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.sha }}
+      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.sha }}
+      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.sha }}
+      JMWALLETD_IMAGE: ghcr.io/${{ github.repository }}/jmwalletd:ci-unsafe-do-not-run-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - uses: ./.github/actions/setup-python-deps
         with:
           components: jmcore,jmwallet,directory_server,orderbook_watcher,maker,taker,jmwalletd,tumbler
@@ -555,20 +516,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - name: Load pre-built images
+        uses: ./.github/actions/load-ci-images
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull pre-built images
-        run: |
-          docker pull $DIRECTORY_SERVER_IMAGE
-          docker pull $ORDERBOOK_WATCHER_IMAGE
-          docker pull $MAKER_IMAGE
-          docker pull $TAKER_IMAGE
-          docker pull $JMWALLETD_IMAGE
+          images: directory-server|orderbook-watcher|maker|taker|jmwalletd
+          tag: ${{ env.CI_TAG }}
 
       - name: Smoke-test images (maker wallet tools, SIGTERM delivery)
         run: >-
@@ -661,19 +613,15 @@ jobs:
       packages: read
     env:
       # Use pre-built images from CI
-      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      JMWALLETD_IMAGE: ghcr.io/${{ github.repository }}/jmwalletd:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.sha }}
+      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.sha }}
+      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.sha }}
+      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.sha }}
+      JMWALLETD_IMAGE: ghcr.io/${{ github.repository }}/jmwalletd:ci-unsafe-do-not-run-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - uses: ./.github/actions/setup-python-deps
         with:
           components: jmcore,jmwallet,directory_server,orderbook_watcher,maker,taker,jmwalletd,tumbler
@@ -682,20 +630,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - name: Load pre-built images
+        uses: ./.github/actions/load-ci-images
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull pre-built images
-        run: |
-          docker pull $DIRECTORY_SERVER_IMAGE
-          docker pull $ORDERBOOK_WATCHER_IMAGE
-          docker pull $MAKER_IMAGE
-          docker pull $TAKER_IMAGE
-          docker pull $JMWALLETD_IMAGE
+          images: directory-server|orderbook-watcher|maker|taker|jmwalletd
+          tag: ${{ env.CI_TAG }}
 
       - name: "Start e2e services"
         env:
@@ -797,20 +736,16 @@ jobs:
       contents: read
       packages: read
     env:
-      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      JMWALLETD_IMAGE: ghcr.io/${{ github.repository }}/jmwalletd:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.sha }}
+      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.sha }}
+      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.sha }}
+      JMWALLETD_IMAGE: ghcr.io/${{ github.repository }}/jmwalletd:ci-unsafe-do-not-run-${{ github.sha }}
       JM_NG_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
 
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -834,20 +769,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Login to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - name: Load pre-built images
+        uses: ./.github/actions/load-ci-images
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull pre-built images
-        run: |
-          docker pull $MAKER_IMAGE &
-          docker pull $DIRECTORY_SERVER_IMAGE &
-          docker pull $ORDERBOOK_WATCHER_IMAGE &
-          docker pull $JMWALLETD_IMAGE &
-          wait
+          images: maker|directory-server|orderbook-watcher|jmwalletd
+          tag: ${{ env.CI_TAG }}
 
       - name: Build JAM standalone image
         run: docker compose build jam-playwright
@@ -916,15 +842,11 @@ jobs:
       contents: read
       packages: read
     env:
-      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - uses: ./.github/actions/setup-python-deps
         with:
           components: jmcore,jmwallet
@@ -933,15 +855,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - name: Load pre-built images
+        uses: ./.github/actions/load-ci-images
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull pre-built directory-server image
-        run: docker pull $DIRECTORY_SERVER_IMAGE
+          images: directory-server
+          tag: ${{ env.CI_TAG }}
 
       - name: Start Bitcoin Core for jmwallet tests
         run: |
@@ -988,18 +906,14 @@ jobs:
       contents: read
       packages: read
     env:
-      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.sha }}
+      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.sha }}
+      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.sha }}
+      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - uses: ./.github/actions/setup-python-deps
         with:
           components: jmcore,jmwallet,directory_server,orderbook_watcher,maker,taker
@@ -1008,19 +922,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - name: Load pre-built images
+        uses: ./.github/actions/load-ci-images
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull pre-built images
-        run: |
-          docker pull $DIRECTORY_SERVER_IMAGE
-          docker pull $ORDERBOOK_WATCHER_IMAGE
-          docker pull $MAKER_IMAGE
-          docker pull $TAKER_IMAGE
+          images: directory-server|orderbook-watcher|maker|taker
+          tag: ${{ env.CI_TAG }}
 
       - name: Clone and install reference implementation
         run: |
@@ -1163,18 +1069,14 @@ jobs:
       contents: read
       packages: read
     env:
-      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.sha }}
+      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.sha }}
+      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.sha }}
+      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - uses: ./.github/actions/setup-python-deps
         with:
           components: jmcore,jmwallet,directory_server,orderbook_watcher,maker,taker
@@ -1183,19 +1085,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - name: Load pre-built images
+        uses: ./.github/actions/load-ci-images
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull pre-built images
-        run: |
-          docker pull $DIRECTORY_SERVER_IMAGE
-          docker pull $ORDERBOOK_WATCHER_IMAGE
-          docker pull $MAKER_IMAGE
-          docker pull $TAKER_IMAGE
+          images: directory-server|orderbook-watcher|maker|taker
+          tag: ${{ env.CI_TAG }}
 
       - name: Clone and install reference implementation
         run: |
@@ -1338,16 +1232,12 @@ jobs:
       contents: read
       packages: read
     env:
-      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.sha }}
+      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - uses: ./.github/actions/setup-python-deps
         with:
           components: jmcore,jmwallet,directory_server,maker
@@ -1356,17 +1246,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - name: Load pre-built images
+        uses: ./.github/actions/load-ci-images
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull pre-built images
-        run: |
-          docker pull $DIRECTORY_SERVER_IMAGE
-          docker pull $MAKER_IMAGE
+          images: directory-server|maker
+          tag: ${{ env.CI_TAG }}
 
       - name: Prepare reference implementation
         run: |
@@ -1394,17 +1278,13 @@ jobs:
       contents: read
       packages: read
     env:
-      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.sha }}
+      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.sha }}
+      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - uses: ./.github/actions/setup-python-deps
         with:
           components: jmcore,jmwallet,directory_server,orderbook_watcher,maker,taker
@@ -1413,18 +1293,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - name: Load pre-built images
+        uses: ./.github/actions/load-ci-images
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull pre-built images
-        run: |
-          docker pull $DIRECTORY_SERVER_IMAGE
-          docker pull $ORDERBOOK_WATCHER_IMAGE
-          docker pull $MAKER_IMAGE
+          images: directory-server|orderbook-watcher|maker
+          tag: ${{ env.CI_TAG }}
 
       - name: Run previous release compatibility suite
         run: ./scripts/run_parallel_tests.sh --no-build --suite release-compat
@@ -1444,18 +1317,14 @@ jobs:
       contents: read
       packages: read
     env:
-      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.sha }}
+      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.sha }}
+      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.sha }}
+      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - uses: ./.github/actions/setup-python-deps
         with:
           components: jmcore,jmwallet,directory_server,orderbook_watcher,maker,taker
@@ -1464,19 +1333,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - name: Load pre-built images
+        uses: ./.github/actions/load-ci-images
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull pre-built images
-        run: |
-          docker pull $DIRECTORY_SERVER_IMAGE
-          docker pull $ORDERBOOK_WATCHER_IMAGE
-          docker pull $MAKER_IMAGE
-          docker pull $TAKER_IMAGE
+          images: directory-server|orderbook-watcher|maker|taker
+          tag: ${{ env.CI_TAG }}
 
       - name: "Start neutrino services"
         env:
@@ -1570,18 +1431,14 @@ jobs:
       contents: read
       packages: read
     env:
-      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.sha }}
+      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.sha }}
+      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.sha }}
+      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - uses: ./.github/actions/setup-python-deps
         with:
           components: jmcore,jmwallet,directory_server,orderbook_watcher,maker,taker
@@ -1590,19 +1447,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - name: Load pre-built images
+        uses: ./.github/actions/load-ci-images
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull pre-built images
-        run: |
-          docker pull $DIRECTORY_SERVER_IMAGE
-          docker pull $ORDERBOOK_WATCHER_IMAGE
-          docker pull $MAKER_IMAGE
-          docker pull $TAKER_IMAGE
+          images: directory-server|orderbook-watcher|maker|taker
+          tag: ${{ env.CI_TAG }}
 
       - name: "Start neutrino services"
         env:
@@ -1707,18 +1556,14 @@ jobs:
       contents: read
       packages: read
     env:
-      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.sha }}
+      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.sha }}
+      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.sha }}
+      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - uses: ./.github/actions/setup-python-deps
         with:
           components: jmcore,jmwallet,directory_server,orderbook_watcher,maker,taker
@@ -1737,19 +1582,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - name: Load pre-built images
+        uses: ./.github/actions/load-ci-images
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull pre-built images
-        run: |
-          docker pull $DIRECTORY_SERVER_IMAGE
-          docker pull $ORDERBOOK_WATCHER_IMAGE
-          docker pull $MAKER_IMAGE
-          docker pull $TAKER_IMAGE
+          images: directory-server|orderbook-watcher|maker|taker
+          tag: ${{ env.CI_TAG }}
 
       - name: "Start reference + neutrino services"
         env:
@@ -1895,18 +1732,14 @@ jobs:
       contents: read
       packages: read
     env:
-      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
-      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.event.pull_request.head.sha || github.sha }}
+      DIRECTORY_SERVER_IMAGE: ghcr.io/${{ github.repository }}/directory-server:ci-unsafe-do-not-run-${{ github.sha }}
+      ORDERBOOK_WATCHER_IMAGE: ghcr.io/${{ github.repository }}/orderbook-watcher:ci-unsafe-do-not-run-${{ github.sha }}
+      MAKER_IMAGE: ghcr.io/${{ github.repository }}/maker:ci-unsafe-do-not-run-${{ github.sha }}
+      TAKER_IMAGE: ghcr.io/${{ github.repository }}/taker:ci-unsafe-do-not-run-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Intentional fork checkout; see the pull_request_target note at the top.
-          allow-unsafe-pr-checkout: true
       - uses: ./.github/actions/setup-python-deps
         with:
           components: jmcore,jmwallet,directory_server,orderbook_watcher,maker,taker
@@ -1915,19 +1748,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - name: Load pre-built images
+        uses: ./.github/actions/load-ci-images
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull pre-built images
-        run: |
-          docker pull $DIRECTORY_SERVER_IMAGE
-          docker pull $ORDERBOOK_WATCHER_IMAGE
-          docker pull $MAKER_IMAGE
-          docker pull $TAKER_IMAGE
+          images: directory-server|orderbook-watcher|maker|taker
+          tag: ${{ env.CI_TAG }}
 
       - name: "Start reference-maker services"
         env:
@@ -2239,7 +2064,7 @@ jobs:
       packages: read
     uses: ./.github/workflows/image-security.yaml
     with:
-      image-tags: ${{ format('["ci-unsafe-do-not-run-{0}"]', github.event.pull_request.head.sha || github.sha) }}
+      image-tags: ${{ format('["ci-unsafe-do-not-run-{0}"]', github.sha) }}
       platforms: '[{"name":"linux/amd64","slug":"linux-amd64"}]'
 
   scan-arm64:

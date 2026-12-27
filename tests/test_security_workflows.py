@@ -58,7 +58,8 @@ def test_third_party_actions_are_pinned_to_commit_shas() -> None:
     code; only GitHub-owned actions (immutable releases) and local actions
     may be referenced by tag."""
     unpinned: list[str] = []
-    for workflow in sorted(WORKFLOWS.glob("*.yaml")):
+    actions = REPO_ROOT / ".github" / "actions"
+    for workflow in sorted([*WORKFLOWS.glob("*.y*ml"), *actions.glob("*/action.y*ml")]):
         for lineno, line in enumerate(
             workflow.read_text(encoding="utf-8").splitlines(), start=1
         ):
@@ -70,8 +71,44 @@ def test_third_party_actions_are_pinned_to_commit_shas() -> None:
                 continue
             _, _, version = ref.partition("@")
             if not re.fullmatch(r"[0-9a-f]{40}", version):
-                unpinned.append(f"{workflow.name}:{lineno}: {ref}")
+                unpinned.append(f"{workflow.relative_to(REPO_ROOT)}:{lineno}: {ref}")
     assert unpinned == []
+
+
+def test_no_workflow_runs_on_pull_request_target() -> None:
+    """GitHub blocks the event by default, and it would hand fork code a
+    privileged token."""
+    for path in WORKFLOWS.glob("*.y*ml"):
+        # YAML parses the bare `on` key as boolean True.
+        workflow: dict[Any, Any] = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert "pull_request_target" not in workflow[True], path.name
+
+
+def test_ci_jobs_load_exactly_the_images_they_reference() -> None:
+    """Compose silently rebuilds an image that was not loaded, so a mismatch
+    would test something other than what build-images produced."""
+    checked = 0
+    for job_name, job in _workflow("ci.yaml")["jobs"].items():
+        referenced = {
+            ref.removeprefix("ghcr.io/${{ github.repository }}/")
+            for name, ref in job.get("env", {}).items()
+            if name.endswith("_IMAGE")
+        }
+        loads = [
+            step["with"]
+            for step in job.get("steps", [])
+            if step.get("uses") == "./.github/actions/load-ci-images"
+        ]
+        loaded = {
+            f"{image}:ci-unsafe-do-not-run-${{{{ github.sha }}}}"
+            for load in loads
+            for image in load["images"].split("|")
+        }
+        assert loaded == referenced, job_name
+        if loads:
+            assert job["needs"] == "build-images", job_name
+            checked += 1
+    assert checked
 
 
 def _dockerfile_stage(path: str, stage: str) -> str:

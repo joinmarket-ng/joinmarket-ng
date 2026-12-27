@@ -55,6 +55,19 @@ jobs:
         platform: ${{ fromJSON(inputs.platforms || '[{"name":"linux/amd64","slug":"linux-amd64"},{"name":"linux/arm64","slug":"linux-arm64"},{"name":"linux/arm/v7","slug":"linux-arm-v7"}]') }}
 
     steps:
+      - name: Check out the image loader
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Load pull request image
+        if: github.event_name == 'pull_request'
+        uses: ./.github/actions/load-ci-images
+        with:
+          images: ${{ matrix.image }}
+          tag: ${{ matrix.tag }}
+
       - name: Scan image and write report
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

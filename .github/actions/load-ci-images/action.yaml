@@ -1,0 +1,50 @@
+name: Load CI Images
+description: >-
+  Make the images built by the build-images job available to the local Docker
+  daemon as ghcr.io/<repository>/<image>:<tag>. Pull request runs load them from
+  workflow artifacts, every other run pulls them from GHCR.
+
+inputs:
+  images:
+    description: Image names separated by "|" (e.g., maker|taker)
+    required: true
+  tag:
+    description: CI tag the images were built with
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Download image artifacts
+      if: github.event_name == 'pull_request'
+      uses: actions/download-artifact@v8
+      with:
+        pattern: ci-image-@(${{ inputs.images }})
+        path: ${{ runner.temp }}/ci-images
+        merge-multiple: true
+
+    - name: Log in to GHCR
+      if: github.event_name != 'pull_request'
+      uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+
+    - name: Load images
+      shell: bash
+      env:
+        IMAGES: ${{ inputs.images }}
+        TAG: ${{ inputs.tag }}
+      run: |
+        IFS='|' read -ra images <<< "$IMAGES"
+        for image in "${images[@]}"; do
+          ref="ghcr.io/${GITHUB_REPOSITORY}/${image}:${TAG}"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            docker load --input "${RUNNER_TEMP}/ci-images/${image}.tar"
+            rm "${RUNNER_TEMP}/ci-images/${image}.tar"
+          else
+            docker pull "$ref"
+          fi
+          docker image inspect "$ref" > /dev/null
+        done

@@ -108,13 +108,12 @@ def test_playwright_ci_builds_the_checked_out_joinmarket_ref() -> None:
     )
     assert "run: bash .github/scripts/install-playwright.sh" in workflow
     assert "docker compose --profile e2e up -d --no-build" in workflow
-    for image in (
+    assert {
         "MAKER_IMAGE",
         "DIRECTORY_SERVER_IMAGE",
         "ORDERBOOK_WATCHER_IMAGE",
         "JMWALLETD_IMAGE",
-    ):
-        assert f"docker pull ${image}" in workflow
+    } <= set(yaml.safe_load(workflow)["jobs"]["test-playwright"]["env"])
 
 
 def test_release_and_ci_matrices_publish_jmwalletd_but_not_jam_ng() -> None:
