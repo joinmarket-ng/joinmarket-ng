@@ -30,7 +30,7 @@ JoinMarket NG uses a dedicated data directory for persistent files shared across
 **Location:**
 
 - Default: `~/.joinmarket-ng`
-- Override: `--data-dir` CLI flag or `$JOINMARKET_DATA_DIR` environment variable
+- Override: `--data-dir` CLI flag, `$JOINMARKET_DATA_DIR` environment variable, or `data_dir` in `config.toml`
 - Docker: `/home/jm/.joinmarket-ng` (mounted as volume)
 
 **Structure:**

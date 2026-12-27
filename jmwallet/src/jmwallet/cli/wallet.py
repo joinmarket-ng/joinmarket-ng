@@ -21,7 +21,6 @@ from jmcore.cli_common import (
     resolve_mnemonic,
     setup_cli,
 )
-from jmcore.paths import get_default_data_dir
 from loguru import logger
 
 from jmwallet.cli import app
@@ -405,8 +404,8 @@ def import_mnemonic(
 
     By default, saves to <data-dir>/wallets/default.mnemonic with password
     protection. The data directory is taken from --data-dir, the
-    JOINMARKET_DATA_DIR environment variable, or ~/.joinmarket-ng (in that
-    order of precedence).
+    JOINMARKET_DATA_DIR environment variable, data_dir in config.toml, or
+    ~/.joinmarket-ng (in that order of precedence).
 
     Examples:
         jm-wallet import                          # Interactive input, 24 words
@@ -415,6 +414,7 @@ def import_mnemonic(
         jm-wallet import -o my-wallet.mnemonic    # Custom output file
     """
     settings = setup_cli(data_dir=data_dir)
+    resolved_data_dir = data_dir if data_dir else settings.get_data_dir()
 
     if word_count not in (12, 15, 18, 21, 24):
         logger.error(f"Invalid word count: {word_count}. Must be 12, 15, 18, 21, or 24.")
@@ -453,7 +453,7 @@ def import_mnemonic(
 
     # Determine output file
     if output_file is None:
-        output_file = get_default_data_dir() / "wallets" / "default.mnemonic"
+        output_file = resolved_data_dir / "wallets" / "default.mnemonic"
 
     # Check if file exists
     if output_file.exists() and not force:
@@ -713,11 +713,12 @@ def generate(
 
     By default, saves to <data-dir>/wallets/default.mnemonic with password
     protection. The data directory is taken from --data-dir, the
-    JOINMARKET_DATA_DIR environment variable, or ~/.joinmarket-ng (in that
-    order of precedence). Use --no-save to only display the mnemonic without
-    saving.
+    JOINMARKET_DATA_DIR environment variable, data_dir in config.toml, or
+    ~/.joinmarket-ng (in that order of precedence). Use --no-save to only
+    display the mnemonic without saving.
     """
     settings = setup_cli(data_dir=data_dir)
+    resolved_data_dir = data_dir if data_dir else settings.get_data_dir()
 
     try:
         # Auto-enable save if output_file is specified (even if --no-save was used)
@@ -725,7 +726,7 @@ def generate(
 
         if should_save:
             if output_file is None:
-                output_file = get_default_data_dir() / "wallets" / "default.mnemonic"
+                output_file = resolved_data_dir / "wallets" / "default.mnemonic"
 
             # Check if file already exists BEFORE generating the seed
             if output_file.exists() and not force:
@@ -742,7 +743,7 @@ def generate(
         )
 
         first_wallet = output_file is not None and is_first_wallet_in_data_dir(
-            get_default_data_dir(), output_file
+            resolved_data_dir, output_file
         )
         mnemonic = generate_mnemonic_secure(word_count)
 
@@ -800,7 +801,7 @@ def generate(
             # a year of history for a brand-new (empty) wallet (issue #472).
             _record_wallet_creation_height(output_file)
             initialize_commitment_history_for_new_wallet(
-                get_default_data_dir(),
+                resolved_data_dir,
                 mnemonic=mnemonic,
                 wallet_file=output_file,
                 first_wallet=first_wallet,

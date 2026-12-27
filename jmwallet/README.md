@@ -440,9 +440,9 @@ For full documentation, see [jmwallet Documentation](https://joinmarket-ng.githu
 
  By default, saves to <data-dir>/wallets/default.mnemonic with password
  protection. The data directory is taken from --data-dir, the
- JOINMARKET_DATA_DIR environment variable, or ~/.joinmarket-ng (in that
- order of precedence). Use --no-save to only display the mnemonic without
- saving.
+ JOINMARKET_DATA_DIR environment variable, data_dir in config.toml, or
+ ~/.joinmarket-ng (in that order of precedence). Use --no-save to only
+ display the mnemonic without saving.
 
 ╭─ Options ────────────────────────────────────────────────────────────────────╮
 │ --data-dir                                      <path>  Data directory       │
@@ -665,8 +665,8 @@ For full documentation, see [jmwallet Documentation](https://joinmarket-ng.githu
 
  By default, saves to <data-dir>/wallets/default.mnemonic with password
  protection. The data directory is taken from --data-dir, the
- JOINMARKET_DATA_DIR environment variable, or ~/.joinmarket-ng (in that
- order of precedence).
+ JOINMARKET_DATA_DIR environment variable, data_dir in config.toml, or
+ ~/.joinmarket-ng (in that order of precedence).
 
  Examples:
      jm-wallet import                          # Interactive input, 24 words

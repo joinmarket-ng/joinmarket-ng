@@ -117,7 +117,7 @@ def create_bond_address(
     Your hardware wallet never needs to be connected to this online tool.
     See docs/fidelity-bond-operations.md for the maintained workflow.
     """
-    setup_cli(log_level, data_dir=data_dir)
+    settings = setup_cli(log_level, data_dir=data_dir)
 
     # Strip wpkh() wrapper if present (Sparrow copies pubkey as "wpkh(03abcd...)")
     pubkey = pubkey.strip()
@@ -181,7 +181,6 @@ def create_bond_address(
         )
 
     from jmcore.btc_script import disassemble_script, mk_freeze_script
-    from jmcore.paths import get_default_data_dir
 
     from jmwallet.wallet.address import script_to_p2wsh_address
     from jmwallet.wallet.bond_registry import (
@@ -203,7 +202,7 @@ def create_bond_address(
     disassembled = disassemble_script(witness_script)
 
     # Resolve data directory
-    resolved_data_dir = data_dir if data_dir else get_default_data_dir()
+    resolved_data_dir = data_dir if data_dir else settings.get_data_dir()
 
     # Save to registry unless --no-save
     saved = False
@@ -309,7 +308,7 @@ def import_bond_registration(
     log_level: Annotated[str, typer.Option("--log-level", "-l")] = "INFO",
 ) -> None:
     """Import a verified SeedSigner BIP46 fidelity-bond registration payload."""
-    setup_cli(log_level, data_dir=data_dir)
+    settings = setup_cli(log_level, data_dir=data_dir)
 
     if (registration is None) == (file is None):
         logger.error("Provide exactly one inline registration JSON argument or --file")
@@ -334,8 +333,6 @@ def import_bond_registration(
         logger.error(f"Invalid SeedSigner BIP46 registration: {exc}")
         raise typer.Exit(1) from exc
 
-    from jmcore.paths import get_default_data_dir
-
     from jmwallet.wallet.bond_registry import (
         create_bond_info,
         get_registry_path,
@@ -343,7 +340,7 @@ def import_bond_registration(
         save_registry,
     )
 
-    resolved_data_dir = data_dir if data_dir else get_default_data_dir()
+    resolved_data_dir = data_dir if data_dir else settings.get_data_dir()
     resolved_fingerprint = _resolve_wallet_fingerprint(wallet_fingerprint)
     try:
         registry = load_registry(
@@ -429,15 +426,13 @@ def generate_hot_keypair(
     - If compromised, an attacker can impersonate your bond through cert expiry
     - But they CANNOT spend your bond funds (those remain in cold storage)
     """
-    setup_cli(log_level, data_dir=data_dir)
-
-    from jmcore.paths import get_default_data_dir
+    settings = setup_cli(log_level, data_dir=data_dir)
 
     # Generate a random private key
     privkey = _generate_private_key()
     pubkey = bytes(privkey.pub)
 
-    resolved_data_dir = data_dir if data_dir else get_default_data_dir()
+    resolved_data_dir = data_dir if data_dir else settings.get_data_dir()
 
     # Optionally save to registry
     saved_to_registry = False
@@ -585,12 +580,10 @@ def prepare_certificate_message(
         logger.error("--validity-periods must be at least 1")
         raise typer.Exit(1)
 
-    from jmcore.paths import get_default_data_dir
-
     from jmwallet.wallet.bond_registry import load_registry
 
     # Resolve data directory
-    data_dir = data_dir_opt if data_dir_opt else get_default_data_dir()
+    data_dir = data_dir_opt if data_dir_opt else settings.get_data_dir()
     resolved_fingerprint = _resolve_wallet_fingerprint(wallet_fingerprint)
     registry = load_registry(data_dir, resolved_fingerprint)
     bond = registry.get_bond_by_address(bond_address)
@@ -983,12 +976,10 @@ def import_certificate(
     """
     settings = setup_cli(log_level, data_dir=data_dir, config_file=config_file)
 
-    from jmcore.paths import get_default_data_dir
-
     from jmwallet.wallet.bond_registry import get_registry_path, load_registry, save_registry
 
     # Load registry first to get bond info
-    resolved_data_dir = data_dir if data_dir else get_default_data_dir()
+    resolved_data_dir = data_dir if data_dir else settings.get_data_dir()
     resolved_fingerprint = _resolve_wallet_fingerprint(wallet_fingerprint)
     registry = load_registry(resolved_data_dir, resolved_fingerprint)
 
@@ -1346,13 +1337,12 @@ def spend_bond(
         script_to_p2wsh_scriptpubkey,
         serialize_transaction,
     )
-    from jmcore.paths import get_default_data_dir
     from jmcore.timenumber import format_locktime_date
 
     from jmwallet.wallet.bond_registry import load_registry
 
     # Resolve data directory
-    resolved_data_dir = data_dir if data_dir else get_default_data_dir()
+    resolved_data_dir = data_dir if data_dir else settings.get_data_dir()
     resolved_fingerprint = _resolve_wallet_fingerprint(wallet_fingerprint)
     registry = load_registry(resolved_data_dir, resolved_fingerprint)
 

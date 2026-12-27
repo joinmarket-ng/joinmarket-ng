@@ -123,6 +123,7 @@ def history(
     )
 
     settings = setup_cli(log_level, data_dir=data_dir, config_file=config_file)
+    resolved_data_dir = data_dir if data_dir else settings.get_data_dir()
 
     role_filter: HistoryRole | None = None
     if role:
@@ -134,7 +135,6 @@ def history(
     # Resolve the wallet fingerprint to scope the history to (issue #473).
     wallet_fp: str | None = None
     if not all_wallets:
-        resolved_data_dir = data_dir if data_dir else settings.get_data_dir()
         wallet_fp = resolve_wallet_fingerprint(
             settings,
             mnemonic_file=mnemonic_file,
@@ -153,10 +153,10 @@ def history(
         )
 
     if stats:
-        stats_data = get_history_stats(data_dir, wallet_fingerprint=wallet_fp)
+        stats_data = get_history_stats(resolved_data_dir, wallet_fingerprint=wallet_fp)
         includes_reconstructed = any(
             entry.source == "onchain"
-            for entry in read_history(data_dir, wallet_fingerprint=wallet_fp)
+            for entry in read_history(resolved_data_dir, wallet_fingerprint=wallet_fp)
         )
 
         print("\n" + "=" * 60)
@@ -178,12 +178,12 @@ def history(
             print("* Statistics include reconstructed role and fee estimates.\n")
         return
 
-    entries = read_history(data_dir, limit, role_filter, wallet_fingerprint=wallet_fp)
+    entries = read_history(resolved_data_dir, limit, role_filter, wallet_fingerprint=wallet_fp)
 
     # Keep per-wallet scoping explicit: tell the user when rows from other
     # wallets (or legacy untagged rows) were excluded (issue #523).
     hidden = count_other_wallet_entries(
-        data_dir, wallet_fingerprint=wallet_fp, role_filter=role_filter
+        resolved_data_dir, wallet_fingerprint=wallet_fp, role_filter=role_filter
     )
 
     if not entries:
