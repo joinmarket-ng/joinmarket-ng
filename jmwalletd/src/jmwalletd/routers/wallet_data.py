@@ -352,6 +352,8 @@ async def get_timelock_address(
 
     The lockdate should be in YYYY-mm format (e.g., "2025-06").
     """
+    from jmcore.timenumber import timestamp_to_timenumber
+
     ws, _generation = require_wallet_session(state, token, walletname)
     try:
         parts = lockdate.split("-")
@@ -359,23 +361,20 @@ async def get_timelock_address(
             msg = "Expected YYYY-mm"
             raise ValueError(msg)
         year, month = int(parts[0]), int(parts[1])
-        if month < 1 or month > 12:
-            msg = "Month must be 1-12"
-            raise ValueError(msg)
-    except (ValueError, IndexError) as exc:
+        # Convert lockdate to locktime (first day of the month as UNIX timestamp).
+        dt = datetime.datetime(year, month, 1, tzinfo=datetime.UTC)
+    except (ValueError, OverflowError) as exc:
         msg = f"Invalid lockdate format: {lockdate}. Expected YYYY-mm."
         raise InvalidRequestFormat(msg) from exc
-
-    # Convert lockdate to locktime (first day of the month as UNIX timestamp).
-    dt = datetime.datetime(year, month, 1, tzinfo=datetime.UTC)
     locktime = calendar.timegm(dt.timetuple())
 
     # Each locktime maps to exactly one timenumber (BIP32 child index).
     # The reference JoinMarket implementation does not support multiple
     # addresses per locktime.
-    from jmcore.timenumber import timestamp_to_timenumber
-
-    timenumber = timestamp_to_timenumber(locktime)
+    try:
+        timenumber = timestamp_to_timenumber(locktime)
+    except ValueError as exc:
+        raise InvalidRequestFormat(str(exc)) from exc
 
     address = ws.get_fidelity_bond_address(timenumber, locktime)
 

@@ -911,6 +911,15 @@ class TestTimelockAddress:
         )
         assert resp.status_code == 400
 
+    @pytest.mark.parametrize("lockdate", ["0000-01", "2019-12", "2100-01", "10000-01"])
+    def test_date_out_of_range(self, authed_client: tuple[TestClient, str], lockdate: str) -> None:
+        client, token = authed_client
+        resp = client.get(
+            f"/api/v1/wallet/test_wallet.jmdat/address/timelock/new/{lockdate}",
+            headers=_auth_headers(token),
+        )
+        assert resp.status_code == 400
+
 
 class TestSignMessage:
     @patch("jmcore.crypto.bitcoin_message_hash")
