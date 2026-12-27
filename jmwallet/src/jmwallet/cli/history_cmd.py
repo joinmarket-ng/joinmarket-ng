@@ -153,10 +153,14 @@ def history(
         )
 
     if stats:
-        stats_data = get_history_stats(resolved_data_dir, wallet_fingerprint=wallet_fp)
+        stats_data = get_history_stats(
+            resolved_data_dir, wallet_fingerprint=wallet_fp, role_filter=role_filter
+        )
         includes_reconstructed = any(
             entry.source == "onchain"
-            for entry in read_history(resolved_data_dir, wallet_fingerprint=wallet_fp)
+            for entry in read_history(
+                resolved_data_dir, role_filter=role_filter, wallet_fingerprint=wallet_fp
+            )
         )
 
         print("\n" + "=" * 60)

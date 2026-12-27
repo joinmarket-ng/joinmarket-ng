@@ -1212,6 +1212,7 @@ def _compute_stats(entries: list[TransactionHistoryEntry]) -> dict[str, int | fl
 def get_history_stats(
     data_dir: Path | None = None,
     wallet_fingerprint: str | None = None,
+    role_filter: HistoryRole | None = None,
 ) -> dict[str, int | float]:
     """
     Get aggregate statistics from transaction history.
@@ -1220,11 +1221,12 @@ def get_history_stats(
         data_dir: Optional data directory.
         wallet_fingerprint: If provided, restrict statistics to entries
             belonging to the given wallet (issue #473).
+        role_filter: Optional filter by role ("maker" or "taker").
 
     Returns:
         Dict with statistics (see _compute_stats for full list).
     """
-    entries = read_history(data_dir, wallet_fingerprint=wallet_fingerprint)
+    entries = read_history(data_dir, role_filter=role_filter, wallet_fingerprint=wallet_fingerprint)
     return _compute_stats(entries)
 
 

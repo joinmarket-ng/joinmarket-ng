@@ -1948,6 +1948,43 @@ def test_history_stats_marks_reconstructed_estimates() -> None:
         assert "Statistics include reconstructed role and fee estimates" in result.stdout
 
 
+def test_history_stats_honors_role_filter(tmp_path: Path) -> None:
+    """Statistics for one role must leave out the other role's CoinJoins."""
+    from jmwallet.history import TransactionHistoryEntry, append_history_entry
+
+    append_history_entry(
+        TransactionHistoryEntry(
+            timestamp="2024-01-01T00:00:00",
+            role="maker",
+            success=True,
+            txid="ab" * 32,
+            cj_amount=1_000_000,
+        ),
+        tmp_path,
+    )
+    append_history_entry(
+        TransactionHistoryEntry(
+            timestamp="2024-01-02T00:00:00",
+            role="taker",
+            txid="cd" * 32,
+            cj_amount=3_000_000,
+            source="onchain",
+        ),
+        tmp_path,
+    )
+
+    result = runner.invoke(
+        app,
+        ["history", "--stats", "--role", "maker", "--all-wallets", "--data-dir", str(tmp_path)],
+    )
+
+    assert result.exit_code == 0, result.stdout
+    stats = " ".join(result.stdout.split())
+    assert "Total CoinJoins: 1 As Maker: 1 As Taker: 0 Success Rate: 100.0%" in stats
+    assert "Total Volume: 1,000,000 sats" in stats
+    assert "Statistics include reconstructed" not in stats
+
+
 def test_history_command_renders_in_chronological_order(monkeypatch):
     """The rendered history table must show entries oldest-first.
 
