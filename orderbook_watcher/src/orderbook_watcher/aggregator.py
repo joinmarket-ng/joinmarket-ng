@@ -1132,6 +1132,18 @@ class OrderbookAggregator:
                     orderbook.directory_nodes.append(node)
 
     def _deduplicate_bonds(self, orderbook: OrderBook) -> None:
+        # Offers only link to a bond announced by the same nick. While directories
+        # disagree about a restarted maker's nick, keep the bond of the nick whose
+        # offer was kept, or that offer loses its bond value.
+        offer_claims = {
+            (offer.counterparty, self._claim_key(offer.fidelity_bond_data))
+            for offer in orderbook.offers
+            if offer.fidelity_bond_data
+        }
+
+        def rank(bond: FidelityBond, claim_key: str) -> tuple[bool, int]:
+            return (bond.counterparty, claim_key) in offer_claims, bond.cert_expiry
+
         unique_bonds: dict[str, FidelityBond] = {}
         for bond in orderbook.fidelity_bonds:
             cache_key = self._bond_claim_key(bond)
@@ -1145,12 +1157,18 @@ class OrderbookAggregator:
             if bond.directory_node:
                 directory_nodes.add(bond.directory_node)
             directory_nodes.update(bond.directory_nodes)
-            if bond.cert_expiry > existing_bond.cert_expiry:
+            if rank(bond, cache_key) > rank(existing_bond, cache_key):
                 bond.directory_nodes = sorted(directory_nodes)
                 unique_bonds[cache_key] = bond
             else:
                 existing_bond.directory_nodes = sorted(directory_nodes)
         orderbook.fidelity_bonds = list(unique_bonds.values())
+
+    @staticmethod
+    def _claim_key(claim: dict[str, Any]) -> str:
+        return ":".join(
+            str(claim.get(field)) for field in ("utxo_txid", "utxo_vout", "locktime", "utxo_pub")
+        )
 
     @staticmethod
     def _bond_claim_key(bond: FidelityBond) -> str:

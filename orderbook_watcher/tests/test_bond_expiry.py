@@ -399,6 +399,40 @@ def test_cross_nick_renewal_survives_deduplication_and_linking() -> None:
     assert renewed_offer.fidelity_bond_value == 123
 
 
+@pytest.mark.parametrize("old_nick_first", [True, False])
+def test_restarted_maker_keeps_bond_value_while_a_directory_lists_its_old_nick(
+    old_nick_first: bool,
+) -> None:
+    aggregator = _aggregator(AsyncMock())
+    old_bond = _bond(counterparty="OldMaker", bond_value=123)
+    new_bond = old_bond.model_copy(
+        update={
+            "counterparty": "NewMaker",
+            "fidelity_bond_data": {**(old_bond.fidelity_bond_data or {}), "maker_nick": "NewMaker"},
+        }
+    )
+    old_offer = _offer(old_bond, oid=0)
+    new_offer = _offer(new_bond, oid=0)
+    bond_key = aggregator._bond_claim_key(old_bond)
+    announcements = [
+        ((old_offer, 1000.0, bond_key, "dir1"), old_bond),
+        ((new_offer, 2000.0, bond_key, "dir2"), new_bond),
+    ]
+    if not old_nick_first:
+        announcements.reverse()
+
+    orderbook = OrderBook(
+        offers=aggregator._deduplicate_bond_backed_offers([offer for offer, _ in announcements]),
+        fidelity_bonds=[bond for _, bond in announcements],
+    )
+    aggregator._deduplicate_bonds(orderbook)
+    aggregator._link_bonds_to_offers(orderbook)
+
+    assert orderbook.offers == [new_offer]
+    assert orderbook.fidelity_bonds == [new_bond]
+    assert new_offer.fidelity_bond_value == 123
+
+
 def test_higher_expiry_conflicting_claim_cannot_suppress_valid_offer() -> None:
     backend = AsyncMock()
     aggregator = _aggregator(backend)
