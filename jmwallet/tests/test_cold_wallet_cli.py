@@ -348,6 +348,44 @@ def test_prepare_certificate_message_accepts_current_block_override():
     assert "MESSAGE TO SIGN" in result.stdout
 
 
+def test_prepare_certificate_message_uses_lowercase_pubkey(tmp_path: Path) -> None:
+    """Takers rebuild the message with lowercase hex, so an uppercase key must not reach it."""
+    utxo_key = _key(1)
+    cert_pubkey_hex = bytes(_key(2).pub).hex()
+    bond = FidelityBondInfo(
+        address="bc1qtestpreparecert",
+        locktime=1893456000,
+        locktime_human="2030-01-01 00:00:00",
+        index=0,
+        path="external",
+        pubkey=bytes(utxo_key.pub).hex(),
+        witness_script_hex="aa" * 20,
+        network="mainnet",
+        created_at="2025-01-01T00:00:00",
+    )
+    save_registry(BondRegistry(bonds=[bond]), tmp_path, "deadbeef")
+
+    result = runner.invoke(
+        app,
+        [
+            "prepare-certificate-message",
+            bond.address,
+            "--data-dir",
+            str(tmp_path),
+            "--wallet-fingerprint",
+            "deadbeef",
+            "--cert-pubkey",
+            cert_pubkey_hex.upper(),
+            "--current-block",
+            "850000",
+        ],
+    )
+
+    assert result.exit_code == 0
+    message = (tmp_path / "certificate_message.txt").read_text()
+    assert message.startswith(f"fidelity-bond-cert|{cert_pubkey_hex}|")
+
+
 @pytest.mark.parametrize("validity_periods", [0, -1])
 def test_prepare_certificate_message_rejects_nonpositive_validity(
     validity_periods: int,
@@ -443,4 +481,60 @@ def test_import_certificate_expiry_validation(cert_expiry, current_block, expect
     else:
         assert result.exit_code == 1
         assert loaded_bond.cert_expiry is None
+        assert loaded_bond.cert_signature is None
+
+
+@pytest.mark.parametrize(("signed_uppercase", "expected_success"), [(False, True), (True, False)])
+def test_import_certificate_checks_the_message_takers_verify(
+    tmp_path: Path, signed_uppercase: bool, expected_success: bool
+) -> None:
+    """An uppercase --cert-pubkey is checked against the lowercase message takers rebuild."""
+    utxo_key = _key(1)
+    cert_key = _key(2)
+    cert_pubkey_hex = bytes(cert_key.pub).hex()
+    signed_pubkey = cert_pubkey_hex.upper() if signed_uppercase else cert_pubkey_hex
+    message = f"fidelity-bond-cert|{signed_pubkey}|600".encode()
+    compact_sig, recovery_id = utxo_key.sign_compact(bitcoin_message_hash_bytes(message))
+    sig_b64 = base64.b64encode(bytes([31 + recovery_id]) + compact_sig).decode()
+    bond = FidelityBondInfo(
+        address="bc1qtestimportcert",
+        locktime=1893456000,
+        locktime_human="2030-01-01 00:00:00",
+        index=0,
+        path="external",
+        pubkey=bytes(utxo_key.pub).hex(),
+        witness_script_hex="bb" * 20,
+        network="mainnet",
+        created_at="2025-01-01T00:00:00",
+        cert_privkey=cert_key.secret_bytes.hex(),
+    )
+    save_registry(BondRegistry(bonds=[bond]), tmp_path, "deadbeef")
+
+    result = runner.invoke(
+        app,
+        [
+            "import-certificate",
+            bond.address,
+            "--data-dir",
+            str(tmp_path),
+            "--wallet-fingerprint",
+            "deadbeef",
+            "--cert-pubkey",
+            cert_pubkey_hex.upper(),
+            "--cert-signature",
+            sig_b64,
+            "--cert-expiry",
+            "600",
+            "--current-block",
+            "1000",
+        ],
+    )
+
+    loaded_bond = load_registry(tmp_path, "deadbeef").get_bond_by_address(bond.address)
+    assert loaded_bond is not None
+    if expected_success:
+        assert result.exit_code == 0
+        assert loaded_bond.cert_pubkey == cert_pubkey_hex
+    else:
+        assert result.exit_code == 1
         assert loaded_bond.cert_signature is None

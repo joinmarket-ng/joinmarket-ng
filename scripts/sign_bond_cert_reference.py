@@ -326,6 +326,8 @@ workflow:
     except ValueError as e:
         print(f"Error: Invalid certificate pubkey: {e}", file=sys.stderr)
         sys.exit(1)
+    # Takers rebuild the message with lowercase hex, so sign exactly that.
+    cert_pubkey_hex = cert_pubkey_bytes.hex()
 
     path_indices = _make_bond_path(timenumber)
     path_str = _path_to_string(path_indices)

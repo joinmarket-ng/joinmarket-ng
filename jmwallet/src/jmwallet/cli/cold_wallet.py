@@ -625,6 +625,8 @@ def prepare_certificate_message(
     except ValueError as e:
         logger.error(f"Invalid certificate pubkey: {e}")
         raise typer.Exit(1)
+    # Takers rebuild the message with lowercase hex, so sign exactly that.
+    cert_pubkey = cert_pubkey_bytes.hex()
 
     # Fetch current block height.
     # Priority: explicit --current-block > configured node backend > --mempool-api.
@@ -838,21 +840,6 @@ def _verify_recoverable_signature(
             return True
     except Exception as e:
         logger.debug(f"Recovery failed with binary format: {e}")
-
-    # Try hex-as-text format (user pasted hex into Sparrow's message field)
-    # This handles the case where user pasted the old CLI's hex output
-    hex_msg = (
-        b"fidelity-bond-cert|" + cert_pubkey_bytes + b"|" + str(cert_expiry).encode("ascii")
-    ).hex()
-    hex_as_text_msg = hex_msg.encode("utf-8")
-    msg_hash = bitcoin_message_hash_bytes(hex_as_text_msg)
-
-    try:
-        if recovers_expected_pubkey(msg_hash):
-            logger.debug("Signature verified with hex-as-text message format")
-            return True
-    except Exception as e:
-        logger.debug(f"Recovery failed with hex-as-text format: {e}")
 
     return False
 
@@ -1143,6 +1130,8 @@ def import_certificate(
     except ValueError as e:
         logger.error(f"Invalid input: {e}")
         raise typer.Exit(1)
+    # Takers rebuild the message with lowercase hex, so verify against that.
+    cert_pubkey = cert_pubkey_bytes.hex()
 
     # Get the bond's utxo pubkey
     utxo_pubkey = bytes.fromhex(bond.pubkey)
@@ -1168,6 +1157,10 @@ def import_certificate(
             logger.info("  1. Selected the correct signing address in Sparrow")
             logger.info("  2. Copied the message EXACTLY as shown by prepare-certificate-message")
             logger.info("  3. Used 'Standard (Electrum)' format in Sparrow")
+            logger.info(
+                "If you signed a message from an older version, run "
+                "prepare-certificate-message again and sign the new message."
+            )
             raise typer.Exit(1)
 
         logger.info("Certificate signature verified successfully")

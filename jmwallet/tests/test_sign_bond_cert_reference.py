@@ -383,6 +383,26 @@ class TestMainCLI:
         sig_bytes = base64.b64decode(sig_b64)
         assert len(sig_bytes) == 65
 
+    def test_uppercase_cert_pubkey_signs_the_lowercase_message(self) -> None:
+        """Takers rebuild the message with lowercase hex, so the script must sign that one."""
+        from jmwallet.cli.cold_wallet import _verify_recoverable_signature
+
+        stdout, _ = self._run_main(
+            [
+                "--locktime",
+                "2026-02",
+                "--cert-pubkey",
+                TEST_CERT_PUBKEY_HEX.upper(),
+                "--cert-expiry",
+                str(TEST_CERT_EXPIRY),
+            ]
+        )
+        _, bond_pubkey = _derive_key_from_mnemonic(TEST_MNEMONIC, _make_bond_path(73))
+
+        assert _verify_recoverable_signature(
+            base64.b64decode(stdout.strip()), TEST_CERT_PUBKEY_HEX, TEST_CERT_EXPIRY, bond_pubkey
+        )
+
     def test_output_shows_path(self) -> None:
         """Stderr should show the derivation path."""
         _, stderr = self._run_main(

@@ -586,3 +586,18 @@ class TestRecoverableSignatureVerification:
         sig = self._make_recoverable_sig(wrong_privkey, msg, header_offset=39)
 
         assert not _verify_recoverable_signature(sig, cert_pubkey_hex, cert_expiry, utxo_pubkey)
+
+    def test_signature_over_hex_message_is_rejected(self) -> None:
+        """Takers only check the ASCII and binary messages, so a signature over the
+        hex of the binary message (the old CLI output) must not be imported."""
+        from jmwallet.cli.cold_wallet import _verify_recoverable_signature
+
+        utxo_privkey = _key(1)
+        utxo_pubkey = bytes(utxo_privkey.pub)
+        cert_pubkey = bytes(_key(2).pub)
+        cert_expiry = 518
+
+        binary_msg = b"fidelity-bond-cert|" + cert_pubkey + b"|" + str(cert_expiry).encode()
+        sig = self._make_recoverable_sig(utxo_privkey, binary_msg.hex().encode(), header_offset=39)
+
+        assert not _verify_recoverable_signature(sig, cert_pubkey.hex(), cert_expiry, utxo_pubkey)
