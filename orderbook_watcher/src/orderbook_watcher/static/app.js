@@ -1261,7 +1261,16 @@ async function showBondModal(bondData, bondAmount, bondValue) {
     }
 
     const txidElement = document.getElementById('bond-txid');
-    txidElement.innerHTML = `<a href="${mempoolUrl}/tx/${bondData.utxo_txid}" target="_blank">${bondData.utxo_txid}</a>`;
+    if (mempoolUrl) {
+        const link = document.createElement('a');
+        link.href = `${mempoolUrl}/tx/${bondData.utxo_txid}`;
+        link.target = '_blank';
+        link.textContent = bondData.utxo_txid;
+        txidElement.replaceChildren(link);
+    } else {
+        // No explorer is configured (the default), so there is nothing to link to.
+        txidElement.textContent = bondData.utxo_txid;
+    }
 
     document.getElementById('bond-vout').textContent = bondData.utxo_vout;
 

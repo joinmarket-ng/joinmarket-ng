@@ -5,6 +5,7 @@ Tests for uptime tracking in server orderbook output.
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
+import pytest
 from jmcore.models import OrderBook
 from jmcore.settings import OrderbookWatcherSettings
 
@@ -106,3 +107,24 @@ def test_server_handles_disabled_mempool_url() -> None:
 
     assert "mempool_url" in result
     assert result["mempool_url"] is None
+
+
+@pytest.mark.parametrize(
+    ("api_url", "web_url", "expected"),
+    [
+        ("https://mempool.example.com/signet/api", None, "https://mempool.example.com/signet"),
+        ("https://mempool.example.com/api/", None, "https://mempool.example.com"),
+        ("https://api.example.com/api", None, "https://api.example.com"),
+        ("https://api.example.com/api", "https://web.example.com/", "https://web.example.com"),
+    ],
+)
+def test_server_derives_explorer_url(api_url: str, web_url: str | None, expected: str) -> None:
+    """Only the trailing /api is removed, so links and the CSP keep the right host."""
+    settings = OrderbookWatcherSettings(mempool_api_url=api_url, mempool_web_url=web_url)
+
+    server = OrderbookServer(settings, MagicMock(spec=OrderbookAggregator))
+
+    assert server._mempool_url() == expected
+    assert f"connect-src 'self' {expected.removesuffix('/signet')};" in (
+        server._content_security_policy()
+    )

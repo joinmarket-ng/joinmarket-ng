@@ -1001,6 +1001,26 @@ test.describe("fidelity bond certificate expiry", () => {
     }
   });
 
+  test("modal links the bond transaction only when an explorer is configured", async ({ page }) => {
+    const txid = "a".repeat(64);
+    for (const mempoolUrl of [null, "https://mempool.example.com/signet"]) {
+      const body = { ...bondPayload(BOND_EXPIRY), mempool_url: mempoolUrl };
+      const server = await openChart(page, body);
+      try {
+        await page.locator(".bond-value-clickable").click();
+        await expect(page.locator("#bond-txid")).toHaveText(txid);
+        const link = page.locator("#bond-txid a");
+        if (mempoolUrl === null) {
+          await expect(link).toHaveCount(0);
+        } else {
+          await expect(link).toHaveAttribute("href", `${mempoolUrl}/tx/${txid}`);
+        }
+      } finally {
+        server.close();
+      }
+    }
+  });
+
   test("modal amount uses the first bond with an identical claim", async ({ page }) => {
     const body = bondPayload(BOND_EXPIRY) as any;
     body.fidelitybonds.push({ ...body.fidelitybonds[0], amount: 300_000_000 });

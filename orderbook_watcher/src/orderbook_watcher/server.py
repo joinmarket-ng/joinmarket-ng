@@ -58,11 +58,10 @@ class OrderbookServer:
         self._setup_routes()
 
     def _mempool_url(self) -> str | None:
-        return self.settings.mempool_web_url or (
-            self.settings.mempool_api_url.replace("/api", "")
-            if self.settings.mempool_api_url
-            else None
-        )
+        url = self.settings.mempool_web_url or self.settings.mempool_api_url.rstrip(
+            "/"
+        ).removesuffix("/api")
+        return url.rstrip("/") or None
 
     def _content_security_policy(self) -> str:
         # The page fetches the block height from the configured mempool URL.
