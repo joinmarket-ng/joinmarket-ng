@@ -13,14 +13,18 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from bitcointx.core import Hash160
+from bitcointx.core.key import CKey
 from jmcore.constants import DUST_THRESHOLD
 from jmcore.crypto import compute_pubkey_binding
 from jmcore.encryption import CryptoSession
 from jmcore.models import NetworkType, Offer, OfferType, calculate_cj_fee
+from jmcore.podle import generate_podle
+from jmwallet.backends.base import UTXO
 from loguru import logger
 
 from maker.bot import MakerBot
-from maker.coinjoin import CoinJoinState
+from maker.coinjoin import CoinJoinSession, CoinJoinState
 from maker.config import MakerConfig, OfferConfig
 from maker.maker_session import MakerSession
 from maker.offer_math import max_fillable_cj_amount, required_maker_input
@@ -746,6 +750,74 @@ class TestMakerBotMultiOfferFill:
         assert maker_bot.active_sessions[_session_key("J5OldTaker")] is old
         assert old.expired is False
         maker_bot._broadcast_commitment.assert_not_awaited()
+
+    @pytest.mark.parametrize("first_is_idle", [False, True])
+    @pytest.mark.asyncio
+    async def test_podle_txid_case_cannot_multiply_sessions(
+        self, maker_bot, mock_wallet, mock_backend, first_is_idle: bool
+    ) -> None:
+        """Respelling the txid hex must not reserve the same UTXO twice."""
+        private_key = b"\x11" * 32
+        public_key = CKey(private_key).pub
+        txid = "ab" * 32
+
+        async def get_utxo(requested_txid: str, vout: int) -> UTXO | None:
+            if (requested_txid.lower(), vout) != (txid, 0):
+                return None
+            return UTXO(
+                txid=txid,
+                vout=0,
+                value=5_000_000,
+                address="",
+                confirmations=10,
+                scriptpubkey="0014" + Hash160(public_key).hex(),
+            )
+
+        mock_backend.get_utxo = get_utxo
+        wallet_key = mock_wallet.get_key_for_address.return_value
+        wallet_key.get_public_key_bytes.return_value = bytes(public_key)
+        wallet_key.get_private_key_bytes.return_value = private_key
+        maker_bot._broadcast_commitment = AsyncMock(return_value=True)
+
+        async def authenticate(nick: str, index: int, utxo_txid: str) -> tuple[bool, MakerSession]:
+            podle = generate_podle(private_key, f"{utxo_txid}:0", index=index)
+            commitment = podle.commitment.hex()
+            inner = CoinJoinSession(
+                taker_nick=nick,
+                offer=maker_bot.current_offers[0],
+                wallet=mock_wallet,
+                backend=mock_backend,
+            )
+            filled, _ = await inner.handle_fill(
+                500_000, commitment, CryptoSession().get_pubkey_hex()
+            )
+            assert filled
+            session = MakerSession(inner)
+            maker_bot.active_sessions[_session_key(nick)] = session
+            maker_utxo = MagicMock(address="bcrt1qmaker", scriptpubkey="0014" + "cd" * 20)
+            selection = ({("cd" * 32, index): maker_utxo}, "bcrt1qcj", "bcrt1qchange", 0)
+            with patch.object(inner, "_select_our_utxos", AsyncMock(return_value=selection)):
+                accepted, _ = await inner.handle_auth(
+                    commitment,
+                    podle.to_revelation(),
+                    "",
+                    podle_admission=lambda outpoint: maker_bot._admit_podle_outpoint(
+                        outpoint, session
+                    ),
+                )
+            return accepted, session
+
+        accepted, first = await authenticate("J5FirstTaker", 0, txid)
+        assert accepted
+        if first_is_idle:
+            first.state = CoinJoinState.IOAUTH_SENT
+
+        accepted, second = await authenticate("J5SecondTaker", 1, txid.upper())
+
+        assert accepted is first_is_idle
+        assert first.expired is first_is_idle
+        owner = second if first_is_idle else first
+        assert maker_bot._active_podle_outpoints == {(txid, 0): owner}
 
     @pytest.mark.asyncio
     async def test_fill_rejects_new_session_at_generous_global_cap(self, maker_bot) -> None:

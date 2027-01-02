@@ -627,7 +627,7 @@ def parse_podle_revelation(revelation: dict[str, Any]) -> dict[str, Any] | None:
 
         try:
             utxo = UTXOMetadata.from_str(revelation["utxo"])
-            txid = utxo.txid
+            txid = utxo.txid.lower()
             vout = utxo.vout
             scriptpubkey = utxo.scriptpubkey
             blockheight = utxo.blockheight

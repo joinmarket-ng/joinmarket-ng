@@ -946,6 +946,21 @@ class TestParsePodleRevelationExtended:
         assert parsed["scriptpubkey"] == "0014deadbeef"
         assert parsed["blockheight"] == 750000
 
+    @pytest.mark.parametrize("suffix", [":0", ":0:0014deadbeef:750000"])
+    def test_parse_normalizes_txid_case(self, suffix: str) -> None:
+        """Every hex spelling of a txid identifies the same outpoint."""
+        revelation = {
+            "P": "02" + "aa" * 32,
+            "P2": "03" + "bb" * 32,
+            "sig": "cc" * 32,
+            "e": "dd" * 32,
+            "utxo": "eE" * 32 + suffix,
+        }
+
+        parsed = parse_podle_revelation(revelation)
+        assert parsed is not None
+        assert parsed["txid"] == "ee" * 32
+
     def test_parse_three_part_utxo_fails(self) -> None:
         """Three-part UTXO format is invalid."""
         revelation = {
