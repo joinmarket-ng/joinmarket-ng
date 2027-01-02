@@ -121,7 +121,7 @@ async def directory() -> AsyncIterator[Directory]:
         await asyncio.gather(task, return_exceptions=True)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_sender_continues_after_its_recipient_times_out(
     directory: Directory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -137,7 +137,7 @@ async def test_sender_continues_after_its_recipient_times_out(
     await taker.wait_for(b"urgent", timeout=3)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_heartbeat_survives_evicting_a_stalled_peer(directory: Directory) -> None:
     heartbeat = directory.server.heartbeat
     await heartbeat.stop()
@@ -156,7 +156,7 @@ async def test_heartbeat_survives_evicting_a_stalled_peer(directory: Directory) 
     await wait_until(lambda: all(p.nick != "idle" for p in directory.connected()))
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_shutdown_does_not_wait_for_a_stalled_peer(directory: Directory) -> None:
     await directory.join("stalled", small_buffers=True)
     filler = await directory.join("filler")
@@ -168,7 +168,7 @@ async def test_shutdown_does_not_wait_for_a_stalled_peer(directory: Directory) -
     assert len(directory.server.connections) == 0
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 @pytest.mark.parametrize("target", ["PUBLIC", "stalled"])
 async def test_stalled_recipient_does_not_delay_other_messages(
     directory: Directory, target: str
@@ -188,7 +188,7 @@ async def test_stalled_recipient_does_not_delay_other_messages(
     assert any(p.nick == "stalled" for p in directory.connected())
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 @pytest.mark.parametrize("flooders", [1, 5])
 async def test_flooders_cannot_crowd_out_an_honest_sender(
     directory: Directory, flooders: int
@@ -216,7 +216,7 @@ async def test_flooders_cannot_crowd_out_an_honest_sender(
     assert positions == sorted(positions)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_heartbeat_probe_reaches_a_slow_peer_before_the_backlog(
     directory: Directory,
 ) -> None:
@@ -243,7 +243,7 @@ async def test_heartbeat_probe_reaches_a_slow_peer_before_the_backlog(
     assert len(received) < 600_000
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_disconnect_notice_follows_the_departed_peers_messages(directory: Directory) -> None:
     observer = await directory.join("observer")
     leaving = await directory.join("leaving")
@@ -258,7 +258,7 @@ async def test_disconnect_notice_follows_the_departed_peers_messages(directory: 
     assert sum(b"!last-" in line for line in lines[:-1]) == 50
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_backlog_is_discarded_when_the_peer_leaves(directory: Directory) -> None:
     stalled = await directory.join("stalled", small_buffers=True)
     filler = await directory.join("filler")
