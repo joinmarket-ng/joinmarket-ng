@@ -202,4 +202,3 @@ funds; backups and mnemonic hygiene are out of scope here and live in
 
 Use [private vulnerability reporting](https://github.com/joinmarket-ng/joinmarket-ng/security/advisories/new)
 and follow the published [security policy](https://github.com/joinmarket-ng/joinmarket-ng/security/policy).
-Do not report unpatched vulnerabilities in public issues or community channels.

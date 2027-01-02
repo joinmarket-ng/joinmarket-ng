@@ -8,6 +8,8 @@ Please report suspected security vulnerabilities privately through
 Do not open a public issue or discuss the vulnerability in a public channel
 before it has been addressed.
 
+Findings below medium severity should be public issues instead, and only if worth fixing: the weakest link, and fixable without breaking protocol compatibility. Do not report unreachable code or attacks that require more control than they gain.
+
 Alternatively, report security vulnerabilities by email to
 **m0wer [at] sgn [dot] space**, encrypted with the PGP key below.
 
@@ -34,9 +36,3 @@ A useful report covers:
 1. Acknowledgment within a few days.
 2. Coordinated disclosure: a fix will be prepared before public disclosure.
 3. You will be credited in the release notes unless you prefer otherwise.
-
-## Bug Bounties
-
-We may offer bounties paid in Bitcoin for critical vulnerabilities, but cannot
-make firm commitments due to budget constraints. Severity and impact determine
-eligibility on a case-by-case basis.

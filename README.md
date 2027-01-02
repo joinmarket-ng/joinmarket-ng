@@ -54,8 +54,7 @@ time.
   [troubleshooting](https://joinmarket-ng.github.io/joinmarket-ng/troubleshooting/).
 - [Reference](https://joinmarket-ng.github.io/joinmarket-ng/reference/):
   commands, settings, specialized operations, and protocol details.
-- [Contribute](https://joinmarket-ng.github.io/joinmarket-ng/technical/development/):
-  development setup, tests, and documentation preview.
+- [Contribute](CONTRIBUTING.md) and [development setup](https://joinmarket-ng.github.io/joinmarket-ng/technical/development/)
 
 CoinJoin does not guarantee anonymity. Before using funds, read the
 [privacy practices](https://joinmarket-ng.github.io/joinmarket-ng/technical/best-practices/)
