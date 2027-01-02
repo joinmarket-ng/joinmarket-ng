@@ -323,3 +323,49 @@ async def test_requested_rescan_keeps_an_unfinished_earlier_start(
     await reopened.start_history_rescan(300)
 
     backend.start_background_rescan.assert_awaited_once_with(0, track_existing=False)
+
+
+@pytest.mark.asyncio
+async def test_rescan_waits_for_another_scan_that_core_started(
+    tmp_path: Path, clock: list[float]
+) -> None:
+    """A scan started elsewhere delays the requested one, it does not fail it."""
+    wallet, backend = _open_wallet(tmp_path)
+    await wallet.start_history_rescan(300)
+    backend.wait_for_rescan_complete = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    backend.get_rescan_status = AsyncMock(  # type: ignore[method-assign]
+        side_effect=[{"in_progress": True}, {"in_progress": False}]
+    )
+
+    await wallet.wait_for_history_scan()
+
+    assert backend.wait_for_rescan_complete.await_count == 2
+    assert not _is_pending(wallet)
+
+
+@pytest.mark.asyncio
+async def test_refused_rescan_does_not_block_later_ones(tmp_path: Path, clock: list[float]) -> None:
+    """A pruned node refuses old heights, which must not affect newer ones."""
+    wallet, backend = _open_wallet(tmp_path)
+
+    async def pruned_below_200(start_height: int, *, track_existing: bool) -> bool:
+        if start_height < 200:
+            raise ValueError("Can't rescan beyond pruned data")
+        return False
+
+    backend.start_background_rescan = AsyncMock(  # type: ignore[method-assign]
+        side_effect=pruned_below_200
+    )
+    with pytest.raises(ValueError, match="pruned"):
+        await wallet.start_history_rescan(0)
+    assert not _is_pending(wallet)
+
+    backend.setup_wallet.side_effect = RuntimeError("pruned")  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError):
+        await wallet.setup_descriptor_wallet(rescan=True, check_existing=False)
+    assert _is_pending(wallet)
+
+    assert not await wallet.start_history_rescan(300)
+    backend.wait_for_rescan_complete = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    await wallet.wait_for_history_scan()
+    assert not _is_pending(wallet)

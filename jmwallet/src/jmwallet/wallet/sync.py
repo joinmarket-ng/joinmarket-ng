@@ -349,26 +349,24 @@ class WalletSyncMixin:
             backend=self.backend,
         )
 
-    async def _settle_pending_scan(self) -> bool:
+    async def _settle_pending_scan(self) -> None:
         """Resume a recorded Core history scan that was interrupted.
 
         Core forgets a scan when it stops, and the imported descriptors alone
         make the wallet look complete. A recorded scan counts as finished only
         when Core has stopped scanning and has not restarted since the scan
         began. Without a record nothing is scanned.
-
-        Returns True if the scan was started again.
         """
         if self.data_dir is None or not isinstance(self.backend, DescriptorWalletBackend):
-            return False
+            return
         from jmwallet.history_state import replace_pending_scan
 
         scan = self._load_pending_scan()
         if scan is None:
-            return False
+            return
         status = await self.backend.get_rescan_status()
         if status is None or status.get("in_progress"):
-            return False
+            return
         try:
             if (
                 scan.started_at is not None
@@ -376,19 +374,19 @@ class WalletSyncMixin:
             ):
                 if replace_pending_scan(self.data_dir, scan, None):
                     self._clear_reconstruction_cursor()
-                return False
+                return
             if self._pending_scan_resume_failed:
-                return False
+                return
             if scan.resumes >= _MAX_PENDING_SCAN_RESUMES:
                 self._pending_scan_resume_failed = True
                 logger.warning(
                     "The wallet history scan could not be confirmed after several restarts. "
                     "If the balance looks too low, run `jm-wallet rescan`"
                 )
-                return False
+                return
             resumed = scan.updated(started_at=None, resumes=scan.resumes + 1)
             if not replace_pending_scan(self.data_dir, scan, resumed):
-                return False
+                return
             logger.warning(
                 "The wallet history scan did not finish. Starting it again; balance and "
                 "address use may be incomplete until it is done"
@@ -399,10 +397,9 @@ class WalletSyncMixin:
             except RescanInProgressError:
                 # That scan may cover less, so this one is still needed later.
                 replace_pending_scan(self.data_dir, resumed, scan)
-                return False
+                return
             self._confirm_pending_scan(resumed, requested_at)
             self._clear_reconstruction_cursor()
-            return True
         except Exception as exc:
             # Opening the wallet must still work, for example on a pruned node
             # that no longer has the blocks. The record stays for a later open.
@@ -412,13 +409,12 @@ class WalletSyncMixin:
                 "too low, run `jm-wallet rescan`"
             )
             logger.bind(sensitive=True).warning(f"Could not resume history scan: {exc}")
-            return False
 
     async def start_history_rescan(self, start_height: int = 0) -> bool:
         """Start a history scan that is started again if Core stops during it.
 
         An unfinished scan that is already recorded is included, so a shorter
-        rescan never replaces it.
+        rescan never replaces it unless Core can no longer run it.
 
         Returns:
             True if the scan already finished, False if it now runs inside Core
@@ -428,8 +424,20 @@ class WalletSyncMixin:
             raise RuntimeError("start_history_rescan() requires DescriptorWalletBackend")
         start_height = max(0, start_height)
         unfinished = self._load_pending_scan()
-        if unfinished is not None:
-            start_height = min(start_height, unfinished.start_height)
+        if unfinished is not None and unfinished.start_height < start_height:
+            try:
+                return await self._start_recorded_scan(unfinished.start_height, unfinished)
+            except ValueError as exc:
+                logger.warning(
+                    "Bitcoin Core refused to include the unfinished earlier history scan, for "
+                    "example because its blocks are pruned. Older coins may stay missing"
+                )
+                logger.bind(sensitive=True).warning(f"Earlier scan refused: {exc}")
+        return await self._start_recorded_scan(start_height, unfinished)
+
+    async def _start_recorded_scan(self, start_height: int, previous: PendingScan | None) -> bool:
+        """Record and start a scan, restoring ``previous`` if Core refuses it."""
+        assert isinstance(self.backend, DescriptorWalletBackend)
         self._pending_scan_resume_failed = False
         scan = self._record_pending_scan(start_height)
         requested_at = time.time()
@@ -440,6 +448,12 @@ class WalletSyncMixin:
         except RescanInProgressError:
             # That scan may cover less, so this one still runs after it.
             return False
+        except ValueError:
+            if scan is not None and self.data_dir is not None:
+                from jmwallet.history_state import replace_pending_scan
+
+                replace_pending_scan(self.data_dir, scan, previous)
+            raise
         self._confirm_pending_scan(scan, requested_at)
         if finished:
             await self._settle_pending_scan()
@@ -458,12 +472,13 @@ class WalletSyncMixin:
         while True:
             if not await self.backend.wait_for_rescan_complete(progress_callback=progress_callback):
                 raise RuntimeError("Blockchain rescan did not complete")
-            if not await self._settle_pending_scan():
-                break
-        if self._load_pending_scan() is not None:
-            raise RuntimeError(
-                "Bitcoin Core stopped before the rescan finished. Start the rescan again."
-            )
+            await self._settle_pending_scan()
+            if self._load_pending_scan() is None:
+                return
+            if self._pending_scan_resume_failed:
+                raise RuntimeError(
+                    "Bitcoin Core stopped before the rescan finished. Start the rescan again."
+                )
 
     def _record_reconstruction_address_coverage(self, branch_ends: dict[str, int]) -> None:
         """Persist regular Neutrino branches with completed historical coverage."""
