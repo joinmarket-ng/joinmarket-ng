@@ -26,11 +26,14 @@ from jmwalletd.deps import (
 )
 from jmwalletd.errors import (
     ActionNotAllowed,
+    CommitmentHistoryConflict,
     ConfigNotPresent,
     InvalidRequestFormat,
     YieldGeneratorDataUnreadable,
 )
 from jmwalletd.models import (
+    CommitmentHistoryRequest,
+    CommitmentHistoryResponse,
     ConfigGetRequest,
     ConfigGetResponse,
     ConfigSetRequest,
@@ -467,6 +470,75 @@ def _validate_and_normalize_outpoint(utxo_str: str) -> tuple[str, int]:
         raise InvalidRequestFormat(f"Invalid UTXO {utxo_str}: {exc}") from exc
 
     return txid.lower(), vout
+
+
+def _commitment_history_response(state: DaemonState) -> CommitmentHistoryResponse:
+    from taker.podle_manager import commitment_history_status
+
+    return CommitmentHistoryResponse(
+        status=commitment_history_status(
+            state.data_dir,
+            mnemonic=state.wallet_mnemonic,
+            passphrase=state.wallet_bip39_passphrase,
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# GET /api/v1/wallet/{walletname}/commitment-history
+# ---------------------------------------------------------------------------
+@router.get("/wallet/{walletname}/commitment-history", operation_id="getcommitmenthistory")
+async def get_commitment_history(
+    walletname: str,
+    _auth: dict[str, Any] = Depends(require_auth),
+    _wallet: None = Depends(require_wallet_match),
+    state: DaemonState = Depends(get_daemon_state),
+    token: str | None = Depends(get_optional_token),
+) -> CommitmentHistoryResponse:
+    """Report whether the commitment history lets this wallet start CoinJoins."""
+    require_wallet_session(state, token, walletname)
+    if not state.wallet_mnemonic:
+        raise ActionNotAllowed("Seed phrase is not available in daemon state.")
+    return _commitment_history_response(state)
+
+
+# ---------------------------------------------------------------------------
+# POST /api/v1/wallet/{walletname}/commitment-history
+# ---------------------------------------------------------------------------
+@router.post("/wallet/{walletname}/commitment-history", operation_id="setcommitmenthistory")
+async def set_commitment_history(
+    walletname: str,
+    body: CommitmentHistoryRequest,
+    _auth: dict[str, Any] = Depends(require_auth),
+    _wallet: None = Depends(require_wallet_match),
+    state: DaemonState = Depends(get_daemon_state),
+    token: str | None = Depends(get_optional_token),
+) -> CommitmentHistoryResponse:
+    """Import this wallet's commitment history, or confirm that it never had one.
+
+    Existing commitments are never removed, and no other wallet is authorized.
+    """
+    from taker.podle_manager import (
+        CommitmentHistoryError,
+        InvalidCommitmentImportError,
+        confirm_commitment_history,
+    )
+
+    require_wallet_session(state, token, walletname)
+    if not state.wallet_mnemonic:
+        raise ActionNotAllowed("Seed phrase is not available in daemon state.")
+    try:
+        confirm_commitment_history(
+            state.data_dir,
+            mnemonic=state.wallet_mnemonic,
+            passphrase=state.wallet_bip39_passphrase,
+            history_json=body.commitments_json,
+        )
+    except InvalidCommitmentImportError as exc:
+        raise InvalidRequestFormat(str(exc)) from exc
+    except CommitmentHistoryError as exc:
+        raise CommitmentHistoryConflict(str(exc)) from exc
+    return _commitment_history_response(state)
 
 
 # ---------------------------------------------------------------------------

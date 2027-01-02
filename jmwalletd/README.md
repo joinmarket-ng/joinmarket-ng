@@ -63,10 +63,20 @@ not empty initialization; see [taker recovery guidance](../taker/README.md#commi
 History failures stop CoinJoins and tumbles without maker retries; status endpoints
 report the operator-action error. Wallet reads and direct sends do not require this history.
 
-Automatic history authorizes only mnemonics generated locally, not a different
-wallet recovered afterward. Its private `cmtdata/generated-wallets/` records
-must accompany history backups. Missing records fail closed; valid histories
-from earlier releases do not require them.
+Automatic history authorizes only mnemonics generated locally. To use a recovered
+wallet for CoinJoins, unlock it and call `/api/v1/wallet/{walletname}/commitment-history`:
+
+- `GET` returns `status`: `ready`, `missing`, `unauthorized` (the history does not
+  cover this wallet) or `invalid`.
+- `POST` takes either `commitments_json`, the text of the wallet's complete
+  `commitments.json` (joinmarket-clientserver files work), or
+  `never_attempted_coinjoin: true`. Ask the user before sending the latter: failed
+  taker attempts count too, and a wrong answer can link rounds.
+
+Imports only add entries, and each request authorizes only the unlocked wallet and
+its BIP39 passphrase. Back up `cmtdata/generated-wallets/`, which holds these
+authorizations, together with the history. Missing records fail closed; valid
+histories from earlier releases do not require them.
 
 The wallet API accepts passwords and returns bearer tokens. Never expose it over
 plain HTTP to an untrusted network. `--no-tls` should be used only on loopback,

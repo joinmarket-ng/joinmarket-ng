@@ -12,7 +12,7 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from jmcore.commitment_blacklist import get_blacklist
 from jmcore.paths import (
@@ -23,8 +23,12 @@ from jmcore.paths import (
 from jmcore.podle import PoDLECommitment, generate_podle
 from jmcore.secure_files import atomic_write_sensitive_file
 from jmwallet.commitment_history import (
-    generated_wallet_is_authorized,
+    has_authorization_records,
+    has_commitment_leftovers,
+    has_confirmation_records,
     history_requires_generation_authorization,
+    record_wallet_confirmation,
+    wallet_is_authorized,
 )
 from loguru import logger
 
@@ -38,9 +42,29 @@ class CommitmentHistoryError(Exception):
     """Commitment history needs operator action before CoinJoin can proceed."""
 
 
+class CommitmentHistoryMissingError(CommitmentHistoryError):
+    """No commitment history exists in the data directory."""
+
+
+class WalletNotAuthorizedError(CommitmentHistoryError):
+    """The commitment history is valid but does not cover this wallet."""
+
+
+class InvalidCommitmentImportError(CommitmentHistoryError):
+    """The supplied commitment history cannot be imported."""
+
+
 def initialize_commitment_history(data_dir: Path | None = None) -> Path:
     """Explicitly initialize only a missing history, never replace existing state."""
     try:
+        history_path = get_used_commitments_path(data_dir)
+        if not os.path.lexists(history_path) and has_confirmation_records(
+            history_path.parent.parent
+        ):
+            raise CommitmentHistoryError(
+                "The commitment history of an already confirmed wallet is missing. Restore it "
+                "from a trusted backup; an empty one could reuse that wallet's commitments."
+            )
         path = create_commitment_history(data_dir)
     except FileExistsError as exc:
         raise CommitmentHistoryError(
@@ -99,6 +123,23 @@ def _validate_history(data: object) -> dict[str, Any]:
     return data
 
 
+def _read_history(path: Path) -> dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as history:
+            return _validate_history(json.load(history, object_pairs_hook=_unique_json_object))
+    except FileNotFoundError as exc:
+        raise CommitmentHistoryMissingError(
+            f"Commitment history is missing at {path}. Restore trusted history "
+            "for previously used wallets. Only new, unused histories may be initialized "
+            "with jm-taker init-commitment-history."
+        ) from exc
+    except (OSError, ValueError, TypeError) as exc:
+        raise CommitmentHistoryError(
+            f"Could not load commitment history at {path}; bytes were left untouched. "
+            "Restore trusted history or resolve the read failure before retrying."
+        ) from exc
+
+
 @contextmanager
 def _exclusive_file_lock(lock_path: Path) -> Iterator[None]:
     """Hold an advisory lock on an owner-only sidecar file."""
@@ -140,7 +181,9 @@ class PoDLEManager:
     replace the file atomically.
     """
 
-    def __init__(self, data_dir: Path | None = None, *, mnemonic: str | None = None) -> None:
+    def __init__(
+        self, data_dir: Path | None = None, *, mnemonic: str | None = None, passphrase: str = ""
+    ) -> None:
         try:
             self.filepath = get_used_commitments_path(data_dir)
         except OSError as exc:
@@ -151,34 +194,19 @@ class PoDLEManager:
         self.external_commitments: dict[str, Any] = {}
         self._history_data: dict[str, Any] = {}
         self._lock_depth = 0
-        self._load(mnemonic=mnemonic)
+        self._load(mnemonic=mnemonic, passphrase=passphrase)
 
-    def _read_history(self) -> dict[str, Any]:
-        try:
-            with open(self.filepath, encoding="utf-8") as history:
-                return _validate_history(json.load(history, object_pairs_hook=_unique_json_object))
-        except FileNotFoundError as exc:
-            raise CommitmentHistoryError(
-                f"Commitment history is missing at {self.filepath}. Restore trusted history "
-                "for previously used wallets. Only new, unused histories may be initialized "
-                "with jm-taker init-commitment-history."
-            ) from exc
-        except (OSError, ValueError, TypeError) as exc:
-            raise CommitmentHistoryError(
-                f"Could not load commitment history at {self.filepath}; bytes were left untouched. "
-                "Restore trusted history or resolve the read failure before retrying."
-            ) from exc
-
-    def _load(self, *, mnemonic: str | None = None) -> None:
+    def _load(self, *, mnemonic: str | None, passphrase: str) -> None:
         """Load used commitments from file."""
-        data = self._read_history()
-        if history_requires_generation_authorization(self.filepath.parent.parent, data) and (
-            mnemonic is None
-            or not generated_wallet_is_authorized(self.filepath.parent.parent, mnemonic)
+        data = _read_history(self.filepath)
+        data_dir = self.filepath.parent.parent
+        if history_requires_generation_authorization(data_dir, data) and (
+            mnemonic is None or not wallet_is_authorized(data_dir, mnemonic, passphrase)
         ):
-            raise CommitmentHistoryError(
-                "Automatically initialized commitment history does not authorize this wallet. "
-                "Restore trusted commitment history before using a recovered or imported wallet."
+            raise WalletNotAuthorizedError(
+                "The commitment history does not authorize this wallet. Import its trusted "
+                "commitment history, or confirm that it has never attempted a CoinJoin, "
+                "before using a recovered or imported wallet."
             )
         self._history_data = data
         self.used_commitments = {value.lower() for value in data["used"]}
@@ -207,7 +235,7 @@ class PoDLEManager:
                 ) from exc
             # Entries are only ever added, so a union cannot resurrect anything.
             # A history that vanished or became invalid fails closed here.
-            saved = self._read_history()
+            saved = _read_history(self.filepath)
             self._history_data = saved
             self.used_commitments |= {value.lower() for value in saved["used"]}
             self.external_commitments = {**self.external_commitments, **saved["external"]}
@@ -412,3 +440,86 @@ class PoDLEManager:
                     utxo.vout,
                     max_retries,
                 )
+
+
+def commitment_history_status(
+    data_dir: Path, *, mnemonic: str, passphrase: str = ""
+) -> Literal["ready", "missing", "unauthorized", "invalid"]:
+    """Report whether a taker for this wallet would accept the commitment history."""
+    try:
+        PoDLEManager(data_dir, mnemonic=mnemonic, passphrase=passphrase)
+    except CommitmentHistoryMissingError:
+        return "missing"
+    except WalletNotAuthorizedError:
+        return "unauthorized"
+    except CommitmentHistoryError:
+        return "invalid"
+    return "ready"
+
+
+def _parse_import(history_json: str) -> dict[str, Any]:
+    try:
+        return _validate_history(json.loads(history_json, object_pairs_hook=_unique_json_object))
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise InvalidCommitmentImportError(
+            "The supplied file is not a valid commitments.json. Nothing was changed."
+        ) from exc
+
+
+def _merge_import(saved: dict[str, Any], imported: dict[str, Any]) -> dict[str, Any]:
+    entries: dict[tuple[str, int], Any] = {}
+    for outpoint, entry in [*saved["external"].items(), *imported["external"].items()]:
+        txid, vout = outpoint.split(":")
+        if entries.setdefault((txid.lower(), int(vout)), entry) != entry:
+            raise InvalidCommitmentImportError(
+                "The supplied file conflicts with a saved external commitment. Nothing was changed."
+            )
+    return {
+        **saved,
+        "used": sorted({value.lower() for value in [*saved["used"], *imported["used"]]}),
+        "external": {**saved["external"], **imported["external"]},
+    }
+
+
+def confirm_commitment_history(
+    data_dir: Path, *, mnemonic: str, passphrase: str = "", history_json: str | None = None
+) -> None:
+    """Authorize one wallet on the user's explicit word, without losing any commitment.
+
+    The caller must have obtained either the wallet's complete ``commitments.json``
+    (``history_json``) or, when that is None, the user's confirmation that the wallet
+    has never attempted a CoinJoin. An unreadable history is never replaced, and a
+    lost one is never restarted for wallets that were already authorized.
+    """
+    imported = None if history_json is None else _parse_import(history_json)
+    try:
+        path = get_used_commitments_path(data_dir)
+        with _exclusive_file_lock(path.with_name(f"{path.name}.lock")):
+            try:
+                history = _read_history(path)
+                save = imported is not None
+            except CommitmentHistoryMissingError as exc:
+                if (
+                    path.is_symlink()
+                    or has_authorization_records(data_dir)
+                    or (imported is None and has_commitment_leftovers(data_dir))
+                ):
+                    raise CommitmentHistoryError(
+                        "A previous commitment history is missing from this data directory. "
+                        "Restore it from a trusted backup; nothing was initialized."
+                    ) from exc
+                history = {"used": [], "external": {}, GENERATED_WALLETS_ONLY: True}
+                save = True
+            if imported is not None:
+                history = _merge_import(history, imported)
+            if save:
+                atomic_write_sensitive_file(path, json.dumps(history, indent=2).encode())
+            if history_requires_generation_authorization(
+                data_dir, history
+            ) and not wallet_is_authorized(data_dir, mnemonic, passphrase):
+                record_wallet_confirmation(data_dir, mnemonic, passphrase)
+    except (OSError, ValueError, TypeError) as exc:
+        raise CommitmentHistoryError(
+            "Could not save the commitment history or this wallet's authorization. "
+            "Resolve the storage failure before retrying."
+        ) from exc

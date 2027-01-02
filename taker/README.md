@@ -64,7 +64,8 @@ bytes installed even when durability was not confirmed, so preserve and inspect
 the file instead of assuming the previous version remains.
 
 If a recovered wallet is blocked by another wallet's automatically created
-history, restore its complete trusted `cmtdata` backup in a separate data
+history, authorize it through the [wallet daemon](../jmwalletd/README.md#run).
+Without the daemon, restore its complete trusted `cmtdata` backup in a separate data
 directory rather than overlaying only the JSON file. Generation records keep
 the restriction even if another client rewrites unknown JSON fields.
 For an imported seed that has

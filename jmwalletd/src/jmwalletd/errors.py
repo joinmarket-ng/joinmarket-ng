@@ -130,6 +130,13 @@ class ConfigNotPresent(JMWalletDaemonError):
     detail = "Action cannot be performed, config vars are not set."
 
 
+class CommitmentHistoryConflict(JMWalletDaemonError):
+    """409 - The commitment history cannot be safely changed."""
+
+    status_code = 409
+    detail = "Commitment history was not changed."
+
+
 class TransactionFailed(JMWalletDaemonError):
     """409 - The transaction could not be completed."""
 

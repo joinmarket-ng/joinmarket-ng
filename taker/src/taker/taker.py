@@ -262,7 +262,9 @@ class Taker(TakerMonitoringMixin):
 
         # PoDLE manager for commitment tracking
         self.podle_manager = PoDLEManager(
-            config.data_dir, mnemonic=config.mnemonic.get_secret_value()
+            config.data_dir,
+            mnemonic=config.mnemonic.get_secret_value(),
+            passphrase=config.passphrase.get_secret_value(),
         )
 
         # Per-CoinJoin state and protocol phases live in a dedicated

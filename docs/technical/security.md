@@ -100,8 +100,10 @@ Newly generated wallets can initialize an unused commitment history, but that
 history carries an automatic-use restriction. Durable, owner-only records in
 `cmtdata/generated-wallets/` authorize only the freshly generated mnemonic
 families (including BIP39 passphrase identities), using full domain-separated
-hashes rather than short wallet fingerprints. Imports and recovery cannot create
-these records. Missing, partial, or unknown authorization state stops the taker;
+hashes rather than short wallet fingerprints. Recovery never creates these records.
+An explicit request on the unlocked wallet can add one for that passphrase identity
+only, after merging its trusted history or confirming that it never attempted a
+CoinJoin. Missing, partial, or unknown authorization state stops the taker;
 startup never repairs it. Additional generated wallets do not rewrite shared
 commitments. Existing history formats remain usable without migration.
 Other clients sharing the history may not enforce this JoinMarket NG

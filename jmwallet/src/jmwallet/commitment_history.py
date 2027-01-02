@@ -1,4 +1,4 @@
-"""Initialize taker commitment history for a data directory's first generated wallet."""
+"""Decide which wallets may use a data directory's taker commitment history."""
 
 from __future__ import annotations
 
@@ -9,13 +9,19 @@ from pathlib import Path
 
 from jmcore.crypto import mnemonic_to_seed
 from jmcore.paths import GENERATED_WALLETS_ONLY, create_commitment_history
-from jmcore.secure_files import create_private_file_exclusive, read_private_file
+from jmcore.secure_files import (
+    atomic_write_private,
+    create_private_file_exclusive,
+    read_private_file,
+)
 from loguru import logger
 
 from jmwallet.history import HISTORY_FILENAME, LEGACY_HISTORY_FILENAME
 
 _GENERATED_WALLETS_DIR = "generated-wallets"
 _GENERATION_PROOF = b"JoinMarket NG freshly generated mnemonic v1\n"
+_CONFIRMATION_PREFIX = "confirmed-"
+_CONFIRMATION_PROOF = b"JoinMarket NG user-confirmed commitment history v1\n"
 
 
 def history_requires_generation_authorization(data_dir: Path, history: dict[str, object]) -> bool:
@@ -35,15 +41,65 @@ def _authorization_path(data_dir: Path, mnemonic: str) -> Path:
     return data_dir / "cmtdata" / _GENERATED_WALLETS_DIR / identifier
 
 
-def generated_wallet_is_authorized(data_dir: Path, mnemonic: str) -> bool:
-    """Require durable affirmative generation evidence, never infer it from absence."""
+def _confirmation_path(data_dir: Path, mnemonic: str, passphrase: str) -> Path:
+    # Unlike generation, a user's confirmation covers only the unlocked wallet,
+    # not other BIP39 passphrase identities of the same mnemonic. Sharing the
+    # generation directory keeps releases that only know that one restricted.
+    identifier = hashlib.sha256(
+        b"JoinMarket NG confirmed commitment history v1\0" + mnemonic_to_seed(mnemonic, passphrase)
+    ).hexdigest()
+    return data_dir / "cmtdata" / _GENERATED_WALLETS_DIR / f"{_CONFIRMATION_PREFIX}{identifier}"
+
+
+def _has_proof(path: Path, proof: bytes) -> bool:
     try:
-        path = _authorization_path(data_dir, mnemonic)
-        if path.parent.is_symlink():
-            return False
-        return read_private_file(path) == _GENERATION_PROOF
+        return not path.parent.is_symlink() and read_private_file(path) == proof
     except OSError:
         return False
+
+
+def generated_wallet_is_authorized(data_dir: Path, mnemonic: str) -> bool:
+    """Require durable affirmative generation evidence, never infer it from absence."""
+    return _has_proof(_authorization_path(data_dir, mnemonic), _GENERATION_PROOF)
+
+
+def wallet_is_authorized(data_dir: Path, mnemonic: str, passphrase: str = "") -> bool:
+    """Return True if the wallet was generated here or explicitly confirmed by the user."""
+    return generated_wallet_is_authorized(data_dir, mnemonic) or _has_proof(
+        _confirmation_path(data_dir, mnemonic, passphrase), _CONFIRMATION_PROOF
+    )
+
+
+def record_wallet_confirmation(data_dir: Path, mnemonic: str, passphrase: str = "") -> None:
+    """Durably authorize one wallet after the user vouched for its commitment history.
+
+    Record only once the restricted history itself is saved. The record also
+    restricts the history, so never write one beside an unrestricted history.
+    """
+    atomic_write_private(_confirmation_path(data_dir, mnemonic, passphrase), _CONFIRMATION_PROOF)
+
+
+def has_authorization_records(data_dir: Path) -> bool:
+    """Return True if any wallet was ever authorized, which proves a history existed."""
+    return _has_entries(data_dir / "cmtdata" / _GENERATED_WALLETS_DIR)
+
+
+def has_confirmation_records(data_dir: Path) -> bool:
+    """Return True if a user ever vouched for a wallet's history in this directory."""
+    records = data_dir / "cmtdata" / _GENERATED_WALLETS_DIR
+    return records.is_dir() and any(
+        entry.name.startswith(_CONFIRMATION_PREFIX) for entry in records.iterdir()
+    )
+
+
+def has_commitment_leftovers(data_dir: Path) -> bool:
+    """Return True if files beside a missing history suggest that one was used before.
+
+    The maker blacklist and the history lock say nothing about own commitments.
+    """
+    return _has_entries(
+        data_dir / "cmtdata", ignore=frozenset({"commitmentlist", "commitments.json.lock"})
+    )
 
 
 def _has_entries(path: Path, *, ignore: frozenset[str] = frozenset()) -> bool:

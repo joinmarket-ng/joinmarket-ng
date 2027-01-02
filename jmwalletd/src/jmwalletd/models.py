@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, Field, SecretStr
+from pydantic import AfterValidator, BaseModel, Field, SecretStr, model_validator
 
 
 def is_utf8_encodable(value: str) -> bool:
@@ -647,6 +647,45 @@ class FreezeBatchRequest(BaseModel):
     """
 
     entries: list[FreezeBatchEntry] = Field(..., min_length=1, max_length=500)
+
+
+# ---------------------------------------------------------------------------
+# Commitment history
+# ---------------------------------------------------------------------------
+
+
+class CommitmentHistoryRequest(BaseModel):
+    """POST /api/v1/wallet/{walletname}/commitment-history request.
+
+    Exactly one field must be given.
+    """
+
+    commitments_json: str | None = Field(
+        default=None,
+        description=(
+            "Unmodified text of the wallet's complete, trusted commitments.json. "
+            "Its entries are added to the existing history."
+        ),
+    )
+    never_attempted_coinjoin: Literal[True] | None = Field(
+        default=None,
+        description=(
+            "The user's explicit confirmation that this wallet has never attempted a "
+            "CoinJoin as a taker, in any software, including failed attempts."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _require_exactly_one(self) -> CommitmentHistoryRequest:
+        if (self.commitments_json is None) == (self.never_attempted_coinjoin is None):
+            raise ValueError("Provide either commitments_json or never_attempted_coinjoin")
+        return self
+
+
+class CommitmentHistoryResponse(BaseModel):
+    """Whether the commitment history lets this wallet start CoinJoins as a taker."""
+
+    status: Literal["ready", "missing", "unauthorized", "invalid"]
 
 
 # ---------------------------------------------------------------------------
