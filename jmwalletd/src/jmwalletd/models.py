@@ -166,14 +166,22 @@ class DeleteWalletResponse(BaseModel):
 
     walletname: str
     dry_run: bool
-    fingerprint: str
+    fingerprint: str | None = Field(
+        description="Null for an older wallet file that does not say which wallet it holds."
+    )
     files: list[str] = Field(
         description="Files deleted, or that would be deleted, with the wallet file last."
     )
     possibly_shared_with: list[str] = Field(
         description=(
-            "Other wallet files that hold, or may hold, the same wallet. When not empty, "
-            "labels, history, scan state and Neutrino watches are kept for them."
+            "Other wallet files that hold, or may hold, the same wallet. Not checked when "
+            "fingerprint is null."
+        )
+    )
+    state_kept: bool = Field(
+        description=(
+            "Whether labels, history, bond registry entries, scan state and Neutrino watches "
+            "are kept, because possibly_shared_with is not empty or fingerprint is null."
         )
     )
     neutrino_watches_removed: int = 0

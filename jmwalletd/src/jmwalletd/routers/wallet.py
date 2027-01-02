@@ -37,7 +37,6 @@ from jmwalletd.errors import (
     WalletAlreadyExists,
     WalletAlreadyUnlocked,
     WalletBusy,
-    WalletIdentityAmbiguous,
     WalletNotFound,
 )
 from jmwalletd.legacy_schedule import plan_to_legacy_schedule
@@ -61,7 +60,6 @@ from jmwalletd.models import (
 )
 from jmwalletd.state import CoinjoinState, DaemonState
 from jmwalletd.wallet_deletion import (
-    WalletIdentityUnconfirmed,
     execute_wallet_deletion,
     plan_wallet_deletion,
 )
@@ -627,8 +625,9 @@ async def wallet_delete(
     A dry run by default: set ``dry_run`` to false to delete. The wallet is
     locked first, and its file is removed last. Labels, history, scan state
     and Neutrino watches are kept when another wallet file may hold the same
-    wallet. The Bitcoin Core wallet is never deleted. Failed password attempts
-    count toward the same retry delay as failed unlocks.
+    wallet, or when the file does not say which wallet it holds. The Bitcoin
+    Core wallet is never deleted. Failed password attempts count toward the
+    same retry delay as failed unlocks.
     """
     async with state.wallet_lifecycle_lock:
         require_wallet_session(state, token, walletname)
@@ -655,8 +654,6 @@ async def wallet_delete(
             raise WalletNotFound() from None
         except FileExistsError:
             raise LockExists() from None
-        except WalletIdentityUnconfirmed:
-            raise WalletIdentityAmbiguous() from None
         except ValueError:
             logger.info("Failed wallet deletion password check")
             state.record_unlock_failure(walletname)
@@ -667,8 +664,9 @@ async def wallet_delete(
             walletname=walletname,
             dry_run=body.dry_run,
             fingerprint=plan.fingerprint,
-            files=[*(p.name for p in plan.state_files), plan.wallet_path.name],
+            files=[p.name for p in plan.files],
             possibly_shared_with=plan.possibly_shared_with,
+            state_kept=plan.state_kept,
         )
         if body.dry_run:
             return response

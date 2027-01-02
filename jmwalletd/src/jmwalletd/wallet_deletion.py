@@ -8,7 +8,11 @@ no other wallet file is known or suspected to share the fingerprint.
 
 The fingerprint is stored inside each file's encrypted payload. Another wallet
 file can only be checked when it opens with the password given for this one;
-any file that doesn't is treated as possibly sharing the fingerprint.
+any file that doesn't is treated as possibly sharing the fingerprint. An older
+file has no fingerprint, so only the file itself is removed.
+
+The tumbler plan is keyed by the wallet name instead, and always removed: a new
+wallet with the same name would otherwise take over its destinations.
 
 Bitcoin Core descriptor wallets are always kept: Core has no deletion RPC, and
 removing its files is left to ``jm-wallet delete --core-wallet-dir``.
@@ -31,10 +35,6 @@ from jmwalletd.wallet_ops import (
 )
 
 
-class WalletIdentityUnconfirmed(ValueError):
-    """The wallet file has no saved identity, so its fingerprint is ambiguous."""
-
-
 @dataclass
 class WalletDeletionPlan:
     """What deleting one wallet file removes, and what it keeps."""
@@ -43,15 +43,24 @@ class WalletDeletionPlan:
     wallet_path: Path
     mnemonic: str
     bip39_passphrase: str
-    fingerprint: str
+    # None for an older file without a saved identity: the fingerprint then depends
+    # on the BIP39 passphrase, which cannot be checked.
+    fingerprint: str | None
     # Other wallet files that hold, or may hold, the same fingerprint.
     possibly_shared_with: list[str] = field(default_factory=list)
     # Fingerprint-scoped local files that exist and would be removed.
     state_files: list[Path] = field(default_factory=list)
+    tumbler_plan: Path | None = None
 
     @property
-    def shared(self) -> bool:
-        return bool(self.possibly_shared_with)
+    def state_kept(self) -> bool:
+        return self.fingerprint is None or bool(self.possibly_shared_with)
+
+    @property
+    def files(self) -> list[Path]:
+        """Files to remove, in order. The wallet file goes last, so a failure keeps it."""
+        tumbler_plan = [self.tumbler_plan] if self.tumbler_plan else []
+        return [*self.state_files, *tumbler_plan, self.wallet_path]
 
 
 @dataclass
@@ -69,12 +78,11 @@ def _saved_fingerprint(data: dict[str, Any]) -> str | None:
     return None
 
 
-def _open_target(wallet_path: Path, password: str, bip39_passphrase: str) -> tuple[str, str]:
-    """Return the mnemonic and confirmed fingerprint of the wallet to delete.
+def _open_target(wallet_path: Path, password: str, bip39_passphrase: str) -> tuple[str, str | None]:
+    """Return the mnemonic and the fingerprint, if saved, of the wallet to delete.
 
     Raises:
         FileNotFoundError: If the file doesn't exist.
-        WalletIdentityUnconfirmed: If the file has no saved wallet identity.
         ValueError: If the password or BIP39 passphrase is wrong.
     """
     from jmcore.wallet_metadata import WalletIdentity
@@ -85,10 +93,7 @@ def _open_target(wallet_path: Path, password: str, bip39_passphrase: str) -> tup
     data = json.loads(_decrypt_wallet_file(read_private_file(wallet_path), password=password))
     mnemonic: str = data["mnemonic"]
     if "wallet_identity" not in data:
-        raise WalletIdentityUnconfirmed(
-            "This wallet file has no saved identity, so the wallet it belongs to depends on "
-            "the BIP39 passphrase used to unlock it. Recover it into a new wallet file first."
-        )
+        return mnemonic, None
     identity = WalletIdentity.model_validate(data["wallet_identity"])
     if get_mnemonic_fingerprint(mnemonic, bip39_passphrase) != identity.fingerprint or (
         identity.bip39 == "required" and not bip39_passphrase
@@ -117,6 +122,16 @@ def _possibly_shared_with(
     return shared
 
 
+def _tumbler_plan(walletname: str, data_dir: Path) -> Path | None:
+    from tumbler.persistence import PlanCorruptError, find_plan
+
+    try:
+        return find_plan(walletname, data_dir)
+    except PlanCorruptError:
+        logger.warning("Keeping an unreadable tumbler plan, its wallet is unknown")
+        return None
+
+
 def _state_files(data_dir: Path, wallet_path: Path, fingerprint: str) -> list[Path]:
     from jmwallet.wallet.deletion import local_wallet_artifact_paths
 
@@ -137,7 +152,11 @@ def _build_plan(
     wallet_path = wallets_dir / walletname
     with _wallet_file_lock(wallet_path):
         mnemonic, fingerprint = _open_target(wallet_path, password, bip39_passphrase)
-        shared = _possibly_shared_with(wallets_dir, wallet_path, password, fingerprint)
+        shared = (
+            _possibly_shared_with(wallets_dir, wallet_path, password, fingerprint)
+            if fingerprint is not None
+            else []
+        )
     plan = WalletDeletionPlan(
         walletname=walletname,
         wallet_path=wallet_path,
@@ -145,8 +164,9 @@ def _build_plan(
         bip39_passphrase=bip39_passphrase,
         fingerprint=fingerprint,
         possibly_shared_with=shared,
+        tumbler_plan=_tumbler_plan(walletname, data_dir),
     )
-    if not plan.shared:
+    if fingerprint is not None and not shared:
         plan.state_files = _state_files(data_dir, wallet_path, fingerprint)
     return plan
 
@@ -164,7 +184,6 @@ async def plan_wallet_deletion(
     Raises:
         FileNotFoundError: If the wallet file doesn't exist.
         FileExistsError: If another wallet operation is in progress.
-        WalletIdentityUnconfirmed: If the wallet's identity is ambiguous.
         ValueError: If the password or BIP39 passphrase is wrong.
     """
     return await _run_wallet_file_operation(
@@ -185,7 +204,7 @@ def _neutrino_watch_addresses(plan: WalletDeletionPlan, data_dir: Path) -> list[
 
     settings = get_settings()
     backend = resolve_backend_settings(settings, data_dir=data_dir)
-    if backend.backend_type != "neutrino":
+    if plan.fingerprint is None or backend.backend_type != "neutrino":
         return None
     return list(
         collect_neutrino_watch_addresses(
@@ -233,7 +252,7 @@ def _delete_local_files(
     removed: list[str] = []
     history_entries = bond_entries = 0
     with _wallet_file_lock(plan.wallet_path):
-        if not plan.shared:
+        if plan.fingerprint is not None and not plan.state_kept:
             if delete_history:
                 history_entries = delete_wallet_history_entries(plan.fingerprint, data_dir)
             if delete_bond_registry:
@@ -241,14 +260,11 @@ def _delete_local_files(
                 coin_type = 0 if _get_network() == "mainnet" else 1
                 predicate = make_wallet_ownership_predicate(master_key, f"m/84'/{coin_type}'")
                 bond_entries = delete_wallet_registry_entries(data_dir, plan.fingerprint, predicate)
-            for path in plan.state_files:
-                if path.is_dir() and not path.is_symlink():
-                    raise ValueError(f"Refusing to delete unexpected directory: {path}")
-                path.unlink(missing_ok=True)
-                removed.append(path.name)
-        # The wallet file goes last, so a failure above leaves it recoverable.
-        plan.wallet_path.unlink()
-        removed.append(plan.wallet_path.name)
+        for path in plan.files:
+            if path.is_dir() and not path.is_symlink():
+                raise ValueError(f"Refusing to delete unexpected directory: {path}")
+            path.unlink(missing_ok=path != plan.wallet_path)
+            removed.append(path.name)
     return removed, history_entries, bond_entries
 
 
@@ -261,7 +277,7 @@ async def execute_wallet_deletion(
 ) -> WalletDeletionResult:
     """Remove the Neutrino watches, then the local state, then the wallet file."""
     watches = 0
-    if not plan.shared:
+    if not plan.state_kept:
         watches = await _remove_neutrino_watches(plan, data_dir)
     removed, history_entries, bond_entries = await _run_wallet_file_operation(
         _delete_local_files,

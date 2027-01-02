@@ -130,16 +130,6 @@ class WalletBusy(JMWalletDaemonError):
     detail = "Stop the maker, taker, tumbler or rescan before deleting the wallet."
 
 
-class WalletIdentityAmbiguous(JMWalletDaemonError):
-    """409 - The wallet file has no saved identity, so its fingerprint is ambiguous."""
-
-    status_code = 409
-    detail = (
-        "This wallet file has no saved identity. Recover the wallet into a new file "
-        "before deleting it."
-    )
-
-
 class ConfigNotPresent(JMWalletDaemonError):
     """409 - Required config section/field does not exist."""
 

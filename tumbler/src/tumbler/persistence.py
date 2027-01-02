@@ -156,6 +156,19 @@ def load_plan_file(path: Path) -> Plan:
     return plan
 
 
+def find_plan(wallet_name: str, data_dir: Path | str | None = None) -> Path | None:
+    """Return the path of ``wallet_name``'s plan, even one that no longer validates.
+
+    Returns ``None`` when there is no plan or it belongs to another wallet.
+    """
+    target = plan_path(wallet_name, data_dir)
+    try:
+        _require_owner(_read_mapping(target), wallet_name, target)
+    except (FileNotFoundError, PlanOwnershipError):
+        return None
+    return target
+
+
 def delete_plan(wallet_name: str, data_dir: Path | str | None = None) -> bool:
     """
     Remove a wallet's plan file. Returns ``True`` if a file was removed,

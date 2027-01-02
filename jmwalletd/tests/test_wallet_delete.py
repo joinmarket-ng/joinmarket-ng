@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from tumbler.persistence import plan_path
 
 from jmcore.paths import get_wallet_metadata_path
 from jmwallet.backends.descriptor_wallet import get_mnemonic_fingerprint
@@ -145,6 +146,7 @@ def test_state_kept_when_another_wallet_file_may_share_it(
 
     assert resp.status_code == 200
     assert resp.json()["possibly_shared_with"] == (["other.jmdat"] if shared else [])
+    assert resp.json()["state_kept"] is shared
     assert not wallet_file.exists()
     assert other.exists()
     assert all(p.exists() for p in state_files) is shared
@@ -210,18 +212,73 @@ def test_wrong_password_backs_off(
     assert daemon_state_with_wallet.wallet_loaded
 
 
-def test_wallet_without_saved_identity_is_refused(
+def test_older_file_without_identity_is_deleted_but_its_state_is_kept(
     authed_client: tuple[TestClient, str],
     daemon_state_with_wallet: DaemonState,
+    state_files: list[Path],
+    no_rescan_or_neutrino: tuple[AsyncMock, AsyncMock],
 ) -> None:
+    """Without a saved fingerprint, nothing can prove whose labels and history these are."""
     client, token = authed_client
     path = daemon_state_with_wallet.wallets_dir / "test_wallet.jmdat"
     _save_wallet_file(wallet_path=path, mnemonic=MNEMONIC, password="pw", wallet_type="sw-fb")
 
+    assert _post(client, token, password="wrong", dry_run=False).status_code == 403
+    assert path.exists()
+    daemon_state_with_wallet.reset_unlock_failures("test_wallet.jmdat")
+    resp = _post(client, token, dry_run=False, delete_history=True, delete_bond_registry=True)
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert (data["fingerprint"], data["state_kept"]) == (None, True)
+    assert data["files"] == ["test_wallet.jmdat"]
+    assert not path.exists()
+    assert all(p.exists() for p in state_files)
+    no_rescan_or_neutrino[1].assert_not_awaited()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize(
+    ("owner", "deleted"), [("test_wallet.jmdat", True), ("test_wallet", False)]
+)
+def test_tumbler_plan_goes_with_the_wallet_that_owns_it(
+    authed_client: tuple[TestClient, str],
+    daemon_state_with_wallet: DaemonState,
+    wallet_file: Path,
+    owner: str,
+    deleted: bool,
+    shared: bool,
+) -> None:
+    """A new wallet with the same name must not find the old wallet's destinations."""
+    client, token = authed_client
+    plan = plan_path(owner, daemon_state_with_wallet.data_dir)
+    plan.write_text(f"wallet_name: {owner}\n")
+    if shared:
+        _save(daemon_state_with_wallet.wallets_dir / "other.jmdat")
+
+    preview = _post(client, token).json()
+    assert plan.exists()
     resp = _post(client, token, dry_run=False)
 
-    assert resp.status_code == 409
-    assert path.exists()
+    assert resp.status_code == 200
+    assert resp.json()["files"] == preview["files"]
+    assert (plan.name in preview["files"]) is deleted
+    assert plan.exists() is not deleted
+    assert not wallet_file.exists()
+
+
+def test_unreadable_tumbler_plan_does_not_block_deletion(
+    authed_client: tuple[TestClient, str],
+    daemon_state_with_wallet: DaemonState,
+    wallet_file: Path,
+) -> None:
+    client, token = authed_client
+    plan = plan_path("test_wallet.jmdat", daemon_state_with_wallet.data_dir)
+    plan.write_text("[")
+
+    assert _post(client, token, dry_run=False).status_code == 200
+    assert plan.exists()
+    assert not wallet_file.exists()
 
 
 @pytest.mark.parametrize(
