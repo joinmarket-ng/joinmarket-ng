@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
@@ -74,6 +75,28 @@ def test_cold_wallet_command_uses_configured_data_dir(command: list[str], data_d
 
     assert isinstance(result.exception, _RegistryOpenedError), result.output
     assert load_registry.call_args.args[0] == data_dir
+
+
+def test_bond_saved_by_an_older_version_is_pointed_to(
+    data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Older versions ignored data_dir, so the bond can still be in the default directory."""
+    default = tmp_path / "home" / ".joinmarket-ng"
+    scope = ["--wallet-fingerprint", FINGERPRINT]
+    created = runner.invoke(
+        app,
+        ["import-bond-registration", SEEDSIGNER_REGISTRATION, *scope, "--data-dir", str(default)],
+    )
+    assert created.exit_code == 0, created.output
+    registry = json.loads((default / f"fidelity_bonds_{FINGERPRINT}.json").read_text())
+    address = registry["bonds"][0]["address"]
+    reset_settings()
+    monkeypatch.delenv("JOINMARKET_DATA_DIR")
+
+    missing = runner.invoke(app, ["spend-bond", address, BOND, *scope])
+
+    assert missing.exit_code == 1
+    assert f"--data-dir {default}" in missing.output
 
 
 @pytest.mark.parametrize("options", [[], ["--all-wallets"]], ids=["one-wallet", "all-wallets"])

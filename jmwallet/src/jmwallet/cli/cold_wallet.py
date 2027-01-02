@@ -66,6 +66,22 @@ def _resolve_wallet_fingerprint(wallet_fingerprint: str | None) -> str:
     return fp
 
 
+def _hint_bond_in_default_data_dir(address: str, data_dir: Path, fingerprint: str) -> None:
+    """Point to a bond that an older version saved while ignoring ``data_dir``."""
+    from jmcore.paths import get_default_data_dir
+
+    from jmwallet.wallet.bond_registry import load_registry
+
+    default_data_dir = get_default_data_dir()
+    if default_data_dir == data_dir:
+        return
+    if load_registry(default_data_dir, fingerprint).get_bond_by_address(address):
+        logger.warning(
+            f"The bond is in {default_data_dir}, where older versions saved it despite "
+            f"data_dir in config.toml. Add --data-dir {default_data_dir} to use it there"
+        )
+
+
 @app.command("create-bond-address", no_args_is_help=True)
 def create_bond_address(
     pubkey: Annotated[str, typer.Argument(help="Public key (hex, 33 bytes compressed)")],
@@ -456,6 +472,7 @@ def generate_hot_keypair(
         else:
             logger.warning("Bond not found in registry")
             logger.bind(sensitive=True).warning(f"Bond not found for address: {bond_address}")
+            _hint_bond_in_default_data_dir(bond_address, resolved_data_dir, resolved_fingerprint)
             logger.info("Private key will be written to a local key file")
 
     if not saved_to_registry:
@@ -591,6 +608,7 @@ def prepare_certificate_message(
     if not bond:
         logger.error("Bond not found in registry")
         logger.bind(sensitive=True).error(f"Bond not found for address: {bond_address}")
+        _hint_bond_in_default_data_dir(bond_address, data_dir, resolved_fingerprint)
         logger.info("Make sure you have created the bond with 'create-bond-address' first")
         raise typer.Exit(1)
 
@@ -988,6 +1006,7 @@ def import_certificate(
     if not bond:
         logger.error("Bond not found in registry")
         logger.bind(sensitive=True).error(f"Bond not found for address: {address}")
+        _hint_bond_in_default_data_dir(address, resolved_data_dir, resolved_fingerprint)
         logger.info("Make sure you have created the bond with 'create-bond-address' first")
         raise typer.Exit(1)
 
@@ -1351,6 +1370,7 @@ def spend_bond(
     if not bond:
         logger.error("Bond not found in registry")
         logger.bind(sensitive=True).error(f"Bond not found for address: {bond_address}")
+        _hint_bond_in_default_data_dir(bond_address, resolved_data_dir, resolved_fingerprint)
         logger.info("Make sure you have created the bond with 'create-bond-address' first")
         logger.info("Use 'jm-wallet list-bonds' to see all bonds")
         raise typer.Exit(1)
